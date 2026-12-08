@@ -106,9 +106,17 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
         // 任意の文字列比較を数値と見做さない。
         if (!v->value.isNumber()) return 0;
         double d = v->value.asNumberUnchecked();
-        if (!std::isfinite(d) ||
-            std::fabs(d) > double(std::numeric_limits<float>::max()))
+        const bool boundOnly = i + p.nBoundGuards >= nG;
+        if (boundOnly) {
+            if (!std::isfinite(d) ||
+                std::fabs(d) > double(std::numeric_limits<float>::max()))
+                return 0;
+        } else if (!exactInt(d)) {
+            // LOADG values are materialized as f32. Scratch branches must
+            // observe the original double exactly, so dynamic scalar inputs
+            // are limited to integers whose f32 round trip is lossless.
             return 0;
+        }
         if (!noteVar(v, p.globals[i].id)) return 0;
         gvars[i] = v;
     }

@@ -325,8 +325,11 @@ void test_cfg_inner_loops() {
         Block* inc = b.changeVar("v", "vv");
         b.lit(inc, "VALUE", 1);
         b.inp(w, "SUBSTACK", inc);
+        // Lane-local carried values are not statically bounded tightly
+        // enough to prove f32 comparisons equal to Scratch double semantics.
+        // They take the exact CPU fallback until the numeric proof improves.
         auto p = compileRepeat(b, b.chain({s0, w}));
-        CHECK(p.has_value());
+        CHECK(!p.has_value());
     }
     // 内側 repeat_until
     {
@@ -341,7 +344,7 @@ void test_cfg_inner_loops() {
         Block* inc = b.changeVar("v", "vv");
         b.lit(inc, "VALUE", 1);
         b.inp(w, "SUBSTACK", inc);
-        CHECK(compileRepeat(b, b.chain({s0, w})).has_value());
+        CHECK(!compileRepeat(b, b.chain({s0, w})).has_value());
     }
     // 内側 for_each（初期化済みローカルのみ）
     {
