@@ -14,6 +14,9 @@ export interface XyoUnifiedModule {
   _xyo_browser_load_sb3(handle: number, ptr: number, length: number): number;
   _xyo_browser_green_flag(handle: number): number;
   _xyo_browser_step(handle: number): number;
+  _xyo_browser_clock(handle: number, ms: number): number;
+  _xyo_browser_stage_width(handle: number): number;
+  _xyo_browser_stage_height(handle: number): number;
   _xyo_browser_key(handle: number, key: number, down: number): number;
   _xyo_browser_mouse(handle: number, x: number, y: number, down: number, button: number, hasDown: number): number;
   _xyo_browser_wheel(handle: number, dx: number, dy: number): number;
@@ -159,6 +162,8 @@ export class UnifiedSB3Executor {
   get compiledCount(): number { return this.compiledSides.length; }
   get compileDiagnostic(): string | undefined { return this.fallbackDiagnostic; }
   get exactRenderer(): boolean { return this.m._xyo_browser_exact_renderer(this.handle) === 1; }
+  get stageWidth(): number { return this.m._xyo_browser_stage_width(this.handle); }
+  get stageHeight(): number { return this.m._xyo_browser_stage_height(this.handle); }
 
   private ensureActive() { if (this.disposed) throw Error('unified executor already disposed'); }
   private withBytes<T>(bytes: Uint8Array, f: (ptr: number) => T): T {
@@ -387,6 +392,10 @@ export class UnifiedSB3Executor {
   step(): void {
     this.ensureActive();
     if (this.m._xyo_browser_step(this.handle) !== 1) throw this.error();
+  }
+  setClock(ms: number): void {
+    this.ensureActive();
+    if (this.m._xyo_browser_clock(this.handle, ms) !== 1) throw this.error();
   }
   key(key: string, down: boolean): void {
     this.ensureActive();

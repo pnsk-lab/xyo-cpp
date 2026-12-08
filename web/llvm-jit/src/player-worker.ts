@@ -57,6 +57,7 @@ async function dispatch(request: Request): Promise<void> {
       await runner.load(request.bytes);
       emit(id, { ok: true, type: 'loaded', mode: runner.mode,
         backend: runner.compilerBackend, diagnostic: runner.compileDiagnostic, exactRenderer: runner.exactRenderer,
+        stageWidth: runner.stageWidth, stageHeight: runner.stageHeight,
         snapshot: runner.snapshot(), audio: runner.audioEvents() });
       return;
     }

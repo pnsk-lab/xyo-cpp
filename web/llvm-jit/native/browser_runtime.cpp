@@ -212,6 +212,13 @@ int xyo_browser_green_flag(uint32_t handle) {
     instance->runtime->greenFlag();
     return 1;
 }
+int xyo_browser_clock(uint32_t handle, double ms) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance || !instance->loaded) return 0;
+    instance->runtime->setClockOverride(ms);
+    return 1;
+}
 int xyo_browser_step(uint32_t handle) {
     Enter lock;
     auto* instance = find(handle);
@@ -236,6 +243,14 @@ int xyo_browser_step(uint32_t handle) {
 int xyo_browser_exact_renderer(uint32_t handle) {
     auto* instance = find(handle);
     return instance && instance->exactRenderer ? 1 : 0;
+}
+int xyo_browser_stage_width(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && instance->loaded ? instance->runtime->stageWidth : 0;
+}
+int xyo_browser_stage_height(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && instance->loaded ? instance->runtime->stageHeight : 0;
 }
 int xyo_browser_stop(uint32_t handle) {
     Enter lock;

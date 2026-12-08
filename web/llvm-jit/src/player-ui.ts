@@ -14,7 +14,7 @@ type Snapshot = { targets: Sprite[]; pen: Stroke[]; question?: string | null };
 type AudioEvent = { kind: number; id: number; format: string; bytes: Uint8Array;
   volume: number; pitch: number; pan: number };
 type Response = { id: number; ok: boolean; type: string; mode?: string; backend?: string;
-  diagnostic?: string; exactRenderer?: boolean; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
+  diagnostic?: string; exactRenderer?: boolean; stageWidth?: number; stageHeight?: number; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
 
 const canvas = document.querySelector<HTMLCanvasElement>('#stage')!;
 const file = document.querySelector<HTMLInputElement>('#project')!;
@@ -27,7 +27,10 @@ const askQuestion = document.querySelector<HTMLElement>('#ask-question')!;
 const askAnswer = document.querySelector<HTMLInputElement>('#ask-answer')!;
 const variablePanel = document.querySelector<HTMLElement>('#player-vars')!;
 let ctx: CanvasRenderingContext2D | null = null;
+let fallbackCanvas: HTMLCanvasElement | undefined;
 let exactRenderer = false;
+let stageWidth = 480;
+let stageHeight = 360;
 let stageControl: OffscreenCanvas | undefined;
 const penCanvas = document.createElement('canvas');
 penCanvas.width = 480; penCanvas.height = 360;
@@ -136,8 +139,24 @@ function drawSprite(context: CanvasRenderingContext2D, sprite: Sprite) {
   context.drawImage(bitmap, -(costume.rotationCenterX ?? w / 2), -(costume.rotationCenterY ?? h / 2));
   context.restore();
 }
+function fallbackTarget(): HTMLCanvasElement {
+  // Once the visible canvas has been transferred to the SDL worker it can
+  // never provide a 2D context again. Overlay a normal canvas in the same
+  // layout box; pointer-events:none keeps hit-testing on the original stage.
+  if (!stageControl) return canvas;
+  if (!fallbackCanvas) {
+    fallbackCanvas = document.createElement('canvas');
+    fallbackCanvas.id = 'stage-fallback';
+    canvas.parentElement?.appendChild(fallbackCanvas);
+  }
+  fallbackCanvas.width = stageWidth;
+  fallbackCanvas.height = stageHeight;
+  return fallbackCanvas;
+}
 function render(snapshot: Snapshot) {
-  if (!exactRenderer && !ctx) ctx = canvas.getContext('2d');
+  if (fallbackCanvas) fallbackCanvas.hidden = exactRenderer;
+  const output = exactRenderer ? canvas : fallbackTarget();
+  if (!exactRenderer && !ctx) ctx = output.getContext('2d');
   const wasHidden = askForm.hidden;
   askForm.hidden = snapshot.question === undefined || snapshot.question === null;
   if (!askForm.hidden) {
@@ -256,6 +275,8 @@ play.addEventListener('click', async () => {
     const loaded = await send({ type: 'load', bytes, origin: location.origin, gpuTrace,
       ...(transfer.length ? { canvas: stageControl } : {}) }, 120000, transfer);
     exactRenderer = loaded.exactRenderer === true;
+    stageWidth = loaded.stageWidth && loaded.stageWidth > 0 ? loaded.stageWidth : 480;
+    stageHeight = loaded.stageHeight && loaded.stageHeight > 0 ? loaded.stageHeight : 360;
     if (loaded.snapshot) render(loaded.snapshot);
     const started = await send({ type: 'greenFlag' });
     if (started.snapshot) render(started.snapshot);
@@ -297,8 +318,8 @@ function input(message: Record<string, unknown>) {
 }
 function point(event: PointerEvent) {
   const bounds = canvas.getBoundingClientRect();
-  return { x: (event.clientX - bounds.left) / bounds.width * 480,
-    y: (event.clientY - bounds.top) / bounds.height * 360 };
+  return { x: (event.clientX - bounds.left) / bounds.width * stageWidth,
+    y: (event.clientY - bounds.top) / bounds.height * stageHeight };
 }
 canvas.addEventListener('pointerdown', event => {
   canvas.setPointerCapture(event.pointerId);

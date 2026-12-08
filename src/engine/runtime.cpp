@@ -2028,6 +2028,10 @@ int Runtime::runUntilDone(int maxSteps) {
 }
 
 void Runtime::updateCurrentMSecs() {
+    if (clockOverrideEnabled) {
+        currentMSecs = clockOverrideMSecs;
+        return;
+    }
     // Scratch's Date.now uses the real clock with integer-millisecond
     // precision. An interactive SDL runtime must not advance it by one
     // synthetic millisecond per fast frame: audio progresses in real time

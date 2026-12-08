@@ -341,6 +341,10 @@ public:
 
     // --- 時間 ---
     double currentMSecs = 0;
+    // Embedders may pin the scheduler clock to compare two runtimes at the
+    // exact same logical time. Interactive players leave this disabled.
+    bool clockOverrideEnabled = false;
+    double clockOverrideMSecs = 0;
     double currentStepTime = 1000.0 / 30.0;
     bool turboMode = false;
     bool redrawRequested = false;
@@ -619,6 +623,12 @@ public:
     /// 全スレッド終了まで最大 maxSteps ティック実行
     int runUntilDone(int maxSteps = 10000);
     void updateCurrentMSecs();
+    void setClockOverride(double ms) {
+        clockOverrideEnabled = true;
+        clockOverrideMSecs = ms;
+        currentMSecs = ms;
+    }
+    void clearClockOverride() { clockOverrideEnabled = false; }
 
     // ------------------------------------------------------------ ターゲット --
     void addTarget(Target* target);
