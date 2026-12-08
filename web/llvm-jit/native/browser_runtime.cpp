@@ -242,6 +242,13 @@ int xyo_browser_stop(uint32_t handle) {
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded) return 0;
     instance->runtime->stopAll();
+#ifdef XYO_HAVE_SDL2
+    // The browser only draws inside explicit step calls. A clone removed by
+    // stopAll must disappear in the same stop response even though no next
+    // animation-frame step will run.
+    if (instance->exactRenderer && instance->exactScene)
+        instance->exactScene->draw();
+#endif
     return 1;
 }
 int xyo_browser_key(uint32_t handle, const char* key, int down) {
