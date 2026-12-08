@@ -556,6 +556,9 @@ struct CompiledScript {
     // scripts could permanently hang synchronous invocation. Native fibers
     // and stackless continuations do not use this conservative browser gate.
     bool hasUnboundedLoop = false;
+    // Browser side-module admission must reject recursive procedure cycles:
+    // their recursive-entry yield cannot suspend without a Fiber.
+    bool hasRecursiveProcedure = false;
 };
 
 class JitEngine {

@@ -322,6 +322,12 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     // points are cooperative warp-budget checks: xyo_yield is a no-op without
     // a Fiber. Semantic waits/non-warp scheduler yields still require the
     // interpreter/WASM HotSpot continuation and remain rejected here.
+    if (compiled.hasRecursiveProcedure) {
+        llvm::raw_string_ostream rejectedStream(r->ir);
+        module.print(rejectedStream, nullptr);
+        rejectedStream.flush();
+        return fail("recursive procedure rejected for synchronous browser invocation");
+    }
     if (compiled.hasUnboundedLoop) {
         llvm::raw_string_ostream rejectedStream(r->ir);
         module.print(rejectedStream, nullptr);

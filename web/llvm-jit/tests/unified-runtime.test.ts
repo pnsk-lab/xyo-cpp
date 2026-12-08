@@ -308,6 +308,37 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     } finally { executor.dispose(); pipeline.stop(); }
   });
 
+  test.skipIf(!hasHost || !hasCpp)('recursive non-warp procedures stay off synchronous LLVM admission', async () => {
+    const [{ default: createRuntime }, { default: createCompiler }] = await Promise.all([
+      import(pathToFileURL(host).href),
+      import(pathToFileURL(cpp).href),
+    ]);
+    const runtime = await createRuntime({ wasmMemory: new WebAssembly.Memory({ initial: 2048, maximum: 32768 }) });
+    const compiler = await createCompiler();
+    const pipeline = new LLVMPipeline(new NativeLLVM());
+    const executor = new UnifiedSB3Executor(runtime, pipeline, new BrowserIrCompiler(compiler));
+    const mutation = {
+      tagName: 'mutation', children: [], proccode: 'recurse', argumentids: '[]',
+      argumentnames: '[]', argumentdefaults: '[]', warp: 'false',
+    };
+    const project = { targets: [{
+      isStage: true, name: 'Stage', variables: {}, lists: {}, broadcasts: {}, blocks: {
+        hat: { opcode: 'event_whenflagclicked', next: 'call', parent: null, inputs: {}, fields: {}, topLevel: true },
+        call: { opcode: 'procedures_call', next: null, parent: 'hat', inputs: {}, fields: {}, mutation },
+        def: { opcode: 'procedures_definition', next: 'recall', parent: null, inputs: { custom_block: [1, 'proto'] }, fields: {}, topLevel: true },
+        proto: { opcode: 'procedures_prototype', next: null, parent: 'def', inputs: {}, fields: {}, shadow: true, mutation },
+        recall: { opcode: 'procedures_call', next: null, parent: 'def', inputs: {}, fields: {}, mutation },
+      }, costumes: [], sounds: [], currentCostume: 0, volume: 100, layerOrder: 0,
+    }], monitors: [], extensions: [], meta: { semver: '3.0.0' } };
+    try {
+      await executor.load(pack(project));
+      // Do not green-flag: correct admission is rejection before the no-Fiber
+      // side module can enter an unsuspendable recursive cycle.
+      expect(executor.mode).toBe('interpreter');
+      expect(executor.compileDiagnostic).toContain('recursive procedure rejected');
+    } finally { executor.dispose(); pipeline.stop(); }
+  });
+
   test.skipIf(!hasHost || !hasCpp)('real C++ jitEmitScript executes pen and motion helpers exactly', async () => {
     const [{ default: createRuntime }, { default: createCompiler }] = await Promise.all([
       import(pathToFileURL(host).href),

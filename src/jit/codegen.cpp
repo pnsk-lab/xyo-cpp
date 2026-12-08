@@ -972,6 +972,9 @@ struct Codegen {
     /// conservative for while/until because their condition may eventually
     /// become true; browser synchronous callers use it as a hard rejection.
     bool hasUnboundedLoop = false;
+    /// Procedure call graph contains a cycle. Native fibers can suspend at
+    /// recursive-entry checks; synchronous browser side modules cannot.
+    bool hasRecursiveProcedure = false;
     /// 内部で fiber yield し得る extern "C" ヘルパ。
     /// rt.cpp/rt_blocks.cpp 内の xyo_yield 呼出しと対応（漏れは
     /// fiber=nullptr での同期実行を壊すため新規 yield 追加時は必ず更新）。
@@ -11505,6 +11508,7 @@ struct Codegen {
             if (visits(start)) cyclic.insert(start);
         }
 
+        hasRecursiveProcedure = hasRecursiveProcedure || !cyclic.empty();
         std::unordered_set<Function*> safeRecursive;
         safeRecursiveProcs.clear();
         for (Function* f : cyclic) {
@@ -13011,7 +13015,8 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
             [&](llvm::Function* g) -> bool {
                 auto it = semMemo.find(g);
                 if (it != semMemo.end()) return it->second;
-                if (!semVisiting.insert(g).second) return false;
+                if (!semVisiting.insert(g).second)
+                    return !cg.safeRecursiveProcs.count(g);
                 bool v = false;
                 auto dit = cg.fnSemanticYield.find(g);
                 if (dit != cg.fnSemanticYield.end()) v = dit->second;
@@ -13028,6 +13033,7 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
         out.cooperativeOnly = !semantic(f);
     }
     out.hasUnboundedLoop = cg.hasUnboundedLoop;
+    out.hasRecursiveProcedure = cg.hasRecursiveProcedure;
     procNameMap.clear();
     for (auto& [k, pf] : cg.procFns) procNameMap[k] = pf->getName().str();
     return true;
