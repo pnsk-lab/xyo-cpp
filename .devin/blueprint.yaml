@@ -1,0 +1,44 @@
+# https://docs.devin.ai/onboard-devin/environment-yaml
+# Commands run from the repo root.
+initialize:
+  - name: install bun
+    run: |
+      if [ ! -x "$HOME/.bun/bin/bun" ]; then
+        curl -fsSL https://bun.sh/install | bash
+      fi
+  - name: install emsdk 6.0.12
+    run: |
+      if [ ! -d "$HOME/.emsdk" ]; then
+        git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$HOME/.emsdk"
+      fi
+      "$HOME/.emsdk/emsdk" install 6.0.12
+      "$HOME/.emsdk/emsdk" activate 6.0.12
+maintenance: |
+  (cd web/llvm-jit && "$HOME/.bun/bin/bun" install)
+knowledge:
+  - name: test
+    contents: |
+      cd web/llvm-jit
+      export PATH=/usr/lib/llvm-18/bin:$HOME/.emsdk/node/24.19.0_64bit/bin:$HOME/.bun/bin:$PATH
+      bun test tests
+      bun run check
+      bun run build
+  - name: browser-e2e
+    contents: |
+      cd web/llvm-jit
+      export PATH=$HOME/.emsdk/node/24.19.0_64bit/bin:$HOME/.bun/bin:$PATH
+      bun run test:browser
+      bun run test:browser:player
+      bun run test:browser:pen
+      bun run test:browser:sound
+      bun run test:browser:ask
+      bun run test:browser:webgpu
+  - name: wasm-llvm
+    contents: |
+      source "$HOME/.emsdk/emsdk_env.sh"
+      bash web/llvm-jit/scripts/build-wasm-llvm.sh
+      This bootstrap is expensive and intentionally not part of routine maintenance.
+  - name: notes
+    contents: |
+      Native linker-side tests require LLVM 18 tools first in PATH; system Node 12 is too old, so use the emsdk Node before system Node.
+      Chrome browser tests use /usr/bin/google-chrome-stable when present and otherwise /home/ubuntu/.local/bin/google-chrome.
