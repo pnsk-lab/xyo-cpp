@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <deque>
 #include <dlfcn.h>
 #include <map>
 #include <memory>
@@ -50,7 +51,7 @@ struct Session {
     xyo::Target* target = nullptr;
     std::string top;
     std::vector<void**> slots;
-    std::vector<std::string> strings;
+    std::deque<std::string> strings;
     std::vector<std::string> registeredKeys;
     size_t expectedSlots = 0;
     bool expectedSet = false;
@@ -348,7 +349,7 @@ namespace {
 // variables on every call.
 struct SegmentBinding {
     std::vector<void**> slots;
-    std::vector<std::string> strings;
+    std::deque<std::string> strings;
     size_t expected = 0;
     bool sealed = false;
     SegmentBinding() { live().push_back(this); }
