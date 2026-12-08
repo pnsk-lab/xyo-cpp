@@ -322,6 +322,8 @@ if(EMSCRIPTEN)
   # Embed the canonical WGSL source in the browser WebGPU executor without
   # checking in a second generated copy. Native compilation uses the stub half
   # of gpu_webgpu.cpp and never reads this include.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/gpu_vm.wgsl")
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/gpu_vm.wgsl" XYO_GPU_WGSL_SOURCE)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gpu_vm_wgsl.inc"
        "R\"XYOWGSL(${XYO_GPU_WGSL_SOURCE})XYOWGSL\"")
