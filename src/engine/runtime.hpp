@@ -186,6 +186,13 @@ public:
     std::unique_ptr<JitEngine> jit;   // XYO_JIT 時のみ非 null
     IoDevices ioDevices;
 
+    /// Host-registered trusted script entries used by the internal
+    /// `xyo_compiled_script` scheduler block. Keeping execution behind a real
+    /// Scratch thread preserves green-flag/broadcast ordering, stop behavior,
+    /// clone target resolution, and renderer affinity. Browser dynamic-linking
+    /// hosts populate this after validating and sealing their side modules.
+    std::unordered_map<std::string, ScriptFn> externalScripts;
+
     /// Exact count of interpreter primitive evaluations, including reporters
     /// and repeated control-block checks. Literal/dropdown shadows are not
     /// executable operations. Count mode deliberately bypasses JIT and

@@ -3,9 +3,10 @@ import { LLVMPipeline } from './pipeline';
 import { loadRuntime, loadCppCompiler } from './emscripten-modules';
 import { UnifiedSB3Executor } from './unified-runtime';
 import toolWorkerUrl from './worker.ts?worker&url';
+import { installSdlWorkerShim } from './sdl-worker-shim';
 
 type Request =
-  | { id: number; type: 'load'; bytes: Uint8Array; origin: string }
+  | { id: number; type: 'load'; bytes: Uint8Array; origin: string; canvas?: OffscreenCanvas; gpuTrace?: boolean }
   | { id: number; type: 'greenFlag' | 'step' | 'stop' | 'snapshot' }
   | { id: number; type: 'key'; key: string; down: boolean }
   | { id: number; type: 'mouse'; x: number; y: number; down: boolean; button: number; hasDown: boolean }
@@ -14,6 +15,7 @@ type Request =
   | { id: number; type: 'answer'; text: string };
 
 let runner: UnifiedSB3Executor | undefined;
+let sdlCanvas: OffscreenCanvas | undefined;
 let compiler: LLVMPipeline | undefined;
 let busy = Promise.resolve();
 
@@ -27,6 +29,7 @@ async function dispatch(request: Request): Promise<void> {
     if (request.type === 'load') {
       if (!(request.bytes instanceof Uint8Array) || request.bytes.length > 16 * 1024 * 1024)
         throw Error('SB3 ZIP exceeds 16MiB limit');
+      if (request.gpuTrace) (globalThis as Record<string, unknown>).__xyoGpuTrace = true;
       runner?.dispose();
       compiler?.stop();
       runner = undefined;
@@ -37,11 +40,23 @@ async function dispatch(request: Request): Promise<void> {
         new URL('/llvm-assets/lld-browser.mjs', request.origin),
       );
       compiler = new LLVMPipeline(client);
-      const [runtime, cppCompiler] = await Promise.all([loadRuntime(), loadCppCompiler()]);
+      if (request.canvas) {
+        sdlCanvas = request.canvas;
+        installSdlWorkerShim(sdlCanvas);
+      }
+      const runtimeOptions: Record<string, unknown> = sdlCanvas ? { canvas: sdlCanvas } : {};
+      const [runtime, cppCompiler] = await Promise.all([loadRuntime(runtimeOptions), loadCppCompiler()]);
       runner = new UnifiedSB3Executor(runtime, compiler, cppCompiler);
+      // GPU worker initialization is asynchronous and nested workers only
+      // start once this worker yields. Give WebGPU a short event-loop window
+      // before project execution can begin; unsupported/error states finish
+      // immediately and CPU fallback remains exact.
+      const gpuDeadline = Date.now() + 800;
+      while (runtime._xyo_webgpu_ready() === 0 && Date.now() < gpuDeadline)
+        await new Promise(resolve => setTimeout(resolve, 20));
       await runner.load(request.bytes);
       emit(id, { ok: true, type: 'loaded', mode: runner.mode,
-        backend: runner.compilerBackend, diagnostic: runner.compileDiagnostic,
+        backend: runner.compilerBackend, diagnostic: runner.compileDiagnostic, exactRenderer: runner.exactRenderer,
         snapshot: runner.snapshot(), audio: runner.audioEvents() });
       return;
     }

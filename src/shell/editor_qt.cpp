@@ -3751,7 +3751,7 @@ int xyo::editorMainQt(const char* path, bool danger) {
         return 1;
     }
     ctrl.ed.r = ctrl.sdlR;
-    if (!ctrl.ren.initEmbedded(*rtOwn, ctrl.sdlR)) {
+    if (!ctrl.ren.initEmbedded(*rtOwn, ctrl.sdlR, ctrl.sdlWin)) {
         std::fprintf(stderr, "editor-qt: embedded renderer init failed\n");
         return 1;
     }

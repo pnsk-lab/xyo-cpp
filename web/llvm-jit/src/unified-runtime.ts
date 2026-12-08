@@ -31,8 +31,10 @@ export interface XyoUnifiedModule {
   _xyo_browser_audio_complete(handle: number, id: number): number;
   _xyo_browser_stop(handle: number): number;
   _xyo_browser_snapshot(handle: number): number;
+  _xyo_browser_exact_renderer(handle: number): number;
   _xyo_browser_error(handle: number): number;
   _xyo_browser_abi_descriptor(handle?: number): number;
+  _xyo_webgpu_ready(): number;
   _xyo_llvm_prepare(handle: number, hat: number): number;
   _xyo_llvm_expect_slots(handle: number, count: number): number;
   _xyo_llvm_bind_slot(handle: number, address: number, kind: number, key: number, size: number): number;
@@ -40,7 +42,94 @@ export interface XyoUnifiedModule {
   _xyo_llvm_dlopen(handle: number, path: number): number;
   _xyo_llvm_dlsym(opened: number, name: number): number;
   _xyo_llvm_invoke(handle: number, entry: number): void;
+  _xyo_llvm_register_script(handle: number, key: number, entry: number): number;
   _xyo_llvm_release(handle: number): void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Silence exactly one already-compiled green-flag script in a project copy.
+ * Body blocks may remain as orphans; Scratch only executes blocks reachable
+ * from a hat, and orphan preservation keeps unrelated shared shadows intact.
+ */
+function silenceCompiledScript(project: unknown, targetIndex: number, hat: string): unknown | undefined {
+  if (!isRecord(project) || !Array.isArray(project.targets)) return undefined;
+  let copy: unknown;
+  try { copy = JSON.parse(JSON.stringify(project)); } catch { return undefined; }
+  if (!isRecord(copy) || !Array.isArray(copy.targets)) return undefined;
+  const target = copy.targets[targetIndex];
+  if (!isRecord(target) || !isRecord(target.blocks)) return undefined;
+  const hatBlock = target.blocks[hat];
+  if (!isRecord(hatBlock) || hatBlock.topLevel !== true) return undefined;
+  hatBlock.next = null;
+  return copy;
+}
+
+interface GreenFlagScriptRef { target: number; hat: string }
+interface CompiledSide {
+  ir: RuntimeIR;
+  side: Uint8Array;
+  target: number;
+  hat: string;
+  key: string;
+  exportName: string;
+  entry: number;
+}
+
+const compilableHatOpcodes = new Set([
+  'event_whenflagclicked',
+  'event_whenkeypressed',
+  'event_whenthisspriteclicked',
+  'event_whentouchingobject',
+  'event_whenstageclicked',
+  'event_whenbackdropswitchesto',
+  'event_whengreaterthan',
+  'event_whenbroadcastreceived',
+  'control_start_as_clone',
+]);
+
+function greenFlagScripts(project: unknown): GreenFlagScriptRef[] {
+  if (!isRecord(project) || !Array.isArray(project.targets)) return [];
+  const result: GreenFlagScriptRef[] = [];
+  project.targets.forEach((targetValue, target) => {
+    if (!isRecord(targetValue) || !isRecord(targetValue.blocks)) return;
+    for (const [id, block] of Object.entries(targetValue.blocks)) {
+      if (isRecord(block) && block.topLevel === true &&
+          typeof block.opcode === 'string' && compilableHatOpcodes.has(block.opcode))
+        result.push({ target, hat: id });
+    }
+  });
+  return result;
+}
+
+
+function instrumentCompiledScripts(project: unknown, scripts: CompiledSide[]): unknown | undefined {
+  let copy: unknown;
+  try { copy = JSON.parse(JSON.stringify(project)); } catch { return undefined; }
+  if (!isRecord(copy) || !Array.isArray(copy.targets)) return undefined;
+  for (const script of scripts) {
+    const target = copy.targets[script.target];
+    if (!isRecord(target) || !isRecord(target.blocks)) return undefined;
+    const hatBlock = target.blocks[script.hat];
+    if (!isRecord(hatBlock) || hatBlock.topLevel !== true) return undefined;
+    const bridgeId = '__xyo_compiled_' + script.key;
+    target.blocks[bridgeId] = {
+      opcode: 'xyo_compiled_script',
+      next: null,
+      parent: script.hat,
+      inputs: {},
+      fields: { XYO_KEY: [script.key, null] },
+      topLevel: false,
+      shadow: false,
+    };
+    // Keep the original body as unreachable orphan blocks. The scheduler-visible
+    // bridge preserves exact thread ordering while the trusted LLVM entry does
+    // the atomic straight-line/warp work through the shared xyo Runtime.
+    hatBlock.next = bridgeId;
+  }
+  return copy;
 }
 
 /** Runs a narrowly admitted SB3 script in the same xyo::Runtime as the
@@ -51,6 +140,7 @@ export interface XyoUnifiedModule {
 export class UnifiedSB3Executor {
   readonly handle: number;
   private entry = 0;
+  private compiledSides: CompiledSide[] = [];
   private disposed = false;
   private compiled = false;
   private frontend: RuntimeIR['source'] | undefined;
@@ -66,7 +156,9 @@ export class UnifiedSB3Executor {
 
   get mode(): 'llvm' | 'interpreter' { return this.compiled ? 'llvm' : 'interpreter'; }
   get compilerBackend(): RuntimeIR['source'] | undefined { return this.frontend; }
+  get compiledCount(): number { return this.compiledSides.length; }
   get compileDiagnostic(): string | undefined { return this.fallbackDiagnostic; }
+  get exactRenderer(): boolean { return this.m._xyo_browser_exact_renderer(this.handle) === 1; }
 
   private ensureActive() { if (this.disposed) throw Error('unified executor already disposed'); }
   private withBytes<T>(bytes: Uint8Array, f: (ptr: number) => T): T {
@@ -104,21 +196,114 @@ export class UnifiedSB3Executor {
     this.ensureActive();
     this.m._xyo_llvm_release(this.handle);
     this.entry = 0;
+    this.compiledSides = [];
     this.compiled = false;
     this.frontend = undefined;
     this.fallbackDiagnostic = undefined;
     // No filtering of the project unless compilation and linking succeed.
     let ir: RuntimeIR | undefined;
     let side: Uint8Array | undefined;
+    if (this.cppCompiler) {
+      let archive: Record<string, Uint8Array>;
+      try {
+        let total = 0;
+        archive = unzipSync(sb3, { filter: (file) => {
+          if (file.originalSize > 16 * 1024 * 1024) throw Error('oversized ZIP entry');
+          total += file.originalSize;
+          if (total > 64 * 1024 * 1024) throw Error('oversized ZIP');
+          return true;
+        }});
+      } catch (error) {
+        this.fallbackDiagnostic = error instanceof Error ? error.message : String(error);
+        this.loadBytes(sb3);
+        return;
+      }
+      const json = archive['project.json'];
+      if (!json) { this.loadBytes(sb3); return; }
+      let project: unknown;
+      try { project = JSON.parse(new TextDecoder().decode(json)); }
+      catch { this.loadBytes(sb3); return; }
+      const hats = greenFlagScripts(project);
+      const descriptor = this.readCString(this.m._xyo_browser_abi_descriptor());
+      const compiled: CompiledSide[] = [];
+      const diagnostics: string[] = [];
+      try { this.checkAbi(); } catch (error) {
+        this.fallbackDiagnostic = error instanceof Error ? error.message : String(error);
+        this.loadBytes(sb3);
+        return;
+      }
+      for (const script of hats) {
+        try {
+          const entryName = 'xyo_browser_script_' + compiled.length;
+          const scriptIr = this.cppCompiler.compile(sb3, descriptor, script.target, script.hat, entryName);
+          if (scriptIr.target !== script.target || scriptIr.hat !== script.hat)
+            throw Error('C++ compiler selected a different script');
+          const exportName = scriptIr.entry ?? 'xyo_browser_script';
+          const result = await this.compiler.compile({
+            ir: scriptIr.ir,
+            exports: [exportName, ...scriptIr.slots.map(slot => slot.global)],
+            sideModule: true,
+          });
+          compiled.push({ ir: scriptIr, side: result.binary, target: script.target, hat: script.hat, key: 'xyo_compiled_' + script.target + '_' + compiled.length, exportName, entry: 0 });
+        } catch (error) {
+          if (diagnostics.length < 4)
+            diagnostics.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (!compiled.length) {
+        this.fallbackDiagnostic = diagnostics.join('; ') || 'no green flag scripts admitted';
+        this.loadBytes(sb3);
+        return;
+      }
+      this.ensureActive();
+      const restProject = instrumentCompiledScripts(project, compiled);
+      if (restProject === undefined) {
+        this.loadBytes(sb3);
+        return;
+      }
+      const remainder = zipSync({ ...archive, 'project.json': strToU8(JSON.stringify(restProject)) });
+      this.loadBytes(remainder);
+      let success = false;
+      try {
+        for (let index = 0; index < compiled.length; ++index) {
+          const item = compiled[index]!;
+          if (!this.withCString(item.hat, p => this.m._xyo_llvm_prepare(this.handle, p))) throw this.error();
+          if (!this.m._xyo_llvm_expect_slots(this.handle, item.ir.slots.length)) throw Error('expected slots rejected');
+          const path = '/xyo-compiled-side-' + index + '.wasm';
+          this.m.FS.writeFile(path, item.side);
+          const opened = this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
+          if (!opened) throw this.error();
+          const sym = (name: string): number => this.withCString(name, p => this.m._xyo_llvm_dlsym(opened, p));
+          for (const slot of item.ir.slots) {
+            const address = sym(slot.global);
+            if (!address) throw Error('missing side module slot ' + slot.global);
+            const key = Uint8Array.from(slot.keyHex.match(/../g) ?? [], b => parseInt(b, 16));
+            if (this.withBytes(key, p => this.m._xyo_llvm_bind_slot(this.handle, address, slot.kind, p, key.length)) !== 1)
+              throw Error('side module slot binding rejected');
+          }
+          if (!this.m._xyo_llvm_is_sealed(this.handle)) throw Error('unsealed side module');
+          item.entry = sym(item.exportName);
+          if (!item.entry) throw Error('missing side module entry');
+          if (!this.withCString(item.key, p => this.m._xyo_llvm_register_script(this.handle, p, item.entry)))
+            throw Error('compiled script scheduler registration rejected');
+        }
+        this.compiledSides = compiled;
+        this.compiled = true;
+        this.frontend = 'cpp-jit-emit';
+        success = true;
+      } finally {
+        if (!success) {
+          this.compiledSides = [];
+          this.m._xyo_llvm_release(this.handle);
+          this.loadBytes(sb3);
+        }
+      }
+      if (!success) this.fallbackDiagnostic = 'compiled side module rejected';
+      return;
+    }
     try {
       this.checkAbi();
-      // The restricted admission check is intentionally the same regardless
-      // of frontend. Never run general C++ output without the yield/ABI gate.
       ir = emitRuntimeIR(sb3);
-      if (this.cppCompiler) {
-        const native = this.cppCompiler.compile(sb3, this.readCString(this.m._xyo_browser_abi_descriptor()), ir.target);
-        ir = { ...native, hat: ir.hat };
-      }
       const result = await this.compiler.compile({
         ir: ir.ir,
         exports: ['xyo_browser_script', ...ir.slots.map(s => s.global)],
@@ -146,12 +331,22 @@ export class UnifiedSB3Executor {
     const json = archive['project.json'];
     if (!json) { this.loadBytes(sb3); return; }
     const project = JSON.parse(new TextDecoder().decode(json)) as unknown;
-    const split = splitProjectForLlvm(project);
-    if (!split.ok || split.admitted.length !== 1 || split.skipped.length !== 0 || !ir || !side) {
+    if (!ir || !side) {
       this.loadBytes(sb3);
       return;
     }
-    const remainder = zipSync({ ...archive, 'project.json': strToU8(JSON.stringify(split.rest)) });
+    let restProject: unknown | undefined;
+    if (ir.source === 'cpp-jit-emit') {
+      restProject = silenceCompiledScript(project, ir.target, ir.hat);
+    } else {
+      const split = splitProjectForLlvm(project);
+      if (split.ok && split.admitted.length === 1 && split.skipped.length === 0) restProject = split.rest;
+    }
+    if (restProject === undefined) {
+      this.loadBytes(sb3);
+      return;
+    }
+    const remainder = zipSync({ ...archive, 'project.json': strToU8(JSON.stringify(restProject)) });
     this.loadBytes(remainder);
     let success = false;
     try {

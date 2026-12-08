@@ -3963,7 +3963,7 @@ int editorMainLegacy(const char* path) {
     if (!ed.r) { std::fprintf(stderr, "editor: renderer failed\n"); return 1; }
     ed.textTarget = ed.r;
     // SdlRenderer を共有レンダラへ埋め込む（ステージは stage rect へ描く）
-    if (!ed.ren.initEmbedded(*rtOwn, ed.r)) {
+    if (!ed.ren.initEmbedded(*rtOwn, ed.r, ed.win)) {
         std::fprintf(stderr, "editor: embedded renderer init failed\n");
         return 1;
     }
@@ -4103,7 +4103,7 @@ int editorMainLegacy(const char* path) {
                 ed.ren.~SdlRenderer();
                 rtOwn = std::move(fresh);
                 new (&ed.ren) SdlRenderer();
-                if (ed.ren.initEmbedded(*rtOwn, ed.r)) {
+                if (ed.ren.initEmbedded(*rtOwn, ed.r, ed.win)) {
                     ed.rt = rtOwn.get();
                     ed.selTarget = 0;
                     ed.lastSel = 0;

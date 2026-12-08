@@ -12,6 +12,9 @@
 #include <cmath>
 #include <ctime>
 #include <limits>
+#ifdef __EMSCRIPTEN__
+#include <mutex>
+#endif
 
 // M_PI/M_LN10 não são padrão ISO — fora do POSIX podem não existir em <cmath>
 #ifndef M_PI
@@ -25,6 +28,9 @@
 #include "../engine/block_utility.hpp"
 #include "../engine/runtime.hpp"
 #include "../engine/sequencer.hpp"
+#ifdef __EMSCRIPTEN__
+#include "../gpu/gpu_compile.hpp"
+#endif
 #include "../jit/jit.hpp"
 #include "../model/target.hpp"
 #include "../rt/runtime_helpers.hpp"
@@ -527,12 +533,57 @@ Value opMathop(const ArgValues& a, BlockUtility&) {
 
 // ============================================================= control ====
 
+#ifdef __EMSCRIPTEN__
+extern "C" int32_t xyo_gpu_repeat(JitCtx*, const void*, double);
+#endif
+
 Value ctlRepeat(const ArgValues& a, BlockUtility& u) {
     double times = jsnum::jsRound(num(a, "TIMES"));
     ExecContext& sf = u.stackFrame();
     if (!sf.hasLoopCounter) {
         sf.loopCounter = times;
         sf.hasLoopCounter = true;
+#ifdef __EMSCRIPTEN__
+        // The LLVM JIT emits the same delegation around counted warp loops.
+        // Browser WASM HotSpot modules cannot yet lower GPU bytecode themselves,
+        // so let the interpreter make the first iteration decision as well.
+        // Failure is side-effect free and falls through to the exact CPU loop.
+        StackFrame* frame = u.thread ? u.thread->peekStackFrame() : nullptr;
+        if (frame && frame->warpMode && u.op && u.target() && u.target()->blocks) {
+            if (const Block* source = u.target()->blocks->getBlock(u.op->id)) {
+                std::string gpuWhy;
+                // BlockCached publication is shared by clones and worker
+                // scheduler threads. Serialize the one-time compile/publish;
+                // subsequent GPU-admitted loops take the same short lock.
+                static std::mutex gpuParallelMutex;
+                const gpu::ParallelLoop* parallel = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(gpuParallelMutex);
+                    if (!u.op->gpuParallelChecked) {
+                        if (auto compiled = gpu::compileParallelLoop(
+                                u.target()->blocks, source, &gpuWhy)) {
+                            u.op->gpuParallelLoop =
+                                std::make_shared<gpu::ParallelLoop>(std::move(*compiled));
+                        }
+                        u.op->gpuParallelChecked = true;
+                    }
+                    parallel = static_cast<const gpu::ParallelLoop*>(
+                        u.op->gpuParallelLoop.get());
+                }
+                if (parallel) {
+                    JitCtx ctx{};
+                    ctx.runtime = u.runtime();
+                    ctx.target = u.target();
+                    ctx.thread = u.thread;
+                    ctx.isWarp = true;
+                    const int gpuDone = xyo_gpu_repeat(
+                        &ctx, &parallel->program, times);
+                    if (gpuDone)
+                        sf.loopCounter = 0;
+                }
+            }
+        }
+#endif
     }
     sf.loopCounter--;
     if (sf.loopCounter >= 0) u.startBranch(1, true);
@@ -1515,6 +1566,31 @@ Value procArgBoolean(const ArgValues& a, BlockUtility& u) {
     return p;
 }
 
+Value xyoCompiledScript(const ArgValues&, BlockUtility& u) {
+    if (!u.op || !u.thread || !u.runtime()) return Value::undefined();
+    const auto field = u.op->fields.find("XYO_KEY");
+    if (field == u.op->fields.end() || !field->second.value.isString())
+        return Value::undefined();
+    std::string key;
+    for (char16_t ch : field->second.value.asStrPtr()->view()) {
+        if (!ch || ch >= 128) return Value::undefined();
+        key.push_back(static_cast<char>(ch));
+    }
+    const auto entry = u.runtime()->externalScripts.find(key);
+    if (entry == u.runtime()->externalScripts.end() || !entry->second) {
+        std::fprintf(stderr, "xyo compiled script missing: %s\n", key.c_str());
+        return Value::undefined();
+    }
+    JitCtx ctx{};
+    ctx.thread = u.thread;
+    ctx.target = u.target();
+    ctx.runtime = u.runtime();
+    ctx.sequencer = u.sequencer;
+    ctx.fiber = u.thread->fiber;
+    entry->second(&ctx);
+    return Value::undefined();
+}
+
 } // namespace
 
 // ============================================================ 登録 ====
@@ -1545,6 +1621,7 @@ void registerCoreBlocks(Runtime& rt) {
     prim("operator_round", opRound);
     prim("operator_mathop", opMathop);
 
+    prim("xyo_compiled_script", xyoCompiledScript);
     prim("control_repeat", ctlRepeat);
     prim("control_repeat_until", ctlRepeatUntil);
     prim("control_while", ctlRepeatWhile);

@@ -551,6 +551,11 @@ struct CompiledScript {
     // inlined before the standard LLVM optimization pipeline.
     // Diagnostic metadata only; never part of JitCtx or native ABI.
     uint32_t megaPartialInlined = 0;
+    // Reachable control_forever/while/repeat_until. Browser side modules
+    // cannot suspend at warp watchdog yields, so admitting one of these
+    // scripts could permanently hang synchronous invocation. Native fibers
+    // and stackless continuations do not use this conservative browser gate.
+    bool hasUnboundedLoop = false;
 };
 
 class JitEngine {

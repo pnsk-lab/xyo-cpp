@@ -318,6 +318,15 @@ if(XYO_NUM_TO_STR_DRAGONBOX)
   endif()
 endif()
 target_include_directories(xyo PUBLIC src)
+if(EMSCRIPTEN)
+  # Embed the canonical WGSL source in the browser WebGPU executor without
+  # checking in a second generated copy. Native compilation uses the stub half
+  # of gpu_webgpu.cpp and never reads this include.
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/gpu_vm.wgsl" XYO_GPU_WGSL_SOURCE)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gpu_vm_wgsl.inc"
+       "R\"XYOWGSL(${XYO_GPU_WGSL_SOURCE})XYOWGSL\"")
+  target_include_directories(xyo PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 target_compile_options(xyo PRIVATE -fno-exceptions $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
 
 # Optional in-process Binaryen (independent of XYO_JIT_BACKEND and LLVM).
@@ -375,6 +384,7 @@ if(EMSCRIPTEN)
   # Emscripten: zlib は ports（-sUSE_ZLIB=1）から供給される（zlib 1.3.x）。
   # find_package(ZLIB) は使わず、リンクフラグでポートを有効化する。
   # <zlib.h> は sysroot/include に配置され既定の system include に載る。
+  target_compile_options(xyo PUBLIC -sUSE_ZLIB=1)
   target_link_options(xyo PUBLIC -sUSE_ZLIB=1)
   message(STATUS "zlib (Emscripten port) enabled")
 else()
@@ -662,6 +672,7 @@ elseif(XYO_SDL2 AND EMSCRIPTEN)
   # SDL2 ヘッダは ports 展開後 sysroot/include/SDL2 へ入る。
   set(SDL2_FOUND TRUE)
   target_compile_definitions(xyo PUBLIC XYO_HAVE_SDL2=1 SDL_MAIN_HANDLED=1)
+  target_compile_options(xyo PUBLIC -sUSE_SDL=2)
   target_link_options(xyo PUBLIC -sUSE_SDL=2)
   target_include_directories(xyo PUBLIC ${EMSCRIPTEN_SYSROOT}/include/SDL2)
   message(STATUS "SDL2 (Emscripten port): 'xyo play' canvas renderer enabled")
@@ -786,6 +797,7 @@ if(XYO_BUILD_SHELL)
     #   （OFF = Node の headless CLI: NODERAWFS + EXIT_RUNTIME）。
     option(XYO_WASM_ASYNCIFY "Emscripten: enable Asyncify (browser play)" OFF)
     option(XYO_WASM_BROWSER "Emscripten: emit the browser HTML shell (play)" OFF)
+    option(XYO_WASM_ASSERTIONS "Emscripten: enable runtime assertions in browser shell" OFF)
     # XYO_WASM_JIT: 実行時 wasm 生成 JIT（Phase C）のブリッジを有効化する。
     #   -sIMPORTED_MEMORY で JS 提供の WebAssembly.Memory を共有し、
     #   -sMODULARIZE で createXyo(options) 形式にし、生成モジュールへ
@@ -801,10 +813,13 @@ if(XYO_BUILD_SHELL)
         -sMODULARIZE=1
         -sEXPORT_NAME=createXyo
         -sMAXIMUM_MEMORY=2147483648
-        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_selftest)
+        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_selftest,_xyo_webgpu_warmup)
     endif()
     if(XYO_WASM_ASYNCIFY)
       target_link_options(xyo-cli PRIVATE -sASYNCIFY)
+    endif()
+    if(XYO_WASM_ASSERTIONS)
+      target_link_options(xyo-cli PRIVATE -sASSERTIONS=1)
     endif()
     if(XYO_WASM_BROWSER)
       target_link_options(xyo-cli PRIVATE

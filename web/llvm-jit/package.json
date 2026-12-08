@@ -13,7 +13,12 @@
     "copy:host": "node scripts/copy-host.mjs",
     "test:unified": "bun test tests/unified-runtime.test.ts",
     "copy:toolchain": "node scripts/copy-toolchain.mjs",
-    "test:browser": "bun run tests/browser-e2e.ts"
+    "test:browser": "bun run tests/browser-e2e.ts",
+    "test:browser:player": "bun tests/browser-player-e2e.ts",
+    "test:browser:pen": "bun tests/browser-pen-e2e.ts",
+    "test:browser:sound": "bun tests/browser-sound-e2e.ts",
+    "test:browser:ask": "bun tests/browser-ask-e2e.ts",
+    "test:browser:webgpu": "bun tests/browser-webgpu-pen-e2e.ts"
   },
   "dependencies": {
     "fflate": "^0.8.3",

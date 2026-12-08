@@ -616,8 +616,8 @@ void SdlRenderer::initTargetsAndUi() {
 
 /// 埋め込みモード（エディタ）: renderer を共有し、自前ウィンドウは作らない。
 /// draw() は clear/present せず stageRect_ の領域にだけ描く。
-bool SdlRenderer::initEmbedded(Runtime& rt, SDL_Renderer* renderer) {
-    if (!renderer) return false;
+bool SdlRenderer::initEmbedded(Runtime& rt, SDL_Renderer* renderer, SDL_Window* window) {
+    if (!renderer || !window) return false;
     rt_ = &rt;
     stageW_ = rt.stageWidth;
     stageH_ = rt.stageHeight;
@@ -630,7 +630,7 @@ bool SdlRenderer::initEmbedded(Runtime& rt, SDL_Renderer* renderer) {
     }
     embedded_ = true;
     renderer_ = renderer;
-    window_ = SDL_RenderGetWindow(renderer_);
+    window_ = window;
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     // stageRect_ は setStageRect でセットされるまで 0（描画しない）。
     stageRect_ = IRect{0, 0, 0, 0};

@@ -22,6 +22,7 @@
 #include "../model/variable.hpp"
 #include "gpu_isa.hpp"
 #include "gpu_vulkan.hpp"
+#include "gpu_webgpu.hpp"
 
 namespace xyo {
 
@@ -270,6 +271,11 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
             t->y < req.fenceB || t->y > req.fenceT)
             return 0;
     }
+    // GPU compilation can dispatch before the first interpreted pen block
+    // has lazily created Target::penState. Use the same default-constructed
+    // Scratch pen state here; otherwise the VM would see zeroed HSV fields
+    // (red) instead of Scratch's default blue.
+    if (!t->penState) t->penState = std::make_unique<PenState>();
     if (t->penState) {
         PenState& ps = *t->penState;
         // HSV/size は真値なので recolor（rgba 再計算）不要 — 状態を
@@ -305,9 +311,13 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     // renderer 接続中は GL 経路（ストロークをペン FBO へ直接ラスタ化）。
     // headless/Windows では Vulkan compute executor（ストロークは
     // 描画しない — headless の CPU フォールバックと同じ観測結果）。
+#if defined(__EMSCRIPTEN__)
+    bool execOk = gpu::webgpuExecParallel(req, rt);
+#else
     bool execOk = rt->renderer
                       ? rt->renderer->gpuExecParallel(req)
                       : gpu::vulkanExecParallel(req);
+#endif
     if (!execOk || !req.executed || !req.laneOut) {
         if (dbg)
             std::fprintf(stderr, "xyo-gpu: exec failed (overflow/guard/"

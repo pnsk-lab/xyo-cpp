@@ -140,7 +140,11 @@ bool SdlAudioBank::init(Runtime& rt) {
     // callback only reads immutable Samples published by update().
     // Explicit opt-out preserves the synchronous path for comparisons.
     const char* sync = std::getenv("XYO_AUDIO_SYNC");
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    asyncDecode_ = false;
+#else
     asyncDecode_ = dev_ && !(sync && sync[0] == '1');
+#endif
     if (asyncDecode_) decoder_ = std::thread(&SdlAudioBank::decoderLoop, this);
     return true;
 }

@@ -14,6 +14,7 @@
 #include "core/gc.hpp"
 #include "core/sstr.hpp"
 #include "core/value.hpp"
+#include "blocks/pen_api.hpp"
 #include "engine/runtime.hpp"
 #include "engine/thread.hpp"
 #include "jit/jit.hpp"
@@ -28,6 +29,8 @@
 #include <set>
 #include <string>
 #include <vector>
+
+extern "C" xyo::SStr* const* xyo_ascii_cache();
 
 extern "C" {
 int xyo_browser_internal_enter(void);
@@ -48,7 +51,9 @@ struct Session {
     std::string top;
     std::vector<void**> slots;
     std::vector<std::string> strings;
+    std::vector<std::string> registeredKeys;
     size_t expectedSlots = 0;
+    bool expectedSet = false;
     bool sealed = false;
     std::string error;
 
@@ -84,14 +89,19 @@ struct Session {
     }
 };
 
-std::map<uint32_t, std::unique_ptr<Session>>& sessions() {
-    static std::map<uint32_t, std::unique_ptr<Session>> all;
+struct SessionSet {
+    std::vector<std::unique_ptr<Session>> all;
+    Session* active = nullptr;
+};
+
+std::map<uint32_t, SessionSet>& sessions() {
+    static std::map<uint32_t, SessionSet> all;
     return all;
 }
 
-Session* find(uint32_t handle) {
+Session* findActive(uint32_t handle) {
     auto it = sessions().find(handle);
-    return it == sessions().end() ? nullptr : it->second.get();
+    return it == sessions().end() ? nullptr : it->second.active;
 }
 
 // Every entry point shares browser.cpp's reentrancy guard so LLVM work can
@@ -122,11 +132,19 @@ int xyo_llvm_prepare(uint32_t handle, const char* hatId) {
         return 0;
     }
     xyo_browser_internal_clear(handle);
-    sessions().erase(handle);
-    auto session = std::make_unique<Session>();
+    auto& set = sessions()[handle];
+    // Every prepare describes a new independently linked side module, even
+    // when two targets reuse the same Scratch hat id. Retain prior sessions
+    // in `all`: they own slot storage and GC roots for modules already
+    // registered with the scheduler. Reusing one session here would make a
+    // second module look like an attempt to rebind an already sealed module.
+    auto owned = std::make_unique<Session>();
+    Session* session = owned.get();
     session->handle = handle;
-    session->runtime = runtime;
     session->top = hatId;
+    set.all.push_back(std::move(owned));
+    session->runtime = runtime;
+    session->target = nullptr;
     for (auto* target : runtime->targets) {
         if (!target || !target->isOriginal || !target->blocks) continue;
         if (!target->blocks->getBlock(hatId)) continue;
@@ -143,17 +161,19 @@ int xyo_llvm_prepare(uint32_t handle, const char* hatId) {
     session->ctx.target = session->target;
     session->ctx.runtime = runtime;
     session->ctx.sequencer = runtime->sequencer.get();
-    sessions()[handle] = std::move(session);
+    set.active = session;
     return 1;
 }
 
 int xyo_llvm_expect_slots(uint32_t handle, uint32_t count) {
     Guard guard;
     if (!guard.entered) return 0;
-    auto* session = find(handle);
-    if (!session || count == 0 || count > 64) return 0;
-    if (session->expectedSlots != 0 || !session->slots.empty()) return 0;
+    auto* session = findActive(handle);
+    if (!session || count > 4096) return 0;
+    if (session->expectedSet || !session->slots.empty()) return 0;
+    session->expectedSet = true;
     session->expectedSlots = count;
+    session->sealed = count == 0;
     return 1;
 }
 
@@ -162,10 +182,10 @@ int xyo_llvm_expect_slots(uint32_t handle, uint32_t count) {
 int xyo_llvm_bind_slot(uint32_t handle, void** slot, int kind, const uint8_t* key, size_t size) {
     Guard guard;
     if (!guard.entered) return 0;
-    auto* session = find(handle);
-    if (!session || !session->target || !slot || !key || *slot) return 0;
+    auto* session = findActive(handle);
+    if (!session || !session->target || !slot || !key || *slot || session->sealed) return 0;
     for (auto* p : session->slots) if (p == slot) return 0;
-    if (kind != 0 && kind != 1 && kind != 2 && kind != 3) return 0;
+    if (kind < 0 || kind > 6) return 0;
     if ((kind == 0 || kind == 1) && size && std::memchr(key, 0, size)) return 0;
     if (kind == 3 && (size & 1)) return 0;
     {
@@ -177,6 +197,15 @@ int xyo_llvm_bind_slot(uint32_t handle, void** slot, int kind, const uint8_t* ke
     if (kind == 0 || kind == 1) {
         session->strings.emplace_back(reinterpret_cast<const char*>(key), size);
         value = const_cast<char*>(session->strings.back().c_str());
+    } else if (kind == 4) {
+        value = const_cast<xyo::SStr**>(xyo_ascii_cache());
+    } else if (kind == 5) {
+        value = reinterpret_cast<void*>(xyo::penrt::movedHook());
+    } else if (kind == 6) {
+        // WebGPU compilation is deliberately not yet wired here. A null program
+        // makes generated code take its exact CPU fallback, while still letting
+        // the slot participate in the expect/seal ABI validation.
+        value = nullptr;
     } else if (kind == 2) {
         std::string s(reinterpret_cast<const char*>(key), size);
         auto sep = s.find('\1');
@@ -214,7 +243,7 @@ int xyo_llvm_bind_slot(uint32_t handle, void** slot, int kind, const uint8_t* ke
 int xyo_llvm_is_sealed(uint32_t handle) {
     Guard guard;
     if (!guard.entered) return 0;
-    auto* session = find(handle);
+    auto* session = findActive(handle);
     return session && session->sealed ? 1 : 0;
 }
 
@@ -222,14 +251,15 @@ int xyo_llvm_is_sealed(uint32_t handle) {
 void* xyo_llvm_dlopen(uint32_t handle, const char* path) {
     Guard guard;
     if (!guard.entered) return nullptr;
-    auto* session = find(handle);
+    auto* session = findActive(handle);
     if (!session || !path) {
         setError(handle, "LLVM dlopen requires a prepared session and a path");
         return nullptr;
     }
     void* opened = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!opened) {
-        setError(handle, "dlopen failed");
+        const char* detail = dlerror();
+        setError(handle, detail && *detail ? detail : "dlopen failed");
         return nullptr;
     }
     Session::handleOwners()[opened] = session;
@@ -252,11 +282,29 @@ int xyo_llvm_dlclose(void* opened) {
     return dlclose(opened);
 }
 
+// Registers a sealed side-module entry behind a scheduler-visible internal
+// block key. The interpreter invokes it with the real Thread/Target context
+// exactly where the original green-flag body would run.
+int xyo_llvm_register_script(uint32_t handle, const char* key, void* entry) {
+    Guard guard;
+    if (!guard.entered) return 0;
+    auto* session = findActive(handle);
+    if (!session || !session->runtime || !session->sealed || !entry || !key || !*key) return 0;
+    for (const char* p = key; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (!(c == '_' || c == '-' || (c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return 0;
+    }
+    session->runtime->externalScripts[key] = reinterpret_cast<xyo::ScriptFn>(entry);
+    session->registeredKeys.emplace_back(key);
+    return 1;
+}
+
 // Silent refusal by design: unsealed or foreign bindings never execute.
 void xyo_llvm_invoke(uint32_t handle, void* entry) {
     Guard guard;
     if (!guard.entered) return;
-    auto* session = find(handle);
+    auto* session = findActive(handle);
     if (!entry || !session || !session->target || !session->sealed) return;
     reinterpret_cast<xyo::ScriptFn>(entry)(&session->ctx);
 }
@@ -264,6 +312,14 @@ void xyo_llvm_invoke(uint32_t handle, void* entry) {
 void xyo_llvm_release(uint32_t handle) {
     Guard guard;
     if (!guard.entered) return;
+    auto it = sessions().find(handle);
+    if (it != sessions().end()) {
+        for (const auto& session : it->second.all) {
+            if (!session || !session->runtime) continue;
+            for (const std::string& key : session->registeredKeys)
+                session->runtime->externalScripts.erase(key);
+        }
+    }
     sessions().erase(handle);
 }
 
@@ -272,7 +328,7 @@ void xyo_llvm_release(uint32_t handle) {
 xyo::Variable* xyo_llvm_variable(uint32_t handle, const char* id) {
     Guard guard;
     if (!guard.entered) return nullptr;
-    auto* session = find(handle);
+    auto* session = findActive(handle);
     if (!session || !session->target || !id) return nullptr;
     return session->target->lookupVariableById(id);
 }

@@ -279,10 +279,8 @@ bool execute(Sequencer& sequencer, Thread& thread) {
                              opCached->opcode.c_str());
         }
 
-        if (opCached->primitiveContext) {
-            g_util.op = opCached;
-            g_util.primitiveContext = opCached->primitiveContext;
-        }
+        g_util.op = opCached;
+        g_util.primitiveContext = opCached->primitiveContext;
         const Value rv = opCached->blockFunction
             ? opCached->blockFunction(opCached->argValues, g_util)
             : Value::undefined();

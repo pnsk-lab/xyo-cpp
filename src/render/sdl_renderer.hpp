@@ -101,7 +101,7 @@ public:
     /// 埋め込みモード（エディタ）: 既存の SDL_Renderer を共有して
     /// ステージをその中の 1 領域へ描く。ウィンドウは作らない。
     /// renderer の寿命は呼び出し側が管理する（このオブジェクトは破棄しない）。
-    bool initEmbedded(Runtime& rt, SDL_Renderer* renderer);
+    bool initEmbedded(Runtime& rt, SDL_Renderer* renderer, SDL_Window* window);
     /// 埋め込み時のステージ表示矩形（renderer のクライアント座標）を設定。
     /// 描画・pick・マウス座標変換の基準になる。
     void setStageRect(const IRect& r);

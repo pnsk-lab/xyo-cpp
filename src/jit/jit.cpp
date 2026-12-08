@@ -1256,8 +1256,12 @@ const CompiledScript* JitEngine::compile(Thread& thread, Runtime& runtime,
     // XYO_JIT_ASYNC=0/1 overrides and retain synchronous behavior for CLI
     // benchmark/test runs without a renderer. OSR remains separately opt-in.
     const char* asyncSetting = std::getenv("XYO_JIT_ASYNC");
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    const bool wantAsync = false;
+#else
     const bool wantAsync = asyncSetting
         ? asyncSetting[0] == '1' : runtime.renderer != nullptr;
+#endif
     const bool asyncEnabled = jitMode() == JitMode::HotSpot &&
         jitLazyMode() != JitLazyMode::On && wantAsync;
     if (asyncEnabled) {

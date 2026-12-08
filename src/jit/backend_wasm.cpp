@@ -7,6 +7,8 @@
 #include "../wasm/hot_jit.hpp"
 #include "../wasm/wasm_compile.hpp"
 #include "../wasm/wasm_emit.hpp"
+#include "../gpu/gpu_compile.hpp"
+#include "../gpu/gpu_webgpu.hpp"
 #include "../ir/cfg_lower_wasm.hpp"
 #include "../ir/scratch_numeric_kernel.hpp"
 #include "../ir/execution_abi.hpp"
@@ -335,6 +337,22 @@ public:
             hat == "control_start_as_clone";
         if (!thread.target || !thread.blockContainer || !staticHat ||
             thread.stackClick || thread.updateMonitor) return {};
+
+        // Browser WASM modules cannot yet lower xyo's GPU bytecode. A counted
+        // warp loop admitted by the shared GPU compiler therefore stays in
+        // the interpreter, whose control_repeat primitive delegates the whole
+        // loop to WebGPU. This intentionally avoids compiling only the loop's
+        // non-GPU surroundings: the loop body is the hot part, and a silent
+        // CPU WASM version would defeat the GPU path.
+        if (gpu::webgpuExecSupported()) {
+            for (const Block& node : source.script.nodes) {
+                if (node.opcode != "control_repeat") continue;
+                const Block* live = thread.blockContainer->getBlock(node.id);
+                if (!live) continue;
+                if (gpu::compileParallelLoop(thread.blockContainer, live))
+                    return {};
+            }
+        }
 
         wasm::Program program;
         if (!wasm::lowerCapturedScript(source.script, program) ||

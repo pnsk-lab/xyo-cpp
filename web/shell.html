@@ -32,7 +32,7 @@
 <body>
 <div id="bar">
   <b>xyo</b>
-  <span id="hint">Scratch/TurboWarp 互換ランタイム（WASM・interp）</span>
+  <span id="hint">Scratch/TurboWarp 互換ランタイム（WASM HotSpot JIT）</span>
   <label class="btn">sb3 を開く<input id="file" type="file" accept=".sb3,.sb2" hidden></label>
   <span id="status"></span>
 </div>
@@ -60,7 +60,33 @@ function runProject(name, bytes) {
   Module.canvas = canvas;
   setStatus('running ' + name);
   // main は play ループ。Asyncify により sleep/poll でブラウザへ譲る。
-  Module.callMain(['play', path]);
+  var args = ['play', path];
+  try {
+    var q = new URLSearchParams(location.search);
+    var jit = q.get('jit');
+    if (jit) args.push('--jit', jit);
+    if (q.get('gpuTrace')) globalThis.__xyoGpuTrace = true;
+  } catch (e) {}
+  function start() { Module.callMain(args); }
+  // play auto-clicks the green flag. Give the one-time asynchronous WebGPU
+  // worker/pipeline warm-up a chance to finish so the first warp loop does
+  // not conservatively fall back to the CPU merely because loading raced it.
+  try {
+    var gpuWorker = globalThis.__xyoWebgpuWorker;
+    if (gpuWorker && Atomics.load(gpuWorker.ctrl, 2) === 0) {
+      var waited = 0;
+      var timer = setInterval(function() {
+        waited += 20;
+        var state = Atomics.load(gpuWorker.ctrl, 2);
+        if (state !== 0 || waited >= 2000) {
+          clearInterval(timer);
+          start();
+        }
+      }, 20);
+      return;
+    }
+  } catch (e) {}
+  start();
 }
 
 function handleFile(f) {
@@ -93,6 +119,10 @@ document.addEventListener('drop', function (e) {
     handleFile(e.dataTransfer.files[0]);
 });
 Module.onRuntimeInitialized = function () {
+  // Start WebGPU adapter/pipeline compilation before the first project tick.
+  // Actual dispatches are still synchronous through SharedArrayBuffer; if the
+  // worker is not ready yet, the GPU helper conservatively uses its CPU path.
+  try { if (Module._xyo_webgpu_warmup) Module._xyo_webgpu_warmup(); } catch (e) {}
   // ?sb3=<url> で起動時に自動ロード（デモ・ブラウザ自動検証用）。
   var url = null;
   try { url = new URLSearchParams(location.search).get('sb3'); } catch (e) {}
@@ -107,5 +137,17 @@ Module.onRuntimeInitialized = function () {
 };
 </script>
 {{{ SCRIPT }}}
+<script>
+// XYO_WASM_JIT builds are MODULARIZE factories. Interpreter-only builds
+// still auto-initialize through the same generated script, so invoke the
+// factory only when it exists.
+if (typeof createXyo === 'function') {
+  setStatus('loading runtime');
+  createXyo(Module).catch(function (e) {
+    setStatus('runtime error: ' + (e && e.message || e));
+    console.error(e);
+  });
+}
+</script>
 </body>
 </html>

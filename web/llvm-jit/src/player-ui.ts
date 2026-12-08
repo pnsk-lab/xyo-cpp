@@ -14,7 +14,7 @@ type Snapshot = { targets: Sprite[]; pen: Stroke[]; question?: string | null };
 type AudioEvent = { kind: number; id: number; format: string; bytes: Uint8Array;
   volume: number; pitch: number; pan: number };
 type Response = { id: number; ok: boolean; type: string; mode?: string; backend?: string;
-  diagnostic?: string; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
+  diagnostic?: string; exactRenderer?: boolean; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
 
 const canvas = document.querySelector<HTMLCanvasElement>('#stage')!;
 const file = document.querySelector<HTMLInputElement>('#project')!;
@@ -26,7 +26,9 @@ const askForm = document.querySelector<HTMLFormElement>('#ask-form')!;
 const askQuestion = document.querySelector<HTMLElement>('#ask-question')!;
 const askAnswer = document.querySelector<HTMLInputElement>('#ask-answer')!;
 const variablePanel = document.querySelector<HTMLElement>('#player-vars')!;
-const ctx = canvas.getContext('2d')!;
+let ctx: CanvasRenderingContext2D | null = null;
+let exactRenderer = false;
+let stageControl: OffscreenCanvas | undefined;
 const penCanvas = document.createElement('canvas');
 penCanvas.width = 480; penCanvas.height = 360;
 const pen = penCanvas.getContext('2d')!;
@@ -104,7 +106,7 @@ function reset() {
   attach();
   running = false;
 }
-function send(request: Record<string, unknown>, ms = 15000): Promise<Response> {
+function send(request: Record<string, unknown>, ms = 15000, transfer: Transferable[] = []): Promise<Response> {
   return new Promise((resolve, reject) => {
     const id = ++counter;
     const timeout = window.setTimeout(() => {
@@ -112,7 +114,7 @@ function send(request: Record<string, unknown>, ms = 15000): Promise<Response> {
       reject(Error('worker timeout'));
     }, ms);
     pending.set(id, { resolve, reject, timeout });
-    worker.postMessage({ ...request, id });
+    worker.postMessage({ ...request, id }, transfer);
   });
 }
 function drawSprite(context: CanvasRenderingContext2D, sprite: Sprite) {
@@ -135,12 +137,15 @@ function drawSprite(context: CanvasRenderingContext2D, sprite: Sprite) {
   context.restore();
 }
 function render(snapshot: Snapshot) {
+  if (!exactRenderer && !ctx) ctx = canvas.getContext('2d');
   const wasHidden = askForm.hidden;
   askForm.hidden = snapshot.question === undefined || snapshot.question === null;
   if (!askForm.hidden) {
     askQuestion.textContent = snapshot.question ?? '';
     if (wasHidden) { askAnswer.value = ''; askAnswer.focus(); }
   }
+  const ordered = [...snapshot.targets].sort((a, b) => a.layerOrder - b.layerOrder || a.drawableId - b.drawableId);
+  if (!exactRenderer) {
   for (const event of snapshot.pen ?? []) {
     if (event.type === 'clear') pen.clearRect(0, 0, 480, 360);
     else if (event.type === 'stamp') {
@@ -166,21 +171,21 @@ function render(snapshot: Snapshot) {
       }
     }
   }
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 480, 360);
-  const ordered = [...snapshot.targets].sort((a, b) => a.layerOrder - b.layerOrder || a.drawableId - b.drawableId);
-  for (const sprite of ordered) if (sprite.isStage) drawSprite(ctx, sprite);
-  ctx.drawImage(penCanvas, 0, 0);
-  for (const sprite of ordered) if (!sprite.isStage) drawSprite(ctx, sprite);
+  ctx!.fillStyle = '#fff'; ctx!.fillRect(0, 0, 480, 360);
+  for (const sprite of ordered) if (sprite.isStage) drawSprite(ctx!, sprite);
+  ctx!.drawImage(penCanvas, 0, 0);
+  for (const sprite of ordered) if (!sprite.isStage) drawSprite(ctx!, sprite);
   for (const sprite of ordered) {
     if (!sprite.visible || !sprite.bubbleText) continue;
     const text = sprite.bubbleText.slice(0, 90);
-    ctx.font = '13px system-ui';
-    const width = Math.min(260, ctx.measureText(text).width + 24);
+    ctx!.font = '13px system-ui';
+    const width = Math.min(260, ctx!.measureText(text).width + 24);
     const x = Math.max(0, Math.min(480 - width, 260 + sprite.x));
     const y = Math.max(22, Math.min(342, 130 - sprite.y));
-    ctx.fillStyle = '#fff'; ctx.strokeStyle = '#b6b6b6'; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.roundRect(x, y - 18, width, 27, 10); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#222'; ctx.fillText(text, x + 10, y, width - 16);
+    ctx!.fillStyle = '#fff'; ctx!.strokeStyle = '#b6b6b6'; ctx!.lineWidth = 1;
+    ctx!.beginPath(); ctx!.roundRect(x, y - 18, width, 27, 10); ctx!.fill(); ctx!.stroke();
+    ctx!.fillStyle = '#222'; ctx!.fillText(text, x + 10, y, width - 16);
+  }
   }
   const variables: string[] = [];
   for (const target of snapshot.targets) {
@@ -238,19 +243,28 @@ play.addEventListener('click', async () => {
   // Must unlock AudioContext synchronously in response to a user gesture.
   audioContext ??= new AudioContext();
   void audioContext.resume();
-  reset();
+  stopAudio();
   warn('xyo-cppのプロジェクトを読み込み中…');
   try {
     const bytes = await readProject(file.files[0]);
-    const loaded = await send({ type: 'load', bytes, origin: location.origin }, 120000);
+    let transfer: Transferable[] = [];
+    if (!stageControl && typeof canvas.transferControlToOffscreen === 'function') {
+      stageControl = canvas.transferControlToOffscreen();
+      transfer = [stageControl];
+    }
+    const gpuTrace = new URLSearchParams(location.search).get('gpuTrace') === '1';
+    const loaded = await send({ type: 'load', bytes, origin: location.origin, gpuTrace,
+      ...(transfer.length ? { canvas: stageControl } : {}) }, 120000, transfer);
+    exactRenderer = loaded.exactRenderer === true;
     if (loaded.snapshot) render(loaded.snapshot);
     const started = await send({ type: 'greenFlag' });
     if (started.snapshot) render(started.snapshot);
     running = true;
     stop.disabled = false;
-    warn(loaded.mode === 'llvm'
+    warn((loaded.mode === 'llvm'
       ? `LLVM JIT: ${loaded.backend}`
-      : 'インタプリタで実行中' + (loaded.diagnostic ? `（${loaded.diagnostic}）` : ''));
+      : 'インタプリタで実行中' + (loaded.diagnostic ? `（${loaded.diagnostic}）` : ''))
+      + (exactRenderer ? ' / SDL renderer' : ''));
     canvas.focus();
   } catch (error) { running = false; warn('エラー: ' + String(error)); }
   finally { play.disabled = false; }

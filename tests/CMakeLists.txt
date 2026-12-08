@@ -2499,6 +2499,7 @@ if(XYO_JIT AND XYO_JIT_BACKEND STREQUAL "llvm" AND NOT EMSCRIPTEN)
       # Real ORC JITLink callback lifecycle (not manual leases):
       # PostFixup -> notifyEmitted -> notifyRemovingResources, including
       # transfer and generational reloads. GC is always prohibited.
+      if(LLVM_VERSION_MAJOR GREATER_EQUAL 19)
       add_executable(xyo-rt001-orc-fde-link-plugin-smoke
         platform/rt_orc_fde_link_plugin_smoke.cpp)
       target_include_directories(xyo-rt001-orc-fde-link-plugin-smoke
@@ -2512,6 +2513,7 @@ if(XYO_JIT AND XYO_JIT_BACKEND STREQUAL "llvm" AND NOT EMSCRIPTEN)
         PRIVATE -fno-exceptions -fno-rtti)
       add_test(NAME xyo-rt001-orc-fde-link-plugin-smoke
         COMMAND xyo-rt001-orc-fde-link-plugin-smoke)
+      endif()
     endif()
   endif()
   if(Python3_EXECUTABLE)

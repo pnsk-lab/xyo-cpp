@@ -1,12 +1,14 @@
-# WASM (Emscripten) ビルド — Phase A
+# WASM (Emscripten) ビルド / Web Port
 
 xyo-cpp を WebAssembly へクロスコンパイルする手順と、その技術的制約・
 ロードマップ。ツールチェーンは **Emscripten（emsdk）**。
 
-> **Phase A の範囲**: インタプリタ（interp）のみ + SDL2 canvas 描画 +
-> headless `run`/`dump`/`test`。**JIT は無効**。GPU（Vulkan/GL compute・
-> GPU ペン層）は CPU フォールバック。WebGPU / WASM モジュール化 JIT は
-> §5 のロードマップ（Phase B / C）を参照。
+> **現在の統合 Web Port は [web/llvm-jit](../web/llvm-jit/README.md)**。実 C++
+> `jitEmitScript`・wasm32 LLVM/llc/lld・WASM HotSpot JIT・SDL renderer・WebGPU
+> compute を含む。末尾の「ブラウザ Web Port / LLVM-in-WASM JIT」を参照。
+>
+> 以下の Phase A 記述は、最小 SDL/headless ビルドの歴史的・再現用手順である。
+> Phase A 単体ではインタプリタのみで JIT は無効、GPU は CPU fallback だった。
 
 ---
 
@@ -144,8 +146,8 @@ ID）はバックエンド非依存**なのでそのまま流用できる。差�
 
 **ネイティブの LLVM ORC JIT はブラウザでは原理的に動かない**（§7）。方式は
 「**wasm ランタイム自身が wasm バイナリを生成し、JS が
-`WebAssembly.instantiate` で読み込んで実行する**」に確定した。ランタイムは
-wasm なので LLVM を積めず、**wasm エンコーダは自前で書く**。
+`WebAssembly.instantiate` で読み込んで実行する**」に確定した。ランタイムに
+ネイティブ LLVM ORC は積めない。そのため WASM HotSpot では **wasm エンコーダを自前で書き**、統合 Web Port では別途 wasm32 LLVM/llc/lld 自体を browser で実行して PIC side module を作る。
 
 #### 確立済みのアーキテクチャ（実機検証済み）
 
@@ -313,12 +315,16 @@ TurboWarp は `blocks` を JS オブジェクトとして**挿入順**にイテ�
 - `xyo gui` / `xyo edit` はブラウザシェル未対応（`play` のみ）。
 - WASM のスタックは既定 64KiB → 本ビルドは `-sSTACK_SIZE=5242880`（5MiB）。
 
-## ブラウザ内 LLVM JIT（2026-11-05）
+## ブラウザ Web Port / LLVM-in-WASM JIT（2026-12-08 更新）
 
-[web/llvm-jit](../web/llvm-jit/README.md) に xyo-editor の LLVM WebAssembly コンパイル基盤と実ランタイム統合ホストを移植した。現行 xyo-cpp の C++ `jitEmitScript` を wasm32 LLVM 19.1.7 に対してビルドし、ブラウザ内の wasm32 LLVM `llc` → wasm32 LLD → Emscripten `MAIN_MODULE=2` の `dlopen` で、インタプリタと同じ `xyo::Runtime` の変数を更新する。
+[web/llvm-jit](../web/llvm-jit/README.md) が現在の統合 Web Port。実 C++ `jitEmitScript` を wasm32 LLVM 19.1.7 上で動かし、ブラウザ内の wasm32 `llc`/`lld` が作る PIC side module を、xyo 本体 Runtime・インタプリタ・WASM HotSpot JIT・SDL renderer と同じ Emscripten `MAIN_MODULE=1` インスタンスへ `dlopen` する。
 
-**検証済み:** Emscripten 6.0.12、LLVM 19.1.7 でコンパイラ・リンカ・ホストをビルド。Bun/Node の全WASM統合テストと、ヘッドレスGoogle ChromeでのVite+Worker+SB3読み込み+LLVM実行テストに成功（値 `42`）。ABI比較とAOTスロットの束縛、非対応スクリプトのインタプリタフォールバックも動作する。
+現行では LLVM 化の対象は意味論的に yield しない top-level event script（直線スクリプトと cooperative warp script）。コンパイル済み entry は内部 `xyo_compiled_script` ブロック経由で通常の Scratch scheduler に載るため、インタプリタ script と混在しても green flag/event/target 順序・stop・clone target は変えない。yield する script は同じ Runtime の interpreter/WASM HotSpot に残る。
 
-**制限:** LLVMは単一緑旗スクリプトの直線的な数値変数代入・加算のみ。ループ／yield／並列スケジューラ／クローン等はLLVM化しない。ブラウザのレンダラ・音声・ペン・ユーザー入力ブリッジは未接続。実行する動的モジュールはホストとメモリ共有し、サンドボックスではない。
+GPU-admissible な warp `repeat` は、WebGPU 対応 browser では LLVM side module へ埋め込まず、既存の xyo GPU 解析・f32 VM バイトコードを WGSL compute worker で実行する。結果と pen record は Scratch 順序で Runtime/renderer へ書き戻す。WebGPU が無い環境では exact CPU fallback。
+
+**検証済み:** Node/Bun で LLVM warp repeat・pen/motion・key event・mixed scheduler・fixture parity、Chrome で OffscreenCanvas SDL renderer（SVG/mouse drag/keyboard/stop）、pen、WebAudio `sound_playuntildone`、ask-and-wait、WebGPU warp repeat + pen replay。詳細とコマンドは [web/llvm-jit/README.md](../web/llvm-jit/README.md)。
+
+**制限:** semantic yield の LLVM continuation、native ORC/Fiber/OSR/Mega/MLIR/AOT の browser 完全対応、direct WebGPU stage compositor は未完。動的 module はホストと線形メモリを共有する信頼コードであり sandbox ではない。
 
 再現手順と `bun run test:browser` は上記READMEを参照。ビルド生成物はGit管理しない。ネイティブ ORC JIT と従来の自前WASMエンコーダは変更しない。

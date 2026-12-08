@@ -23,6 +23,8 @@ export interface RuntimeIR {
   slots: RuntimeSlot[];
   hat: string;
   target: number;
+  /** Exported entry function for C++ jitEmitScript output. */
+  entry?: string;
   /** This is a limited compatibility lowering, not xyo's C++ jitEmitScript. */
   source: 'typescript-restricted' | 'cpp-jit-emit';
 }

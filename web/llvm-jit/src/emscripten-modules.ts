@@ -1,7 +1,7 @@
 import { BrowserIrCompiler, type XyoBrowserIrModule } from './browser-ir-compiler';
 import type { XyoUnifiedModule } from './unified-runtime';
 
-export async function loadEmscriptenModule<T>(stem: string): Promise<T> {
+export async function loadEmscriptenModule<T>(stem: string, extraOptions: Record<string, unknown> = {}): Promise<T> {
   if (!/^[a-z][a-z0-9_]*$/.test(stem)) throw Error('invalid Emscripten artifact name');
   const root = '/llvm-assets/';
   const [javascript, binary] = await Promise.all([
@@ -17,15 +17,29 @@ export async function loadEmscriptenModule<T>(stem: string): Promise<T> {
     default: (options: {
       wasmBinary: Uint8Array<ArrayBuffer>;
       locateFile: (path: string) => string;
+      wasmMemory?: WebAssembly.Memory;
     }) => Promise<T>
   };
   if (typeof imported.default !== 'function') throw Error('invalid Emscripten factory');
-  return imported.default({
+  const options: {
+    wasmBinary: Uint8Array<ArrayBuffer>;
+    locateFile: (path: string) => string;
+    wasmMemory?: WebAssembly.Memory;
+    [key: string]: unknown;
+  } = {
     wasmBinary: new Uint8Array(await binary.arrayBuffer()),
     locateFile: (path) => new URL(root + path, self.location.origin).href,
-  });
+    ...extraOptions,
+  };
+  if (stem === 'xyo_browser_unified') {
+    // xyo's WASM HotSpot modules import the runtime memory directly. Supplying
+    // the main memory here gives JS a stable object to pass to those instances.
+    options.wasmMemory = new WebAssembly.Memory({ initial: 2048, maximum: 32768 });
+  }
+  return imported.default(options);
 }
-export const loadRuntime = () => loadEmscriptenModule<XyoUnifiedModule>('xyo_browser_unified');
+export const loadRuntime = (extraOptions: Record<string, unknown> = {}) =>
+  loadEmscriptenModule<XyoUnifiedModule>('xyo_browser_unified', extraOptions);
 
 export async function loadCppCompiler(): Promise<BrowserIrCompiler | undefined> {
   try {

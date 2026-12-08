@@ -26,7 +26,7 @@ function fakeCompiler(descriptor: string, error?: string) {
   const fallback = emitRuntimeIR(source);
   const irPtr = str(fallback.ir);
   const metaPtr = str(JSON.stringify({
-    version: 1, targetIndex: 0, targetTriple: 'wasm32-unknown-emscripten', dataLayout: layout,
+    version: 1, targetIndex: 0, hat: 'hat', targetTriple: 'wasm32-unknown-emscripten', dataLayout: layout,
     abiDescriptor: descriptor + ';triple=wasm32-unknown-emscripten;layout=' + layout, slots: fallback.slots,
   }));
   const errorPtr = str(error ?? '');

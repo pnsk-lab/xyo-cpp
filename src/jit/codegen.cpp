@@ -968,6 +968,10 @@ struct Codegen {
     std::unordered_map<llvm::Function*, bool> fnSemanticYield;
     std::unordered_map<llvm::Function*, std::vector<llvm::Function*>>
         callEdges;
+    /// Reachable potentially non-terminating Scratch loop. This metadata is
+    /// conservative for while/until because their condition may eventually
+    /// become true; browser synchronous callers use it as a hard rejection.
+    bool hasUnboundedLoop = false;
     /// 内部で fiber yield し得る extern "C" ヘルパ。
     /// rt.cpp/rt_blocks.cpp 内の xyo_yield 呼出しと対応（漏れは
     /// fiber=nullptr での同期実行を壊すため新規 yield 追加時は必ず更新）。
@@ -1005,6 +1009,18 @@ struct Codegen {
         // Mark warp-budget sampling so the stackless lowering does not turn
         // it into a coroutine suspension (it is a cooperative Fiber switch,
         // not a semantic continuation).
+        call->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
+        return call;
+    }
+
+    // emitWarpDeadlineCheck is only reached from the warp arm of a loop
+    // scheduler. xyo_loop_yield retains its dynamic non-warp check, but that
+    // arm is unreachable here; the call is therefore a cooperative stuck /
+    // GC-budget poll rather than a semantic Scratch scheduler yield. Keep it
+    // in fnDirect for mayYield, not fnSemanticYield for cooperativeOnly.
+    llvm::Value* callCooperativeLoopYield() {
+        if (fn) fnDirect[fn] = true;
+        auto* call = b.CreateCall(decl("xyo_loop_yield", voidt, {ptrt}), {ctxArg});
         call->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
         return call;
     }
@@ -1621,7 +1637,7 @@ struct Codegen {
             transientBeforeHandoff();
             emitPortableLoopCheckpoint();
             emitNestedOsrYieldCheckpoint();
-            call1("xyo_loop_yield", voidt, ctxArg);
+            callCooperativeLoopYield();
             transientAfterHandoff();
             b.CreateBr(done);
             if (handoff) layqEmitHandoff(handoff, done);
@@ -1699,7 +1715,10 @@ struct Codegen {
         spillPromoted();
         emitPortableLoopCheckpoint();
         emitNestedOsrYieldCheckpoint();
-        call1("xyo_yield", voidt, ctxArg);
+        // layqEmitHandoff is used only by warp deadline / stop-epoch polls.
+        // It is not a semantic non-warp per-iteration Scratch yield, so keep
+        // cooperativeOnly accurate for synchronous browser/Mega execution.
+        callCooperativeYield();
         reloadPromoted();
         transientAfterHandoff();
         if (!layqOff()) {
@@ -1816,11 +1835,22 @@ struct Codegen {
         // those that normally bypass the full helper via xyo_yield_fast.
         // Do not change the default fast-yield path when the experiment
         // is disabled.
-        if ((portableCallFrames() && !aot) ||
-            runtime.blockCountEnabled || std::getenv("XYO_PROF"))
+        const bool fullYield = (portableCallFrames() && !aot) ||
+            runtime.blockCountEnabled || std::getenv("XYO_PROF");
+        // In a warp definition procedure entry has already stored isWarp=1,
+        // so this non-warp arm is statically unreachable. Emit the same
+        // dynamic code shape for correctness if that invariant is ever
+        // violated, but do not classify it as a semantic scheduler yield.
+        if (curFnWarp) {
+            if (fullYield)
+                b.CreateCall(decl("xyo_yield", voidt, {ptrt}), {ctxArg});
+            else
+                b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}), {ctxPtr(4)});
+        } else if (fullYield) {
             call1("xyo_yield", voidt, ctxArg);
-        else
+        } else {
             call1("xyo_yield_fast", voidt, ctxPtr(4));
+        }
         reloadPromoted();
         transientAfterHandoff();
         b.CreateBr(done);
@@ -5743,10 +5773,11 @@ struct Codegen {
             i32t, b.CreateConstGEP1_32(i8t, sp2, kSStrLenOff));
         b.CreateCondBr(b.CreateICmpEQ(l1, l2), memBB, diffBB);
         b.SetInsertPoint(memBB);
+        Type* sizeT = mod.getDataLayout().getIntPtrType(lc);
         llvm::Value* nBytes = b.CreateShl(
-            b.CreateZExt(l1, i64t), ci64(1));
+            b.CreateZExt(l1, sizeT), ConstantInt::get(sizeT, 1));
         llvm::Value* mc = b.CreateCall(
-            decl("memcmp", i32t, {ptrt, ptrt, i64t}),
+            decl("memcmp", i32t, {ptrt, ptrt, sizeT}),
             {b.CreateConstGEP1_32(i8t, sp1, kSStrDataOff),
              b.CreateConstGEP1_32(i8t, sp2, kSStrDataOff), nBytes});
         b.CreateCondBr(b.CreateICmpEQ(mc, ci32(0)), ret1BB, diffBB);
@@ -7202,6 +7233,9 @@ struct Codegen {
     bool scanChain(const std::vector<Block*>& chain) {
         for (Block* blk : chain) {
             const std::string& op = blk->opcode;
+            if (op == "control_forever" || op == "control_while" ||
+                op == "control_repeat_until")
+                hasUnboundedLoop = true;
             if (isLoweredStackOp(op)) {
                 for (const char* sn : {"SUBSTACK", "SUBSTACK2"}) {
                     const BlockInput* in = blk->inputs.find(sn);
@@ -11845,16 +11879,25 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
     // 既定で有効（`XYO_MLIR=0` で無効化）。対応サブセットのスクリプトを
     // 先に試し、失敗時は mod を変更せずに false を返すので、以下の既存
     // 経路がそのまま走る（フォールバックは常に安全側）。
+#if !defined(__EMSCRIPTEN__)
     if (!aot && !osrStart && !standaloneOsrLoop &&
         mlir::tryEmitScript(mod, lc, runtime, target, blocks, topBlockId,
                             entryName, out, pinned, pendingFnNames,
                             procNameMap))
         return true;
+#endif
     Codegen cg{lc, mod, IRBuilder<>(lc), runtime, pinned};
     cg.target = target;
     cg.blocks = blocks;
     cg.gpuProgs = &out.gpuProgs;
     cg.aot = aot;
+#ifdef __EMSCRIPTEN__
+    // Browser side modules cannot reference gpu::ParallelLoop objects
+    // allocated in the compiler module instance. Until GPU programs are
+    // serialized into the emitted wasm, force the exact CPU fallback. Native
+    // AOT already serializes GPU programs through its own object slots.
+    if (aot) cg.gpuDisabled = true;
+#endif
     cg.osrStartLoop = osrStart;
     if (const char* direct = std::getenv("XYO_JIT_OSR_NESTED_DIRECT_ARGS");
         direct && direct[0] == '1' && standaloneOsrLoop)
@@ -12984,6 +13027,7 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
             };
         out.cooperativeOnly = !semantic(f);
     }
+    out.hasUnboundedLoop = cg.hasUnboundedLoop;
     procNameMap.clear();
     for (auto& [k, pf] : cg.procFns) procNameMap[k] = pf->getName().str();
     return true;

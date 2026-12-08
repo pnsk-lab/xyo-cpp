@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import { strict as assert } from 'node:assert';
+import { existsSync } from 'node:fs';
 import { zipSync, strToU8 } from 'fflate';
 
 const sb3 = zipSync({ 'project.json': strToU8(JSON.stringify({
@@ -31,7 +32,7 @@ try {
     if (i === 99) throw Error('Vite server never started');
   }
   browser = await chromium.launch({
-    executablePath: '/usr/bin/google-chrome-stable', headless: true,
+    executablePath: existsSync('/usr/bin/google-chrome-stable') ? '/usr/bin/google-chrome-stable' : '/home/ubuntu/.local/bin/google-chrome', headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });
   const page = await browser.newPage();
