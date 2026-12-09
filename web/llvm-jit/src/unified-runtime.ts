@@ -20,7 +20,7 @@ export interface XyoUnifiedModule {
   _xyo_browser_seed(handle: number, seed: number): number;
   _xyo_browser_stage_width(handle: number): number;
   _xyo_browser_stage_height(handle: number): number;
-  _xyo_browser_key(handle: number, key: number, down: number): number;
+  _xyo_browser_key(handle: number, key: number, down: number, keyCode: number): number;
   _xyo_browser_mouse(handle: number, x: number, y: number, down: number, button: number, hasDown: number): number;
   _xyo_browser_wheel(handle: number, dx: number, dy: number): number;
   _xyo_browser_answer(handle: number, text: number): number;
@@ -498,9 +498,9 @@ export class UnifiedSB3Executor {
     this.ensureActive();
     if (this.m._xyo_browser_seed(this.handle, seed) !== 1) throw this.error();
   }
-  key(key: string, down: boolean): void {
+  key(key: string, down: boolean, keyCode = -1): void {
     this.ensureActive();
-    if (this.withCString(key, p => this.m._xyo_browser_key(this.handle, p, down ? 1 : 0)) !== 1)
+    if (this.withCString(key, p => this.m._xyo_browser_key(this.handle, p, down ? 1 : 0, keyCode)) !== 1)
       throw this.error();
   }
   mouse(x: number, y: number, down: boolean, button: number, hasDown: boolean): void {

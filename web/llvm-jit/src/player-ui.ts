@@ -373,12 +373,25 @@ canvas.addEventListener('wheel', event => {
   event.preventDefault();
   input({ type: 'wheel', dx: event.deltaX, dy: event.deltaY });
 }, { passive: false });
-const browserKey = (key: string) => {
-  const normalized = key === 'Space' ? ' ' : key;
+const browserKey = (key: string) => key === 'Space' ? ' ' : key;
+const captureKey = (key: string) => {
+  const normalized = browserKey(key);
   // Shift を先に離すと keydown/keyup の文字ケースだけが変わる
-  // （"A" → "a"）。xyo 側は ASCII 英字を大文字へ正規化するので、
-  // capture bookkeeping は単一文字を caseless に揃える。
+  // （"A" → "a"）。capture bookkeeping だけは caseless にし、
+  // runtime へ送る文字自体は実際の event.key を保つ。
   return normalized.length === 1 ? normalized.toLowerCase() : normalized;
+};
+const browserKeyCode = (event: KeyboardEvent) => {
+  if (event.keyCode) return event.keyCode;
+  if (/^Key[A-Z]$/.test(event.code)) return event.code.charCodeAt(3);
+  if (/^Digit[0-9]$/.test(event.code)) return event.code.charCodeAt(5);
+  if (event.code === 'Space') return 32;
+  if (event.code === 'ArrowLeft') return 37;
+  if (event.code === 'ArrowUp') return 38;
+  if (event.code === 'ArrowRight') return 39;
+  if (event.code === 'ArrowDown') return 40;
+  if (event.code === 'Enter') return 13;
+  return -1;
 };
 const interactiveTarget = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
@@ -390,19 +403,18 @@ window.addEventListener('keydown', event => {
   // from the keyboard, so only the stage/canvas path is captured here.
   if (interactiveTarget(event.target)) return;
   if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
-  const key = browserKey(event.key);
-  pressedKeys.add(key);
-  input({ type: 'key', key, down: true });
+  pressedKeys.add(captureKey(event.key));
+  input({ type: 'key', key: browserKey(event.key), down: true, keyCode: browserKeyCode(event) });
 });
 window.addEventListener('keyup', event => {
   // Focus may move from the stage to a button between down and up (for
   // example Shift+Tab). Release events belong to the key capture started on
   // the stage even when the focused control would otherwise own them.
-  const key = browserKey(event.key);
-  if (pressedKeys.delete(key)) input({ type: 'key', key, down: false });
+  if (pressedKeys.delete(captureKey(event.key)))
+    input({ type: 'key', key: browserKey(event.key), down: false, keyCode: browserKeyCode(event) });
 });
 window.addEventListener('blur', () => {
-  for (const key of pressedKeys) input({ type: 'key', key, down: false });
+  for (const key of pressedKeys) input({ type: 'key', key, down: false, keyCode: -1 });
   pressedKeys.clear();
 });
 

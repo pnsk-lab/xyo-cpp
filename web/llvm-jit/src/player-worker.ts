@@ -11,7 +11,7 @@ type Request =
   | { id: number; type: 'greenFlag' | 'step' | 'stop' | 'snapshot' }
   | { id: number; type: 'pixel'; x: number; y: number }
   | { id: number; type: 'frame' }
-  | { id: number; type: 'key'; key: string; down: boolean }
+  | { id: number; type: 'key'; key: string; down: boolean; keyCode?: number }
   | { id: number; type: 'mouse'; x: number; y: number; down: boolean; button: number; hasDown: boolean }
   | { id: number; type: 'wheel'; dx: number; dy: number }
   | { id: number; type: 'ackAudio'; soundId: number }
@@ -120,7 +120,7 @@ async function dispatch(request: Request): Promise<void> {
       case 'snapshot': break;
       case 'pixel': break;
       case 'frame': break;
-      case 'key': runner.key(request.key, request.down); break;
+      case 'key': runner.key(request.key, request.down, request.keyCode ?? -1); break;
       case 'mouse': runner.mouse(request.x, request.y, request.down, request.button, request.hasDown); break;
       case 'wheel': runner.wheel(request.dx, request.dy); break;
       case 'ackAudio': runner.completeSound(request.soundId); break;

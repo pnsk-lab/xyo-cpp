@@ -342,13 +342,14 @@ int xyo_browser_stop(uint32_t handle) {
 #endif
     return 1;
 }
-int xyo_browser_key(uint32_t handle, const char* key, int down) {
+int xyo_browser_key(uint32_t handle, const char* key, int down, int keyCode) {
     Enter lock;
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded || !key) return 0;
     const size_t length = ::strnlen(key, 128);
     if (length == 128) return 0;
-    instance->runtime->ioDevices.keyboard.postData(xyo::utf8ToU16(std::string_view(key, length)), down != 0);
+    instance->runtime->ioDevices.keyboard.postData(
+        xyo::utf8ToU16(std::string_view(key, length)), down != 0, keyCode);
     return 1;
 }
 int xyo_browser_mouse(uint32_t handle, double x, double y, int down, int button, int hasDown) {
