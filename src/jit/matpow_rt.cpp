@@ -270,8 +270,8 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
     // T の状態は k+1 個（数値確定 -1 または k 個の初期値）だけなので、
     // k+1 回で打ち切らず写像の冪乗でちょうど trip 回合成する。入れ替え
     // ループでは型も値と同じ周期で動くため、早期打切りは別反復の型を
-    // 選び得る。条件付き型（負のエンコード）は変数 index ではないので
-    // そのまま伝播する。確定した最終型が初期文字列なら、値も同じコピー鎖を
+    // 選び得る。条件付き型（負のエンコード）は反復開始時点の参照先を
+    // たどって合成する。確定した最終型が初期文字列なら、値も同じコピー鎖を
     // 辿ってその初期値そのものなので、行列累乗しながら元の bits を書き戻す
     // （数値へ変換すると fib trip==1 の a="1" などで型が変わる）。
     std::vector<int32_t> finalCopySrc(static_cast<size_t>(k), int32_t(-1));
@@ -281,7 +281,32 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
                                 std::vector<int32_t>& next) {
             for (int64_t i = 0; i < k; ++i) {
                 const int32_t src = map[size_t(i)];
-                next[size_t(i)] = src < 0 ? src : state[size_t(src)];
+                if (src == -1) {
+                    next[size_t(i)] = -1;
+                } else if (src < -1) {
+                    // `-2 - v` は「その反復の開始時点の v の型か数値」の
+                    // 条件付き型。合成するときは初期値ではなく、その時点の
+                    // state[v] を解決する。state[v] が数値確定なら条件を
+                    // 畳んで数値、初期コピーならその初期変数へ依存を写し、
+                    // 条件付きなら依存をそのまま引き継ぐ。初期コピーへ
+                    // 固定したまま合成すると、途中でコピー元が数値から
+                    // 文字列へ変わるループ（"000" を経由する代入など）の
+                    // 型を誤って数値確定とみなす。
+                    const int32_t condSrc = -2 - src;
+                    if (condSrc < 0 || condSrc >= k) {
+                        next[size_t(i)] = src;
+                    } else {
+                        const int32_t inputType = state[size_t(condSrc)];
+                        if (inputType == -1)
+                            next[size_t(i)] = -1;
+                        else if (inputType >= 0)
+                            next[size_t(i)] = -2 - inputType;
+                        else
+                            next[size_t(i)] = inputType;
+                    }
+                } else {
+                    next[size_t(i)] = state[size_t(src)];
+                }
             }
         };
         std::vector<int32_t> cur(static_cast<size_t>(k), int32_t(0));

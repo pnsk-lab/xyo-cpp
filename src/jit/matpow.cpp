@@ -58,6 +58,10 @@ struct Analyzer {
     Blocks& blocks;
     MatPowPlan plan;
     std::unordered_map<std::string, int> index;
+    // pass 0 で見付けた「ループ本体のどこかで書かれる」変数。
+    // pass 1 の written は処理位置までの union なので、動的内側 repeat の
+    // 回数変数が後続文で書かれる場合を判定するには使えない。
+    std::vector<char> anyWritten;
     i128 stmtBound = 1;
     std::string why;
     int depth = 0;
@@ -87,6 +91,7 @@ struct Analyzer {
         index.emplace(f.id, i);
         plan.vars.push_back(&f);
         plan.written.push_back(0);
+        anyWritten.push_back(0);
         plan.postSrc.push_back(int32_t(i));  // 初期値の型を引き継ぐ
         return i;
     }
@@ -126,7 +131,10 @@ struct Analyzer {
             if (op == "data_setvariableto" ||
                 op == "data_changevariableby") {
                 auto it = s->fields.find("VARIABLE");
-                if (it != s->fields.end()) (void)varIndex(it->second);
+                if (it != s->fields.end()) {
+                    const int vi = varIndex(it->second);
+                    if (vi >= 0) anyWritten[size_t(vi)] = 1;
+                }
             }
             collectInputs(s);
             // control_* の SUBSTACK も一応潜る（repeat 以外は pass 1 で
@@ -457,6 +465,14 @@ struct Analyzer {
                     for (i128 c : countAff.c)
                         if (c < 0)
                             return bad("inner repeat count may be negative");
+                    // 初期値が非負でも、ループ本体で減らされる変数を回数に
+                    // 使うと途中で負になり得る。Scratch の repeat は負を
+                    // 0 回としてスキップするが、A^t = I + t(A-I) の畳込みは
+                    // 負の t をそのまま加算してしまう。回数変数が本体で
+                    // 書き換わる場合は exact に証明できないので畳まない。
+                    for (int i = 0; i < kv; ++i)
+                        if (countAff.c[size_t(i)] != 0 && anyWritten[size_t(i)])
+                            return bad("inner repeat count is mutable");
                 }
                 const int64_t t = constTimes
                     ? (n < 0.0 ? 0 : int64_t(std::floor(n + 0.5)))
@@ -606,7 +622,7 @@ std::optional<MatPowPlan> analyzeMatPow(Blocks& blocks, const Block* loop,
     const Block* head = blocks.getBlock(sub->block);
     if (!head) return reject("body head missing");
 
-    Analyzer an{blocks, {}, {}, 1, {}, 0, true};
+    Analyzer an{blocks, {}, {}, {}, 1, {}, 0, true};
 
     // pass 0: 全変数を登録して k を固定
     an.collectChain(head);

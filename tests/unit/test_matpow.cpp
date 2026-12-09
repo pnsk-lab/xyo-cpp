@@ -982,6 +982,54 @@ void testRunLiteralTypeFallback() {
     CHECK(r.xString);
 }
 
+
+void testRunConditionalCopySourceTypeChanges() {
+    // 1 回目は数値 x=0 を a へコピーし、終端で x="000" になる。
+    // 2 回目は a が "000" をコピーし、内側 repeat（不変の k=0）は走らない。
+    // したがって最終 a は数値 0 ではなく文字列 "000" を保持する。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "a", "va", refInput("x_r"), "innerloop") +
+        std::string(R"JSON("innerloop": {
+        "opcode": "control_repeat", "next": "body2", "parent": "loop",
+        "inputs": {"TIMES": [3, "k_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "k_r": {"opcode": "data_variable", "next": null, "parent": "innerloop",
+              "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "a", "va", numInput("1"), "") +
+        setStmt("body2", "x", "vx", refInput("b_r"), "") +
+        varRef("x_r", "x", "vx") + varRef("b_r", "b", "vb");
+    RunResult r = runProject(init, body, "2",
+        {{"va", "0"}, {"vx", "0"}, {"vb", "\"000\""}, {"vk", "0"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 0.0);
+    CHECK(r.aString);
+}
+
+void testRunMutableInnerCountNegativeFallback() {
+    // 1 回目は repeat x=3 で a=3、その後 x=-2。2 回目の repeat x は
+    // 負なので逐次では 0 回。負の回数を affine 加算へ畳むと a=1 にずれる。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = std::string(R"JSON("body0": {
+        "opcode": "control_repeat", "next": "body1", "parent": "loop",
+        "inputs": {"TIMES": [3, "x_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "x_r": {"opcode": "data_variable", "next": null, "parent": "body0",
+              "inputs": {}, "fields": {"VARIABLE": ["x", "vx"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "a", "va", numInput("1"), "") +
+        changeStmt("body1", "x", "vx", numInput("-5"), "");
+    RunResult r = runProject(init, body, "2", {{"va", "0"}, {"vx", "3"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 3.0);
+    CHECK_EQ(r.x, -7.0);
+}
+
 void testRunSwapTypeCycle() {
     // 数値 a と文字列 b を 5 回入れ替える。型変換も値と同じく 5 回分
     // 合成されなければならず、早期打切りで 4 回分の型を使ってはいけない。
@@ -1056,6 +1104,8 @@ int test_matpow_main() {
     testRunFibPreservesCopiedInitialType();
     testRunDynamicInnerStringArithmeticType();
     testRunLiteralTypeFallback();
+    testRunConditionalCopySourceTypeChanges();
+    testRunMutableInnerCountNegativeFallback();
     testRunSwapTypeCycle();
     testRunRoundedIdentityFallback();
     xyo::setJitMode(savedMode);
