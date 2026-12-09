@@ -355,20 +355,26 @@ struct Analyzer {
                     if (!capCheck(aff.c[size_t(j)]))
                         return bad("coefficient overflow");
                 }
-                // 型の出所: 裸のコピー `set v to w` は w の型を引き継ぎ、
-                // それ以外（算術・change）は数値に確定する。
+                // 型の出所: 構文上の裸のコピー `set v to w` だけが w の
+                // 型を引き継ぐ。`x + 0` のような式は affine 値としては
+                // コピーと同じでも、Scratch では算術結果なので数値に確定する。
                 plan.written[size_t(j)] = 1;
                 if (op == "data_setvariableto") {
                     int32_t src = -1;
-                    int copyOf = -1, nonzero = 0;
-                    for (int r = 0; r < kv; ++r) {
-                        const i128 c = aff.c[size_t(r)];
-                        if (c == 0) continue;
-                        ++nonzero;
-                        if (c == 1) copyOf = r;
+                    const Block* valueBlock = inputBlock(*vin);
+                    if (valueBlock && valueBlock->opcode == "data_variable") {
+                        // 内側ループでは postSrc が外側開始時点の写像なので、
+                        // コピー型を内側反復数だけ正確に合成できない。算術だけ
+                        // の内側ループは 1 回以上で数値確定と保守的に扱えるが、
+                        // コピーは型を残すため最適化対象から外す。
+                        if (depth > 0) return bad("nested repeat copies a variable type");
+                        auto vit = valueBlock->fields.find("VARIABLE");
+                        if (vit != valueBlock->fields.end()) {
+                            const int copyOf = varIndex(vit->second);
+                            if (copyOf >= 0)
+                                src = plan.postSrc[size_t(copyOf)];
+                        }
                     }
-                    if (nonzero == 1 && copyOf >= 0 && aff.k == 0)
-                        src = plan.postSrc[size_t(copyOf)];
                     plan.postSrc[size_t(j)] = src;
                 } else {
                     plan.postSrc[size_t(j)] = -1;

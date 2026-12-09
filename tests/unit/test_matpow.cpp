@@ -284,7 +284,7 @@ std::string makeProject(const std::string& initStmtsIn,
      "sounds": [], "currentCostume": 0, "volume": 100, "layerOrder": 0},
     {"isStage": false, "name": "S", "layerOrder": 1,
      "variables": {"va": ["a", 0], "vb": ["b", 0], "vt": ["t", 0],
-                   "vx": ["x", 0]},
+                   "vx": ["x", 0], "vk": ["k", 0]},
      "lists": {}, "broadcasts": {},
      "blocks": {
        "hat": {"opcode": "event_whenflagclicked", "next": "call",
@@ -429,12 +429,23 @@ struct RunResult {
 /// 鎖で、loop の parent に "last" を置く（seti の next が loop）。
 RunResult runProject(const std::string& initStmts,
                      const std::string& bodyStmts,
-                     const std::string& times) {
+                     const std::string& times,
+                     const std::vector<std::pair<std::string, std::string>>& initials = {}) {
     const int64_t runsBefore = xyo_matpow_runs;
     const int64_t rejBefore = xyo_matpow_rejects;
     // initStmts の最後のブロック id は "last" で next="loop"。
     // def の next は "init0"。body の先頭 id は "body0"。
     std::string proj = makeProject(initStmts, bodyStmts, times);
+    for (const auto& [id, json] : initials) {
+        const std::string marker = "\"" + id + "\": [";
+        const size_t begin = proj.find(marker);
+        CHECK(begin != std::string::npos);
+        if (begin == std::string::npos) continue;
+        const size_t comma = proj.find(", 0]", begin);
+        CHECK(comma != std::string::npos);
+        if (comma == std::string::npos) continue;
+        proj.replace(comma, 4, ", " + json + "]");
+    }
     const auto sb3 = zipWithProject(proj);
     Runtime rt;
     RunResult res;
@@ -446,21 +457,18 @@ RunResult runProject(const std::string& initStmts,
     Target* sp = rt.getSpriteTargetByName(u"S");
     CHECK(sp != nullptr);
     if (!sp) return res;
-    auto getVar = [&](const char* id) -> Variable* {
-        return sp->lookupVariableById(id);
-    };
     auto getNum = [&](const char* id) -> double {
-        Variable* v = getVar(id);
+        Variable* v = sp->lookupVariableById(id);
         return v ? cast::toNumber(v->value) : -1.0;
-    };
-    auto isString = [&](const char* id) -> bool {
-        Variable* v = getVar(id);
-        return v && v->value.isString();
     };
     res.a = getNum("va");
     res.b = getNum("vb");
     res.t = getNum("vt");
     res.x = getNum("vx");
+    auto isString = [&](const char* id) -> bool {
+        Variable* v = sp->lookupVariableById(id);
+        return v && v->value.isString();
+    };
     res.aString = isString("va");
     res.bString = isString("vb");
     res.tString = isString("vt");
@@ -502,20 +510,6 @@ void testRunFib() {
         CHECK(r.runs >= 1);   // 行列累乗で実行された
         CHECK_EQ(r.rejects, 0);
     }
-#endif
-}
-
-void testRunFibPreservesCanonicalStringType() {
-    // n=1 では fib recurrence の a は初期 b をそのままコピーした文字列
-    // "1" のまま残る。matpow が数値へ握り替えると、単一文字 list join が
-    // Scratch より空白区切りへ変わる。
-    RunResult r = runProject(fibInit(), fibBody(), "1");
-    CHECK(r.ok);
-    CHECK_EQ(r.a, 1.0);
-    CHECK(r.aString);
-    CHECK(!r.bString);
-#ifndef XYO_JIT_DISABLED
-    if (jitEnabled()) CHECK(r.runs >= 1);
 #endif
 }
 
@@ -906,6 +900,77 @@ void testRunDynamicInner() {
 #endif
 }
 
+
+void testRunArithmeticZeroBecomesNumeric() {
+    // `set x to x + 0` は affine 係数だけ見ると裸コピーと同じだが、
+    // Scratch では算術式なので結果は必ず数値。初期 x を文字列にしても
+    // 文字列型へ引きずられてはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "x", "vx", "[3, \"zeroadd\", [4, \"0\"]]", "") +
+        binopBlock("zeroadd", "operator_add", refInput("x_r"), numInput("0")) +
+        varRef("x_r", "x", "vx");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"1\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 1.0);
+    CHECK(!r.xString);
+#ifndef XYO_JIT_DISABLED
+    if (jitEnabled()) CHECK(r.runs >= 1);
+#endif
+}
+
+void testRunFibPreservesCopiedInitialType() {
+    // fib 1 回では a は初期 b の裸コピー。行列累乗が数値へ書き換えたり、
+    // 逆に算術結果を文字列へ書き換えたりせず、逐次と同じ型を保つ。
+    RunResult initial = runProject(fibInit(), fibBody(), "0");
+    RunResult r = runProject(fibInit(), fibBody(), "1");
+    CHECK(initial.ok);
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 1.0);
+    CHECK_EQ(r.aString, initial.bString);
+}
+
+void testRunDynamicInnerStringArithmeticType() {
+    // 動的な内側 repeat が実際に走れば change/by の結果は数値。
+    // 0 回の可能性を残すため型だけでは matpow を通さず逐次へ落ちてよいが、
+    // 正の回数では文字列型を書き戻してはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = std::string(R"JSON("body0": {
+        "opcode": "control_repeat", "next": null, "parent": "loop",
+        "inputs": {"TIMES": [3, "k_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "k_r": {"opcode": "data_variable", "next": null, "parent": "body0",
+              "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "x", "vx", numInput("1"), "");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"1\""}, {"vk", "3"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 4.0);
+    CHECK(!r.xString);
+}
+
+void testRunSwapTypeCycle() {
+    // 数値 a と文字列 b を 5 回入れ替える。型変換も値と同じく 5 回分
+    // 合成されなければならず、早期打切りで 4 回分の型を使ってはいけない。
+    std::string init = initSet("init0", "x", "vx", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "t", "vt", refInput("sa_r"), "body1") +
+        setStmt("body1", "a", "va", refInput("sb_r"), "body2") +
+        setStmt("body2", "b", "vb", refInput("st_r"), "") +
+        varRef("sa_r", "a", "va") + varRef("sb_r", "b", "vb") +
+        varRef("st_r", "t", "vt");
+    RunResult r = runProject(init, body, "5", {{"vb", "\"1\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 1.0);
+    CHECK_EQ(r.b, 0.0);
+    CHECK(r.aString);
+    CHECK(!r.bString);
+}
+
 }  // namespace
 
 int test_matpow_main() {
@@ -915,7 +980,6 @@ int test_matpow_main() {
     xyo::setJitMode(JitMode::Eager);
     testDetect();
     testRunFib();
-    testRunFibPreservesCanonicalStringType();
     testRunIncr();
     testRunAffine();
     testRunBoundReject();
@@ -929,6 +993,10 @@ int test_matpow_main() {
     testRunNegativeStep();
     testRunRoundIdentity();
     testRunDynamicInner();
+    testRunArithmeticZeroBecomesNumeric();
+    testRunFibPreservesCopiedInitialType();
+    testRunDynamicInnerStringArithmeticType();
+    testRunSwapTypeCycle();
     xyo::setJitMode(savedMode);
     std::printf("matpow: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail;
