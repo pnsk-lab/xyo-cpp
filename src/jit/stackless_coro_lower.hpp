@@ -197,6 +197,8 @@ inline bool internalYieldHelper(std::string_view name) {
         "xyo_mot_glideto", "xyo_looks_saysecs", "xyo_looks_thinksecs",
         "xyo_looks_switchbackdropwait", "xyo_sns_askwait",
         "xyo_ctl_deleteclone", "xyo_snd_playwait", "xyo_snd_seteffect",
+        "xyo_music_playnote", "xyo_music_playdrum",
+        "xyo_music_mididrum", "xyo_music_rest",
         "xyo_snd_changeeffect", "xyo_snd_setvolume",
         "xyo_snd_changevolume",
     };

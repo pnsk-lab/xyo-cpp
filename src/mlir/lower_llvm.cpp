@@ -2483,6 +2483,37 @@ bool Lowerer::emitCoroBlockingDirect(std::string_view sym, Op& op) {
         emitCoroYield();
         return true;
     }
+    // music の timed block も wait queue + PROMISE_WAIT なので begin 後に
+    // 1 回 suspension すれば scheduler が deadline で同じ continuation へ戻す。
+    // playNote は 0 拍では待機を開始しないため、begin の戻り値で guard する。
+    if (sym == "xyo_music_playnote" || sym == "xyo_music_playdrum" ||
+        sym == "xyo_music_mididrum" || sym == "xyo_music_rest") {
+        const bool rest = sym == "xyo_music_rest";
+        const char* begin = sym == "xyo_music_playnote"
+                                ? "xyo_music_playnote_begin"
+                            : sym == "xyo_music_playdrum"
+                                ? "xyo_music_playdrum_begin"
+                            : sym == "xyo_music_mididrum"
+                                ? "xyo_music_mididrum_begin"
+                                : "xyo_music_rest_begin";
+        std::vector<llvm::Type*> sig{ptr(), i64()};
+        std::vector<LValue*> args{ctx, arg(0)};
+        if (!rest) {
+            sig.push_back(i64());
+            args.push_back(arg(1));
+        }
+        LValue* r = b.CreateCall(callee(begin, sig, i32()), args);
+        BasicBlock* yieldBB = BasicBlock::Create(lc, "music.yield", fn);
+        BasicBlock* cont = BasicBlock::Create(lc, "music.cont", fn);
+        b.CreateCondBr(
+            b.CreateICmpNE(r, llvm::ConstantInt::get(i32(), 0)),
+            yieldBB, cont);
+        b.SetInsertPoint(yieldBB);
+        emitCoroYield();
+        b.CreateBr(cont);
+        b.SetInsertPoint(cont);
+        return true;
+    }
     // sound の effect/volume: legacy は *_begin の戻り値が非 0 のときだけ
     // yield する（warp 中の連続設定で無駄に譲らないため）。
     if (sym == "xyo_snd_seteffect" || sym == "xyo_snd_changeeffect" ||

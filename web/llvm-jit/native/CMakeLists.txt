@@ -68,6 +68,9 @@ set(_exported_functions
   _xyo_ctl_incrcounter _xyo_ctl_clearcounter _xyo_ctl_createclone _xyo_ctl_deleteclone _xyo_ctl_deleteclone_begin _xyo_snd_play
   _xyo_snd_playwait _xyo_snd_stopall _xyo_snd_seteffect _xyo_snd_seteffect_begin _xyo_snd_changeeffect_begin _xyo_snd_setvolume_begin
   _xyo_snd_changevolume_begin _xyo_snd_changeeffect _xyo_snd_cleareffects _xyo_snd_setvolume _xyo_snd_changevolume _xyo_snd_getvolume
+  _xyo_music_playnote_begin _xyo_music_playdrum_begin _xyo_music_mididrum_begin _xyo_music_rest_begin _xyo_music_playnote _xyo_music_playdrum
+  _xyo_music_mididrum _xyo_music_rest _xyo_music_setinstrument _xyo_music_midiinstrument _xyo_music_settempo _xyo_music_changetempo
+  _xyo_music_gettempo
 )
 string(REPLACE ";" "','" _exports_inner "${_exported_functions}")
 set(_exports "['${_exports_inner}']")

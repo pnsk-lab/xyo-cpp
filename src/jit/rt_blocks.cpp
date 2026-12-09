@@ -20,6 +20,7 @@
 
 
 #include "../blocks/core.hpp"
+#include "../blocks/music_shared.hpp"
 #include "../blocks/pen_api.hpp"
 #include "../core/cast.hpp"
 #include "../core/v8math.hpp"
@@ -1175,6 +1176,66 @@ void xyo_snd_changevolume(JitCtx* c, uint64_t vol) {
 uint64_t xyo_snd_getvolume(JitCtx* c) {
     XYO_RT_PROF(kBlocks);
     return toB(V(c->target->volume));
+}
+
+// ============================================================== music ====
+
+int32_t xyo_music_playnote_begin(JitCtx* c, uint64_t note, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayNoteBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(note)),
+                              cast::toNumber(toV(beats))) ? 1 : 0;
+}
+int32_t xyo_music_playdrum_begin(JitCtx* c, uint64_t drum, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayDrumBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(drum)),
+                              cast::toNumber(toV(beats)), false) ? 1 : 0;
+}
+int32_t xyo_music_mididrum_begin(JitCtx* c, uint64_t drum, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayDrumBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(drum)),
+                              cast::toNumber(toV(beats)), true) ? 1 : 0;
+}
+int32_t xyo_music_rest_begin(JitCtx* c, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicRestBegin(*c->runtime, c->thread,
+                          cast::toNumber(toV(beats))) ? 1 : 0;
+}
+
+void xyo_music_playnote(JitCtx* c, uint64_t note, uint64_t beats) {
+    if (xyo_music_playnote_begin(c, note, beats)) xyo_yield(c);
+}
+void xyo_music_playdrum(JitCtx* c, uint64_t drum, uint64_t beats) {
+    if (xyo_music_playdrum_begin(c, drum, beats)) xyo_yield(c);
+}
+void xyo_music_mididrum(JitCtx* c, uint64_t drum, uint64_t beats) {
+    if (xyo_music_mididrum_begin(c, drum, beats)) xyo_yield(c);
+}
+void xyo_music_rest(JitCtx* c, uint64_t beats) {
+    if (xyo_music_rest_begin(c, beats)) xyo_yield(c);
+}
+
+void xyo_music_setinstrument(JitCtx* c, uint64_t instrument) {
+    XYO_RT_PROF(kBlocks);
+    musicSetInstrument(*c->target, cast::toNumber(toV(instrument)));
+}
+void xyo_music_midiinstrument(JitCtx* c, uint64_t instrument) {
+    XYO_RT_PROF(kBlocks);
+    musicMidiSetInstrument(*c->target, cast::toNumber(toV(instrument)));
+}
+void xyo_music_settempo(JitCtx* c, uint64_t tempo) {
+    XYO_RT_PROF(kBlocks);
+    musicSetTempo(*c->runtime, cast::toNumber(toV(tempo)));
+}
+void xyo_music_changetempo(JitCtx* c, uint64_t tempo) {
+    XYO_RT_PROF(kBlocks);
+    musicChangeTempo(*c->runtime, cast::toNumber(toV(tempo)));
+}
+uint64_t xyo_music_gettempo(JitCtx* c) {
+    XYO_RT_PROF(kBlocks);
+    return toB(V(musicGetTempo(*c->runtime)));
 }
 
 } // extern "C"

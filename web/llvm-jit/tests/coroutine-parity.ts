@@ -86,17 +86,24 @@ async function snapshotRun(bytes: Uint8Array, mode: 'interpreter' | 'llvm') {
   }
 }
 
-const fixtures = readdirSync(fixtureDir).filter(name => name.endsWith('.sb3') &&
+const fixtureNames = readdirSync(fixtureDir);
+const fixtures = fixtureNames.filter(name => name.endsWith('.sb3') &&
   (!only || only.has(name) || only.has(name.replace(/\.sb3$/, '')))).sort();
 if (!fixtures.length) throw Error('no coroutine parity fixtures selected');
 let failures = 0;
 for (const name of fixtures) {
   const bytes = new Uint8Array(readFileSync(join(fixtureDir, name)));
+  const minCountFile = name.replace(/\.sb3$/, '.mincount');
+  const minCount = fixtureNames.includes(minCountFile)
+    ? Number(readFileSync(join(fixtureDir, minCountFile), 'utf8'))
+    : 0;
   const [interpreted, llvm] = await Promise.all([
     snapshotRun(bytes, 'interpreter'), snapshotRun(bytes, 'llvm')]);
   let first = null as string | null;
   for (let i = 0; i < interpreted.snaps.length && !first; ++i)
     first = diff(interpreted.snaps[i], llvm.snaps[i], `step${i + 1}`);
+  if (!first && llvm.count < minCount)
+    first = `compiledCount: ${llvm.count} < ${minCount}`;
   if (first) {
     ++failures;
     console.log(`${name} diverge ${first} count ${llvm.count} diags ${llvm.diags.join('; ')}`);

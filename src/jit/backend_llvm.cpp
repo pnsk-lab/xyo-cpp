@@ -463,6 +463,19 @@ void xyo_ctl_deleteclone(JitCtx*);
 int32_t xyo_ctl_deleteclone_begin(JitCtx*);
 void xyo_snd_play(JitCtx*, uint64_t);
 void xyo_snd_playwait(JitCtx*, uint64_t);
+int32_t xyo_music_playnote_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_playdrum_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_mididrum_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_rest_begin(JitCtx*, uint64_t);
+void xyo_music_playnote(JitCtx*, uint64_t, uint64_t);
+void xyo_music_playdrum(JitCtx*, uint64_t, uint64_t);
+void xyo_music_mididrum(JitCtx*, uint64_t, uint64_t);
+void xyo_music_rest(JitCtx*, uint64_t);
+void xyo_music_setinstrument(JitCtx*, uint64_t);
+void xyo_music_midiinstrument(JitCtx*, uint64_t);
+void xyo_music_settempo(JitCtx*, uint64_t);
+void xyo_music_changetempo(JitCtx*, uint64_t);
+uint64_t xyo_music_gettempo(JitCtx*);
 void xyo_snd_stopall(JitCtx*);
 void xyo_snd_seteffect(JitCtx*, uint64_t, uint64_t);
 int32_t xyo_snd_seteffect_begin(JitCtx*, uint64_t, uint64_t);
@@ -967,6 +980,19 @@ const std::pair<const char*, void*> kRtSymbols[] = {
     {"xyo_ctl_deleteclone_begin", (void*)&xyo_ctl_deleteclone_begin},
     {"xyo_snd_play", (void*)&xyo_snd_play},
     {"xyo_snd_playwait", (void*)&xyo_snd_playwait},
+    {"xyo_music_playnote_begin", (void*)&xyo_music_playnote_begin},
+    {"xyo_music_playdrum_begin", (void*)&xyo_music_playdrum_begin},
+    {"xyo_music_mididrum_begin", (void*)&xyo_music_mididrum_begin},
+    {"xyo_music_rest_begin", (void*)&xyo_music_rest_begin},
+    {"xyo_music_playnote", (void*)&xyo_music_playnote},
+    {"xyo_music_playdrum", (void*)&xyo_music_playdrum},
+    {"xyo_music_mididrum", (void*)&xyo_music_mididrum},
+    {"xyo_music_rest", (void*)&xyo_music_rest},
+    {"xyo_music_setinstrument", (void*)&xyo_music_setinstrument},
+    {"xyo_music_midiinstrument", (void*)&xyo_music_midiinstrument},
+    {"xyo_music_settempo", (void*)&xyo_music_settempo},
+    {"xyo_music_changetempo", (void*)&xyo_music_changetempo},
+    {"xyo_music_gettempo", (void*)&xyo_music_gettempo},
     {"xyo_snd_stopall", (void*)&xyo_snd_stopall},
     {"xyo_snd_seteffect", (void*)&xyo_snd_seteffect},
     {"xyo_snd_seteffect_begin", (void*)&xyo_snd_seteffect_begin},

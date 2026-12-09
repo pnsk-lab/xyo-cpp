@@ -844,6 +844,14 @@ const std::unordered_map<std::string_view, DirectMap>& directStackMap() {
         {"sound_seteffectto",   {"xyo_snd_seteffect",{"VALUE"},{"EFFECT"},true}},
         {"sound_changeeffectby",{"xyo_snd_changeeffect",{"VALUE"},{"EFFECT"},true}},
         {"sound_cleareffects",  {"xyo_snd_cleareffects",{},{},false}},
+        {"music_playNoteForBeats",{"xyo_music_playnote",{"NOTE","BEATS"},{},true}},
+        {"music_playDrumForBeats",{"xyo_music_playdrum",{"DRUM","BEATS"},{},true}},
+        {"music_midiPlayDrumForBeats",{"xyo_music_mididrum",{"DRUM","BEATS"},{},true}},
+        {"music_restForBeats",  {"xyo_music_rest",{"BEATS"},{},true}},
+        {"music_setInstrument", {"xyo_music_setinstrument",{"INSTRUMENT"},{},false}},
+        {"music_midiSetInstrument",{"xyo_music_midiinstrument",{"INSTRUMENT"},{},false}},
+        {"music_setTempo",      {"xyo_music_settempo",{"TEMPO"},{},false}},
+        {"music_changeTempo",   {"xyo_music_changetempo",{"TEMPO"},{},false}},
         {"pen_penDown",         {"xyo_pen_down",{},{},false}},
         {"pen_penUp",           {"xyo_pen_up",{},{},false}},
         {"pen_clear",           {"xyo_pen_clear",{},{},false}},
@@ -891,6 +899,7 @@ const std::unordered_map<std::string_view, DirectMap>& directGetMap() {
         {"sensing_dayssince2000",{"xyo_sns_dayssince2000",{},{},false}},
         {"sensing_of",          {"xyo_sns_of",{"OBJECT"},{"PROPERTY"},false}},
         {"sound_volume",        {"xyo_snd_getvolume",{},{},false}},
+        {"music_getTempo",      {"xyo_music_gettempo",{},{},false}},
         {"operator_random",     {"xyo_random",{"FROM","TO"},{},false}},
     };
     return m;

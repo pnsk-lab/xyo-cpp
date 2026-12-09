@@ -999,6 +999,8 @@ struct Codegen {
             "xyo_looks_saysecs", "xyo_looks_thinksecs",
             "xyo_looks_switchbackdropwait", "xyo_sns_askwait",
             "xyo_ctl_deleteclone", "xyo_snd_playwait",
+            "xyo_music_playnote", "xyo_music_playdrum",
+            "xyo_music_mididrum", "xyo_music_rest",
             "xyo_snd_seteffect", "xyo_snd_changeeffect",
             "xyo_snd_setvolume", "xyo_snd_changevolume",
         };
@@ -8124,6 +8126,7 @@ struct Codegen {
             {"sensing_dayssince2000",{"xyo_sns_dayssince2000",{},{}}},
             {"sensing_of",         {"xyo_sns_of",{"OBJECT"},{"PROPERTY"}}},
             {"sound_volume",       {"xyo_snd_getvolume",{},{}}},
+            {"music_getTempo",     {"xyo_music_gettempo",{},{}}},
         };
         return m;
     }
@@ -8178,6 +8181,14 @@ struct Codegen {
             {"sound_cleareffects", {"xyo_snd_cleareffects",{},{}}},
             {"sound_setvolumeto",  {"xyo_snd_setvolume",{"VOLUME"},{}}},
             {"sound_changevolumeby",{"xyo_snd_changevolume",{"VOLUME"},{}}},
+            {"music_playNoteForBeats",{"xyo_music_playnote",{"NOTE","BEATS"},{}}},
+            {"music_playDrumForBeats",{"xyo_music_playdrum",{"DRUM","BEATS"},{}}},
+            {"music_midiPlayDrumForBeats",{"xyo_music_mididrum",{"DRUM","BEATS"},{}}},
+            {"music_restForBeats", {"xyo_music_rest",{"BEATS"},{}}},
+            {"music_setInstrument",{"xyo_music_setinstrument",{"INSTRUMENT"},{}}},
+            {"music_midiSetInstrument",{"xyo_music_midiinstrument",{"INSTRUMENT"},{}}},
+            {"music_setTempo",     {"xyo_music_settempo",{"TEMPO"},{}}},
+            {"music_changeTempo",  {"xyo_music_changetempo",{"TEMPO"},{}}},
             // 実害のない no-op（インタプリタも noop 登録）
             {"looks_hideallsprites",{nullptr,{},{}}},
             {"looks_changestretchby",{nullptr,{},{}}},
