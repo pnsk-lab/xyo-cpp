@@ -50,7 +50,7 @@ export const loadRuntime = (extraOptions: Record<string, unknown> = {}) =>
 
 export async function loadCppCompiler(): Promise<BrowserIrCompiler | undefined> {
   try {
-    const binary = await fetch('/llvm-assets/xyo_browser_ir.wasm');
+    const binary = await fetch(assetRoot + 'xyo_browser_ir.wasm');
     if (!binary.ok) throw Error('xyo_browser_ir artifacts are not installed');
     const bytes = new Uint8Array(await binary.arrayBuffer());
     // コンパイラの世代を cache key へ混ぜるための fingerprint。
