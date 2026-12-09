@@ -413,8 +413,13 @@ window.addEventListener('keyup', event => {
   // Focus may move from the stage to a button between down and up (for
   // example Shift+Tab). Release events belong to the key capture started on
   // the stage even when the focused control would otherwise own them.
-  if (pressedKeys.delete(captureKey(event)))
-    input({ type: 'key', key: browserKey(event.key), down: false, keyCode: browserKeyCode(event) });
+  // dead key では keyup 側だけ "Dead" になることがあり、runtime はその
+  // 文字を無視する。押下時に実際に登録した key で解放しないと押下状態が
+  // 残るため、capture した元の key を送る。
+  const capture = captureKey(event);
+  const pressed = pressedKeys.get(capture);
+  if (pressed !== undefined && pressedKeys.delete(capture))
+    input({ type: 'key', key: pressed, down: false, keyCode: browserKeyCode(event) });
 });
 window.addEventListener('blur', () => {
   for (const key of pressedKeys.values()) input({ type: 'key', key, down: false, keyCode: -1 });

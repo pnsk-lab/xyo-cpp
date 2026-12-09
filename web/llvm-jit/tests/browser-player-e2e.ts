@@ -143,6 +143,12 @@ try {
   await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: true'), {}, { timeout: 15000, polling: 100 });
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'i', code: 'KeyI' })));
   await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: false'), {}, { timeout: 15000, polling: 100 });
+  // ドイツ語配列の dead key では keyup 側だけ "Dead" になることがある。
+  // runtime は "Dead" を無視するので、capture した押下時の key で解放する。
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: '°', code: 'Backquote' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: true'), {}, { timeout: 15000, polling: 100 });
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Dead', code: 'Backquote' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: false'), {}, { timeout: 15000, polling: 100 });
   await page.locator('#stop').click();
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('停止'), {}, { timeout: 15000 });
   const firstCacheHits = Number(await page.locator('#stage').getAttribute('data-cache-hits') ?? '0');
