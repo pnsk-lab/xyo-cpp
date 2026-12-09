@@ -246,6 +246,8 @@ int32_t xyo_not(uint64_t);
 int32_t xyo_and(uint64_t, uint64_t);
 int32_t xyo_or(uint64_t, uint64_t);
 uint64_t xyo_random(JitCtx*, uint64_t, uint64_t);
+uint64_t xyo_arg_missing_string(JitCtx*, const char16_t*, uint32_t);
+uint64_t xyo_arg_missing_boolean(JitCtx*, const char16_t*, uint32_t);
 double xyo_mathop(JitCtx*, int32_t, double);
 double xyo_math_abs(JitCtx*, double);
 double xyo_math_floor(JitCtx*, double);
@@ -745,6 +747,8 @@ const std::pair<const char*, void*> kRtSymbols[] = {
     {"xyo_and", (void*)&xyo_and},
     {"xyo_or", (void*)&xyo_or},
     {"xyo_random", (void*)&xyo_random},
+    {"xyo_arg_missing_string", (void*)&xyo_arg_missing_string},
+    {"xyo_arg_missing_boolean", (void*)&xyo_arg_missing_boolean},
     {"xyo_mathop", (void*)&xyo_mathop},
     {"xyo_math_abs", (void*)&xyo_math_abs},
     {"xyo_math_floor", (void*)&xyo_math_floor},

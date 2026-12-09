@@ -10,6 +10,7 @@
 #include "sequencer.hpp"
 #include "../ir/source_effect_runtime_trace.hpp"
 #include "../ir/source_interpreter_mutations.hpp"
+#include "../jit/jit.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -333,6 +334,16 @@ void resolveWait(Sequencer& seq, Thread& thread, Value resolvedValue) {
     if (!op) {
         seq.runtime.transitionThread(thread, STATUS_RUNNING);
         thread.pushReportedValue(resolvedValue);
+        return;
+    }
+    // The browser fiber-less coroutine bridge is one interpreter primitive
+    // for an entire compiled script. Runtime waits are only polling
+    // timeouts for that suspended coroutine; resolving one must wake the
+    // same bridge primitive, not advance/pop its flat interpreter ops as if
+    // the wait belonged to an ordinary built-in block.
+    if (op->opcode == "xyo_compiled_script" && thread.jitCtx &&
+        thread.jitCtx->coroHandle) {
+        seq.runtime.transitionThread(thread, STATUS_RUNNING);
         return;
     }
     resolveThreadOps(resolvedValue, seq, thread, op, sf->suspendLast);

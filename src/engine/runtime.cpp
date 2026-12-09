@@ -2517,6 +2517,7 @@ void markThread(Gc& g, Thread& t) {
         }
     }
     for (auto& f : t.stackFrames) markFrame(g, *f);
+    for (auto& f : t.coroParkedFrames) markFrame(g, *f);
     // trash は execute 中の参照生存期間のために残っている — 中身も生かす
     for (auto& f : t.trashFrames) markFrame(g, *f);
     if (t.hasCompatStackFrame) {

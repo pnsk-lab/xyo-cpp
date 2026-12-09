@@ -296,7 +296,28 @@ int xyo_llvm_register_script(uint32_t handle, const char* key, void* entry) {
         if (!(c == '_' || c == '-' || (c >= '0' && c <= '9') ||
               (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return 0;
     }
-    session->runtime->externalScripts[key] = reinterpret_cast<xyo::ScriptFn>(entry);
+    session->runtime->externalScripts[key].entry = reinterpret_cast<xyo::ScriptFn>(entry);
+    session->registeredKeys.emplace_back(key);
+    return 1;
+}
+
+int xyo_llvm_register_coro_script(uint32_t handle, const char* key, void* entry,
+                                  void* resume, void* done, void* destroy) {
+    Guard guard;
+    if (!guard.entered) return 0;
+    auto* session = findActive(handle);
+    if (!session || !session->runtime || !session->sealed || !entry || !resume ||
+        !done || !destroy || !key || !*key) return 0;
+    for (const char* p = key; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (!(c == '_' || c == '-' || (c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return 0;
+    }
+    auto& script = session->runtime->externalScripts[key];
+    script.entry = reinterpret_cast<xyo::ScriptFn>(entry);
+    script.coroResume = reinterpret_cast<void (*)(void*)>(resume);
+    script.coroDone = reinterpret_cast<bool (*)(void*)>(done);
+    script.coroDestroy = reinterpret_cast<void (*)(void*)>(destroy);
     session->registeredKeys.emplace_back(key);
     return 1;
 }

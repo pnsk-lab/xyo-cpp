@@ -4,7 +4,7 @@ title: 完全な Web Port（LLVM-in-WASM JIT + WebGPU）
 status: review
 owner: devin-webport-53d56e
 priority: P0
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 ## Scope
@@ -19,10 +19,13 @@ updated: 2026-12-08
 
 - [x] browser 内 C++ `jitEmitScript` → wasm32 object → side module → dlopen → scheduler bridge
 - [x] 複数 script の独立した slot symbol / entry symbol を解決
-- [x] yield/unbounded loop は interpreter・WASM HotSpot fallback に残す
-- [x] WebGPU counted warp repeat + pen state / variable writeback
+- [x] semantic yield / unbounded loop / procedure recursion を browser LLVM coroutine continuation で実行
+- [x] open-ended clone/broadcast/backdrop/loop fixture が deterministic 100 steps で interpreter と完全一致
+- [x] WebGPU counted warp repeat + pen state / variable writeback、非 WebGPU は exact CPU fallback
 - [x] SDL renderer worker + OffscreenCanvas + keyboard/mouse/audio/ask bridge
-- [x] 最終 validation posted（web unit 36/36, typecheck/build, Chrome E2E 6/6, focused native ctest 5/5）
+- [x] 51 coroutine fixtures deterministic parity、`calculator_tests.sb3` exact、scratch-parity 163/163 compile + 100 deterministic steps exact
+- [x] 14 differential probe + 19 differential regression fixtures deterministic parity
+- [x] 最終 validation posted（web unit 42/42, typecheck, Vite build, Chrome basic/player/pen/sound/ask/WebGPU/fallback E2E, native xyo-tests）
 
 ## Files / dependencies
 

@@ -502,7 +502,7 @@ void xyo_mot_pointtowards(JitCtx* c, uint64_t towards) {
 static void glideImpl(JitCtx* c, double secs, double endX, double endY) {
     Target* t = c->target;
     if (secs <= 0) { t->setXY(endX, endY); return; }
-    Timer timer;
+    Timer timer([rt = c->runtime] { return rt->currentMSecs; });
     timer.start();
     const double sx = t->x, sy = t->y;
     const double durMs = secs * 1000.0;

@@ -22,12 +22,12 @@ target_include_directories(xyo PRIVATE "${XYO_SOURCE}/src/jit")
 
 set(_exported_functions
   _malloc _free _xyo_browser_create _xyo_browser_destroy _xyo_browser_load_sb3 _xyo_browser_green_flag
-  _xyo_browser_step _xyo_browser_clock _xyo_browser_stage_width _xyo_browser_stage_height _xyo_browser_stop _xyo_browser_snapshot _xyo_browser_key _xyo_browser_mouse _xyo_browser_wheel
+  _xyo_browser_step _xyo_browser_clock _xyo_browser_work_passes _xyo_browser_seed _xyo_browser_stage_width _xyo_browser_stage_height _xyo_browser_stop _xyo_browser_snapshot _xyo_browser_key _xyo_browser_mouse _xyo_browser_wheel
   _xyo_browser_answer _xyo_browser_audio_count _xyo_browser_audio_kind _xyo_browser_audio_id _xyo_browser_audio_bytes _xyo_browser_audio_size
   _xyo_browser_audio_format _xyo_browser_audio_volume _xyo_browser_audio_pitch _xyo_browser_audio_pan _xyo_browser_audio_consume _xyo_browser_audio_complete
   _xyo_browser_exact_renderer _xyo_browser_error _xyo_browser_abi_descriptor _xyo_browser_internal_enter _xyo_browser_internal_leave _xyo_llvm_prepare
   _xyo_llvm_expect_slots _xyo_llvm_bind_slot _xyo_llvm_is_sealed _xyo_llvm_dlopen _xyo_llvm_dlsym _xyo_llvm_dlclose
-  _xyo_llvm_invoke _xyo_llvm_register_script _xyo_llvm_release _xyo_llvm_variable _xyo_llvm_variable_bits _xyo_wasm_h _xyo_webgpu_ready
+  _xyo_llvm_invoke _xyo_llvm_register_script _xyo_llvm_register_coro_script _xyo_llvm_release _xyo_llvm_variable _xyo_llvm_variable_bits _xyo_wasm_h _xyo_webgpu_ready
   _xyo_proc_frame_init_root_verified _xyo_rt_capture_llvm_ssa _xyo_proc_frame_enter _xyo_proc_frame_enter_rev _xyo_proc_frame_enter_verified _xyo_proc_frame_enter_verified_rootpath
   _xyo_proc_frame_leave _xyo_proc_frame_body_started _xyo_proc_frame_statement_started _xyo_proc_frame_checkpoint _xyo_proc_frame_checkpoint_path _xyo_proc_frame_checkpoint_path_phase
   _xyo_yield _xyo_yield_fast _xyo_is_stuck _xyo_wait_should_yield _xyo_wait_yield _xyo_wait_event_yield
@@ -43,7 +43,7 @@ set(_exported_functions
   _xyo_varslot_guard_stage _xyo_pen_up _xyo_pen_down _xyo_pen_clear _xyo_pen_stamp _xyo_pen_setcolor
   _xyo_pen_setcolor_ps _xyo_pen_changeparam _xyo_pen_setparam _xyo_pen_setsize _xyo_pen_changesize _xyo_pen_recolor
   _xyo_pen_paramnum _xyo_gpu_repeat _xyo_list_limit _xyo_list_reserve _xyo_par_slot _xyo_par_for _xyo_matpow
-  _xyo_arg_get _xyo_rt_wait _xyo_wait_begin _xyo_wait_poll _xyo_stop_all _xyo_stop_script_begin
+  _xyo_arg_get _xyo_arg_missing_string _xyo_arg_missing_boolean _xyo_rt_wait _xyo_wait_begin _xyo_wait_poll _xyo_stop_all _xyo_stop_script_begin
   _xyo_stop_all_begin _xyo_stop_others _xyo_stop_script _xyo_broadcast_v _xyo_broadcast_wait_v _xyo_broadcast_wait_lit
   _xyo_bcastwait_begin_v _xyo_bcastwait_begin_lit _xyo_bcastwait_step _xyo_timer _xyo_rt_compat _xyo_rt_aot_cached
   _xyo_rt_reporter _xyo_rt_async_reporter _xyo_rt_async_reporter_rooted _xyo_rt_nested_osr_arg_get _xyo_rt_nested_osr_arg_peek _xyo_rt_nested_osr_yield_checkpoint
@@ -107,7 +107,7 @@ if(XYO_BROWSER_BUILD_COMPILER)
     -sSTACK_SIZE=5242880 "-sEXPORT_NAME=createXyoBrowserIr"
     "-sENVIRONMENT=web,worker,node"
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8','UTF8ToString']"
-    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_xyo_browser_ir_compile','_xyo_browser_ir_ok','_xyo_browser_ir_text','_xyo_browser_ir_metadata','_xyo_browser_ir_error','_xyo_browser_ir_destroy']")
+    "-sEXPORTED_FUNCTIONS=['_malloc','_free','_xyo_browser_ir_set_trace','_xyo_browser_ir_compile','_xyo_browser_ir_ok','_xyo_browser_ir_text','_xyo_browser_ir_metadata','_xyo_browser_ir_error','_xyo_browser_ir_destroy']")
   set_target_properties(xyo_browser_ir PROPERTIES SUFFIX ".mjs")
   add_custom_command(TARGET xyo_browser_ir POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy

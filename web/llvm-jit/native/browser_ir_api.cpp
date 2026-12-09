@@ -4,6 +4,8 @@
 #include "browser_ir_api.h"
 #include "aot_emit.hpp"
 #include "jit.hpp"
+#include "mega_goto.hpp"
+#include "stackless_coro_lower.hpp"
 #include "llvm_compat.hpp"
 #include "engine/runtime.hpp"
 #include "ir/scratch_pipeline.hpp"
@@ -12,6 +14,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -72,7 +75,16 @@ static std::string descriptor(const llvm::Module& module) {
     add("ptr_size", sizeof(void*)); add("ptr_align", alignof(void*));
     add("ctx_size", sizeof(xyo::JitCtx)); add("ctx_align", alignof(xyo::JitCtx));
     add("ctx_thread", offsetof(xyo::JitCtx, thread)); add("ctx_target", offsetof(xyo::JitCtx, target));
-    add("ctx_runtime", offsetof(xyo::JitCtx, runtime)); add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
+    add("ctx_runtime", offsetof(xyo::JitCtx, runtime));
+    add("ctx_coro_handle", offsetof(xyo::JitCtx, coroHandle));
+    add("ctx_coro_frame", offsetof(xyo::JitCtx, coroFrame));
+    add("ctx_coro_frame_size", offsetof(xyo::JitCtx, coroFrameSize));
+    add("ctx_wait_start", offsetof(xyo::JitCtx, waitStartMs));
+    add("ctx_wait_duration", offsetof(xyo::JitCtx, waitDurationMs));
+    add("ctx_wait_immediate", offsetof(xyo::JitCtx, waitImmediate));
+    add("ctx_glide_start", offsetof(xyo::JitCtx, glideStartMs));
+    add("ctx_glide_active", offsetof(xyo::JitCtx, glideActive));
+    add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
     add("variable_size", sizeof(xyo::Variable)); add("variable_align", alignof(xyo::Variable));
     add("variable_value", offsetof(xyo::Variable, value)); add("variable_list", offsetof(xyo::Variable, list));
     add("value_size", sizeof(xyo::Value)); add("value_align", alignof(xyo::Value));
@@ -104,11 +116,12 @@ static std::string fnv64(const std::string& input) {
     char buf[17]; std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
     return buf;
 }
-static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot, const std::string& hat, const std::string& entry) {
+static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot, const std::string& hat, const std::string& entry, bool coroutine) {
     const auto abi = descriptor(module);
     std::string out = "{\"version\":1,\"targetIndex\":" + std::to_string(aot.targetIndex) +
         ",\"hat\":" + quoteJson(hat) +
         ",\"entry\":" + quoteJson(entry) +
+        ",\"coroutine\":" + std::string(coroutine ? "true" : "false") +
         ",\"targetTriple\":" + quoteJson(targetTripleString(module)) +
         ",\"dataLayout\":" + quoteJson(module.getDataLayoutStr()) +
         ",\"abiDescriptor\":" + quoteJson(abi) + ",\"abiFingerprintFNV1a64\":" + quoteJson(fnv64(abi)) +
@@ -191,6 +204,11 @@ bool preflightZip(const uint8_t* data, size_t size, std::string& error) {
     return true;
 }
 } // namespace
+
+
+extern "C" void xyo_browser_ir_set_trace(int enabled) {
+    setenv("XYO_JIT_CORO_TRACE", enabled ? "1" : "0", 1);
+}
 
 extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
         const uint8_t* data, size_t size, int requestedTarget, const char* requestedHat,
@@ -288,6 +306,11 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     xyo::JitPinned pinned;
     xyo::AotEmit aot;
     aot.targetIndex = selected;
+    aot.browserCoroutines = true;
+    // The browser compiler instance is dedicated to coroutine-capable side
+    // modules. Native mega presets normally set this process-wide experiment;
+    // wasm has no host shell environment in which the embedder can do so.
+    setenv("XYO_JIT_CORO_GENERAL", "1", 1);
     std::string entryName = "xyo_browser_script";
     if (requestedEntry && *requestedEntry) {
         entryName = requestedEntry;
@@ -313,35 +336,72 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
                             entryName, compiled, pinned, pending, procs, &aot))
         return fail("jitEmitScript rejected script");
     // Browser wasm cannot suspend generated code in the middle of a helper
-    // call. Until the continuation integration lands, only compile scripts
-    // jitEmitScript proves non-yielding. Procedure bodies emitted into the
-    // same module are allowed; unsupported graphs still fail closed.
-    // Browser side-module invocation is synchronous and has no native Fiber.
-    // That is exact for straight-line scripts. It is also the same execution
-    // shape used by xyo's synchronous Mega batch for scripts whose only yield
-    // points are cooperative warp-budget checks: xyo_yield is a no-op without
-    // a Fiber. Semantic waits/non-warp scheduler yields still require the
-    // interpreter/WASM HotSpot continuation and remain rejected here.
-    if (compiled.hasRecursiveProcedure) {
-        llvm::raw_string_ostream rejectedStream(r->ir);
-        module.print(rejectedStream, nullptr);
-        rejectedStream.flush();
-        return fail("recursive procedure rejected for synchronous browser invocation");
+    // call through a native Fiber. Reuse xyo's native switched-resume LLVM
+    // coroutine lowering instead: the scheduler calls the exported entry,
+    // resume and done functions at explicit Scratch continuation boundaries.
+    // Procedure bodies emitted into the same module are fused or lowered as
+    // sibling coroutines; unsupported graphs still fail closed. Browser
+    // wasm cannot host native Fibers, but it can call the exported resume/done
+    // entry points once per Scratch scheduler turn through xyo_compiled_script.
+    const bool narrowCoro = xyo::stackless::eligible(*target->blocks, *hat);
+    const bool generalCoro = !narrowCoro &&
+        xyo::stackless::generalCandidate(*target->blocks, *hat);
+    bool coroutine = false;
+    if (narrowCoro || generalCoro) {
+        bool ready = true;
+        if (generalCoro && !procs.empty()) {
+            const auto fused = xyo::mega_goto::fuse(
+                module, entryName, procs, true, 8192);
+            ready = fused.fused ||
+                std::string_view(fused.reason) == "no-reachable-procedure-calls";
+            if (!ready && xyo::stackless::recursionEnabled()) {
+                std::vector<std::string> procSymbols;
+                procSymbols.reserve(procs.size());
+                for (const auto& [key, symbol] : procs) {
+                    (void)key;
+                    procSymbols.push_back(symbol);
+                }
+                coroutine = xyo::stackless::lowerRecursive(
+                    module, entryName, procSymbols, true, true);
+                if (coroutine) ready = true;
+            }
+        }
+        if (ready && !coroutine)
+            coroutine = xyo::stackless::lower(module, entryName);
     }
-    if (compiled.hasUnboundedLoop) {
-        llvm::raw_string_ostream rejectedStream(r->ir);
-        module.print(rejectedStream, nullptr);
-        rejectedStream.flush();
-        return fail("potentially non-terminating loop rejected for synchronous browser invocation");
+    if (coroutine) {
+        // llvm.coro.* intrinsics are IR-level abstractions: llc does not expand
+        // them by itself. Run the same coroutine-aware LLVM optimization pipeline
+        // shape as the native ORC backend before handing text IR to wasm llc.
+        llvm::PassBuilder passBuilder;
+        llvm::LoopAnalysisManager loopAnalysis;
+        llvm::FunctionAnalysisManager functionAnalysis;
+        llvm::CGSCCAnalysisManager cgsccAnalysis;
+        llvm::ModuleAnalysisManager moduleAnalysis;
+        passBuilder.registerModuleAnalyses(moduleAnalysis);
+        passBuilder.registerCGSCCAnalyses(cgsccAnalysis);
+        passBuilder.registerFunctionAnalyses(functionAnalysis);
+        passBuilder.registerLoopAnalyses(loopAnalysis);
+        passBuilder.crossRegisterProxies(loopAnalysis, functionAnalysis,
+                                         cgsccAnalysis, moduleAnalysis);
+        auto passes = passBuilder.buildPerModuleDefaultPipeline(
+            llvm::OptimizationLevel::O2);
+        passes.run(module, moduleAnalysis);
     }
-    if (compiled.mayYield && !compiled.cooperativeOnly) {
-        // Keep the rejected IR available to diagnostics. Production callers
-        // still must honor ok=false; this is the only practical way to audit
-        // which helper made the browser admission conservative.
-        llvm::raw_string_ostream rejectedStream(r->ir);
-        module.print(rejectedStream, nullptr);
-        rejectedStream.flush();
-        return fail("yielding script rejected mayYield=" + std::to_string(compiled.mayYield) + " cooperativeOnly=" + std::to_string(compiled.cooperativeOnly));
+    if (!coroutine) {
+        auto rejected = [&](const std::string& message) {
+            llvm::raw_string_ostream rejectedStream(r->ir);
+            module.print(rejectedStream, nullptr);
+            rejectedStream.flush();
+            return fail(message);
+        };
+        if (compiled.hasRecursiveProcedure && compiled.mayYield &&
+            !compiled.cooperativeOnly)
+            return rejected("recursive procedure rejected without browser coroutine lowering");
+        if (compiled.hasUnboundedLoop)
+            return rejected("potentially non-terminating loop rejected without browser coroutine lowering");
+        if (compiled.mayYield && !compiled.cooperativeOnly)
+            return rejected("yielding script rejected without browser coroutine lowering mayYield=" + std::to_string(compiled.mayYield) + " cooperativeOnly=" + std::to_string(compiled.cooperativeOnly));
     }
     for (const auto& slot : aot.slots) {
         // VarId/Name keys become C strings at bind time; NUL would truncate
@@ -362,7 +422,7 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     llvm::raw_string_ostream stream(r->ir);
     module.print(stream, nullptr);
     stream.flush();
-    r->metadata = buildMetadata(module, aot, top, entryName);
+    r->metadata = buildMetadata(module, aot, top, entryName, coroutine);
     r->ok = true;
     return r.release();
 }

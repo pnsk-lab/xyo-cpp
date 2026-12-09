@@ -58,6 +58,10 @@ struct AotEmit {
     /// identical xyo_aot_slot_N exports must not collide. Native AOT keeps the
     /// empty default and its stable object format.
     std::string symbolSuffix;
+    /// Browser side modules use the same stackless coroutine continuations as
+    /// native JIT. Native AOT keeps this false because its object format and
+    /// execution entry points predate the coroutine scheduler integration.
+    bool browserCoroutines = false;
     // Per-script transitive slot references, including generated procedures.
     // Capture every use (not only the first insertion into index).
     bool recordingScript = false;

@@ -93,6 +93,12 @@ bool isStuck(JitCtx* c) {
     // JS jsexecute: sequencer.timer.timeElapsed() > 500（tick 単位でリセット）。
     // dangerMode はスレッドごとの時間予算そのものが無いので時計も読まない。
     if (c->runtime->dangerMode) return false;
+    // The deterministic parity harness replaces wall-clock work with logical
+    // passes. A warp busy-spin remains inside one pass, so the pass clock
+    // would never advance by itself; charge one logical millisecond to each
+    // warp-budget poll, matching the interpreter's deterministic spin path.
+    if (c->sequencer->deterministicWorkPassLimit)
+        c->sequencer->deterministicWorkNowMs += 1.0;
     return c->sequencer->timer.timeElapsed() > c->runtime->warpTimeMs;
 }
 
@@ -183,6 +189,11 @@ struct BroadcastJoinCensus {
 };
 thread_local BroadcastJoinCensus broadcastJoinCensus;
 #endif
+
+std::mutex& coroFrameMutex() {
+    static std::mutex m;
+    return m;
+}
 
 } // namespace
 
@@ -953,6 +964,35 @@ uint64_t xyo_arg_get(JitCtx* c, uint64_t index) {
                               : toB(Value::undefined());
 }
 
+uint64_t xyo_arg_missing_string(JitCtx* c, const char16_t* name,
+                                uint32_t length) {
+    XYO_RT_PROF(kArg);
+    const std::u16string_view view(name, length);
+    const Value param = c && c->thread
+        ? c->thread->getParam(std::u16string(view)) : Value::undefined();
+    if (!param.isUndefined()) return toB(param);
+    if (u16ToLower(view) == u"last key pressed") {
+        auto& util = jitUtil(c);
+        return toB(Value::string(SStr::create(util.keyboardLastKeyPressed())));
+    }
+    return toB(Value::num(0.0));
+}
+
+uint64_t xyo_arg_missing_boolean(JitCtx* c, const char16_t* name,
+                                 uint32_t length) {
+    XYO_RT_PROF(kArg);
+    const std::u16string_view view(name, length);
+    const Value param = c && c->thread
+        ? c->thread->getParam(std::u16string(view)) : Value::undefined();
+    if (!param.isUndefined()) return toB(param);
+    const std::u16string lower = u16ToLower(view);
+    if (lower == u"is compiled?" && c && c->runtime &&
+        c->runtime->compilerOptionsEnabled)
+        return toB(Value::boolean(true));
+    if (lower == u"is turbowarp?") return toB(Value::boolean(true));
+    return toB(Value::num(0.0));
+}
+
 // --- 制御 -----------------------------------------------------------------
 
 void xyo_rt_wait(JitCtx* c, double secs) {
@@ -995,7 +1035,9 @@ int32_t xyo_wait_poll(JitCtx* c) {
     }
     if (!(c->runtime->currentMSecs - c->waitStartMs < c->waitDurationMs))
         return 0;
-    return waitShouldYield(c) ? 1 : 0;
+    // 0 = done, 1 = scheduler yield, 2 = warp busy-spin. In a warp the wait
+    // must not complete early merely because the 500ms handoff is not due.
+    return waitShouldYield(c) ? 1 : 2;
 }
 
 void xyo_stop_all_begin(JitCtx* c) {
@@ -2139,11 +2181,6 @@ void xyo_proc_frame_checkpoint_path_phase(
 // 各フレームは呼出し元のコルーチンフレーム内の SSA から参照されるだけで、
 // GC からは見えない。停止中は handle/size を JitCtx のリンクリストに
 // 登録し、Sequencer の root provider が conservatively 走査する。
-std::mutex& coroFrameMutex() {
-    static std::mutex m;
-    return m;
-}
-
 extern "C" void xyo_coro_push_frame(JitCtx* c, void* handle, uint64_t size) {
     if (!c || !handle) return;
     auto* node = new CoroFrameNode{handle, size, nullptr};
@@ -2176,13 +2213,23 @@ extern "C" void xyo_coro_pop_frame(JitCtx* c, void* handle) {
 
 void xyo_coro_clear_frames(JitCtx* c) {
     if (!c) return;
-    std::lock_guard<std::mutex> lk(coroFrameMutex());
-    while (c->coroFrames) {
-        CoroFrameNode* node = c->coroFrames;
-        c->coroFrames = node->next;
-        delete node;
+    std::vector<void*> handles;
+    {
+        std::lock_guard<std::mutex> lk(coroFrameMutex());
+        while (c->coroFrames) {
+            CoroFrameNode* node = c->coroFrames;
+            c->coroFrames = node->next;
+            if (node->handle) handles.push_back(node->handle);
+            delete node;
+        }
+        c->coroDepth = 0;
     }
-    c->coroDepth = 0;
+    // coro.destroy is handle-based and does not depend on the callee's
+    // static type. A suspended parent cannot run its normal destroy/pop
+    // sequence when the Scratch thread is retired, so retire child frames
+    // explicitly before the root frame is destroyed.
+    if (c->coroDestroyFn)
+        for (void* handle : handles) c->coroDestroyFn(handle);
 }
 
 void xyo_coro_scan_frames(JitCtx* c, Gc& g) {

@@ -5669,16 +5669,24 @@ void Lowerer::emitOp(Op& op) {
                      {ctx, f64Operand(op.operands[0])});
         BasicBlock* head = BasicBlock::Create(lc, "wait.head", fn);
         BasicBlock* yieldBB = BasicBlock::Create(lc, "wait.yield", fn);
+        BasicBlock* busyBB = BasicBlock::Create(lc, "wait.busy", fn);
+        BasicBlock* notDoneBB = BasicBlock::Create(lc, "wait.notdone", fn);
         BasicBlock* doneBB = BasicBlock::Create(lc, "wait.done", fn);
         b.CreateBr(head);
         b.SetInsertPoint(head);
         LValue* more = b.CreateCall(
             callee("xyo_wait_poll", {ptr()}, i32()), {ctx});
         b.CreateCondBr(
-            b.CreateICmpNE(more, llvm::ConstantInt::get(i32(), 0)),
-            yieldBB, doneBB);
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 0)),
+            doneBB, notDoneBB);
+        b.SetInsertPoint(notDoneBB);
+        b.CreateCondBr(
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 1)),
+            yieldBB, busyBB);
         b.SetInsertPoint(yieldBB);
         b.CreateCall(callee("xyo_yield", {ptr()}, b.getVoidTy()), {ctx});
+        b.CreateBr(head);
+        b.SetInsertPoint(busyBB);
         b.CreateBr(head);
         b.SetInsertPoint(doneBB);
         return;

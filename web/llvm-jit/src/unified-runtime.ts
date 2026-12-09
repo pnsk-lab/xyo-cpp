@@ -15,6 +15,8 @@ export interface XyoUnifiedModule {
   _xyo_browser_green_flag(handle: number): number;
   _xyo_browser_step(handle: number): number;
   _xyo_browser_clock(handle: number, ms: number): number;
+  _xyo_browser_work_passes(handle: number, passes: number): number;
+  _xyo_browser_seed(handle: number, seed: number): number;
   _xyo_browser_stage_width(handle: number): number;
   _xyo_browser_stage_height(handle: number): number;
   _xyo_browser_key(handle: number, key: number, down: number): number;
@@ -46,6 +48,7 @@ export interface XyoUnifiedModule {
   _xyo_llvm_dlsym(opened: number, name: number): number;
   _xyo_llvm_invoke(handle: number, entry: number): void;
   _xyo_llvm_register_script(handle: number, key: number, entry: number): number;
+  _xyo_llvm_register_coro_script(handle: number, key: number, entry: number, resume: number, done: number, destroy: number): number;
   _xyo_llvm_release(handle: number): void;
 }
 
@@ -79,6 +82,9 @@ interface CompiledSide {
   key: string;
   exportName: string;
   entry: number;
+  resume: number;
+  done: number;
+  destroy: number;
 }
 
 const compilableHatOpcodes = new Set([
@@ -148,6 +154,7 @@ export class UnifiedSB3Executor {
   private compiled = false;
   private frontend: RuntimeIR['source'] | undefined;
   private fallbackDiagnostic: string | undefined;
+  private scriptDiagnostics: string[] = [];
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder();
 
@@ -161,6 +168,7 @@ export class UnifiedSB3Executor {
   get compilerBackend(): RuntimeIR['source'] | undefined { return this.frontend; }
   get compiledCount(): number { return this.compiledSides.length; }
   get compileDiagnostic(): string | undefined { return this.fallbackDiagnostic; }
+  get compileDiagnostics(): readonly string[] { return this.scriptDiagnostics; }
   get exactRenderer(): boolean { return this.m._xyo_browser_exact_renderer(this.handle) === 1; }
   get stageWidth(): number { return this.m._xyo_browser_stage_width(this.handle); }
   get stageHeight(): number { return this.m._xyo_browser_stage_height(this.handle); }
@@ -232,6 +240,7 @@ export class UnifiedSB3Executor {
       const descriptor = this.readCString(this.m._xyo_browser_abi_descriptor());
       const compiled: CompiledSide[] = [];
       const diagnostics: string[] = [];
+      this.scriptDiagnostics = [];
       try { this.checkAbi(); } catch (error) {
         this.fallbackDiagnostic = error instanceof Error ? error.message : String(error);
         this.loadBytes(sb3);
@@ -246,13 +255,15 @@ export class UnifiedSB3Executor {
           const exportName = scriptIr.entry ?? 'xyo_browser_script';
           const result = await this.compiler.compile({
             ir: scriptIr.ir,
-            exports: [exportName, ...scriptIr.slots.map(slot => slot.global)],
+            exports: [exportName, ...(scriptIr.coroutine ? [exportName + "_resume", exportName + "_done", exportName + "_destroy"] : []), ...scriptIr.slots.map(slot => slot.global)],
             sideModule: true,
           });
-          compiled.push({ ir: scriptIr, side: result.binary, target: script.target, hat: script.hat, key: 'xyo_compiled_' + script.target + '_' + compiled.length, exportName, entry: 0 });
+          compiled.push({ ir: scriptIr, side: result.binary, target: script.target, hat: script.hat, key: 'xyo_compiled_' + script.target + '_' + compiled.length, exportName, entry: 0, resume: 0, done: 0, destroy: 0 });
         } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (this.scriptDiagnostics.length < 16) this.scriptDiagnostics.push(script.target + ":" + script.hat + ": " + message);
           if (diagnostics.length < 4)
-            diagnostics.push(error instanceof Error ? error.message : String(error));
+            diagnostics.push(message);
         }
       }
       if (!compiled.length) {
@@ -289,8 +300,16 @@ export class UnifiedSB3Executor {
           if (!this.m._xyo_llvm_is_sealed(this.handle)) throw Error('unsealed side module');
           item.entry = sym(item.exportName);
           if (!item.entry) throw Error('missing side module entry');
-          if (!this.withCString(item.key, p => this.m._xyo_llvm_register_script(this.handle, p, item.entry)))
+          if (item.ir.coroutine) {
+            item.resume = sym(item.exportName + '_resume');
+            item.done = sym(item.exportName + '_done');
+            item.destroy = sym(item.exportName + '_destroy');
+            if (!item.resume || !item.done || !item.destroy) throw Error('missing side module coroutine entry');
+            if (!this.withCString(item.key, p => this.m._xyo_llvm_register_coro_script(this.handle, p, item.entry, item.resume, item.done, item.destroy)))
+              throw Error('compiled coroutine scheduler registration rejected');
+          } else if (!this.withCString(item.key, p => this.m._xyo_llvm_register_script(this.handle, p, item.entry))) {
             throw Error('compiled script scheduler registration rejected');
+          }
         }
         this.compiledSides = compiled;
         this.compiled = true;
@@ -396,6 +415,14 @@ export class UnifiedSB3Executor {
   setClock(ms: number): void {
     this.ensureActive();
     if (this.m._xyo_browser_clock(this.handle, ms) !== 1) throw this.error();
+  }
+  setDeterministicWorkPasses(passes: number): void {
+    this.ensureActive();
+    if (this.m._xyo_browser_work_passes(this.handle, passes) !== 1) throw this.error();
+  }
+  seedRandom(seed: number): void {
+    this.ensureActive();
+    if (this.m._xyo_browser_seed(this.handle, seed) !== 1) throw this.error();
   }
   key(key: string, down: boolean): void {
     this.ensureActive();

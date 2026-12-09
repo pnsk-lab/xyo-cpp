@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LLVMPipeline, type PipelineToolClient } from '../src/pipeline';
 import { BrowserIrCompiler } from '../src/browser-ir-compiler';
 import { UnifiedSB3Executor } from '../src/unified-runtime';
+import { runTool } from '../src/runtime';
 import type { RunRequest, RunResult } from '../src/protocol';
 
 const host = join(import.meta.dir, '../native/build/xyo_browser_unified.mjs');
@@ -13,18 +14,15 @@ const hasArtifacts = existsSync(host) && existsSync(join(import.meta.dir, '../na
   existsSync(cpp) && existsSync(join(import.meta.dir, '../native/build/xyo_browser_ir.wasm'));
 
 class NativeLLVM implements PipelineToolClient {
+  private async factory(name: 'llc' | 'wasm-ld') {
+    const file = name === 'llc' ? 'llc-browser.mjs' : 'lld-browser.mjs';
+    const imported = await import(pathToFileURL(join(import.meta.dir, '../public/llvm-assets', file)).href);
+    return imported.default;
+  }
   async run(request: RunRequest): Promise<RunResult> {
-    const dir = mkdtempSync(join(import.meta.dir, '.compat-tool-'));
-    try {
-      for (const input of request.inputs) writeFileSync(join(dir, input.path), input.data);
-      const cmd = request.tool === 'llc'
-        ? (process.env.XYO_NATIVE_LLC || '/usr/lib/llvm-18/bin/llc')
-        : (process.env.XYO_NATIVE_WASM_LD || '/usr/lib/llvm-18/bin/wasm-ld');
-      const result = Bun.spawnSync([cmd, ...request.args], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
-      if (result.exitCode !== 0) throw Error(result.stderr.toString());
-      return { stdout: result.stdout.toString(), stderr: result.stderr.toString(),
-        files: request.outputs.map(path => ({ path, data: new Uint8Array(readFileSync(join(dir, path))) })) };
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    const llcFactory = await this.factory('llc');
+    const lldFactory = await this.factory('wasm-ld');
+    return runTool({ llc: llcFactory, 'wasm-ld': lldFactory }, request);
   }
   stop() {}
   restart() {}
@@ -49,8 +47,14 @@ async function runFixture(bytes: Uint8Array, useCpp: boolean, steps = 20) {
     compilerModule ? new BrowserIrCompiler(compilerModule) : undefined);
   try {
     await executor.load(bytes);
+    executor.setClock(1000);
+    executor.setDeterministicWorkPasses(1);
+    executor.seedRandom(12345);
     executor.greenFlag();
-    for (let i = 0; i < steps; ++i) executor.step();
+    for (let i = 0; i < steps; ++i) {
+      executor.setClock(1000 + (i + 1) * 1000 / 30);
+      executor.step();
+    }
     return {
       snapshot: executor.snapshot(),
       mode: executor.mode,
@@ -63,35 +67,33 @@ async function runFixture(bytes: Uint8Array, useCpp: boolean, steps = 20) {
   }
 }
 
-test.skipIf(!hasArtifacts)('browser LLVM output matches the xyo interpreter on fixture projects', async () => {
-  const fixtures = [
-    { path: '../../../tests/fixtures/basic.sb3', llvm: true },
-    { path: '../../../tests/fixtures/parfor_fill.sb3', llvm: true },
-    { path: '../../../tests/fixtures/par/par_indep.sb3', llvm: false },
-    { path: '../../../tests/fixtures/par/par_order.sb3', llvm: false },
-    { path: '../../../tests/fixtures/calculator_tests.sb3', llvm: false },
-    { path: '../../../tests/fixtures/scratch-parity-test.sb3', llvm: false },
-  ];
-  for (const fixture of fixtures) {
+const compatibilityFixtures = [
+  { path: '../../../tests/fixtures/basic.sb3', llvm: true },
+  { path: '../../../tests/fixtures/parfor_fill.sb3', llvm: true },
+  { path: '../../../tests/fixtures/par/par_indep.sb3', llvm: false },
+  { path: '../../../tests/fixtures/par/par_order.sb3', llvm: false },
+  { path: '../../../tests/fixtures/calculator_tests.sb3', llvm: false },
+  { path: '../../../tests/fixtures/scratch-parity-test.sb3', llvm: false },
+];
+
+const compatibilitySteps = Number(process.env.COMPAT_STEPS || 30);
+
+for (const fixture of compatibilityFixtures) {
+  test.skipIf(!hasArtifacts)('browser LLVM output matches the xyo interpreter: ' + fixture.path, async () => {
     const bytes = new Uint8Array(readFileSync(join(import.meta.dir, fixture.path)));
-    const interpreted = await runFixture(bytes, false, 30);
-    const compiled = await runFixture(bytes, true, 30);
+    let interpreted, compiled;
+    try {
+      interpreted = await runFixture(bytes, false, compatibilitySteps);
+      compiled = await runFixture(bytes, true, compatibilitySteps);
+    } catch (error) {
+      throw Error(fixture.path + ': ' + (error instanceof Error ? error.message : String(error)));
+    }
     if (fixture.llvm) {
       expect(compiled.mode, fixture.path + ' diagnostic: ' + compiled.diagnostic).toBe('llvm');
       expect(compiled.compiledCount, fixture.path).toBeGreaterThan(0);
     }
-    if (fixture.path.includes('scratch-parity')) {
-      // The parity project is an open-ended event/clone benchmark rather than a
-      // finite fixture. Browser LLVM intentionally compiles only its
-      // non-yielding, terminating scripts, so exact wall-clock interleaving of
-      // the remaining interpreted clone/broadcast scripts is not a meaningful
-      // equality assertion. Keep it as a large mixed-mode smoke: dozens of
-      // independent side modules must load, bind distinct slots, execute, and
-      // leave the interpreter-owned scheduler alive.
+    if (fixture.path.includes('scratch-parity'))
       expect(compiled.compiledCount, fixture.path).toBeGreaterThan(20);
-      expect((compiled.snapshot as any).targets.length).toBeGreaterThan(10);
-    } else {
-      expect(compiled.snapshot, fixture.path).toEqual(interpreted.snapshot);
-    }
-  }
-}, 120000);
+    expect(compiled.snapshot, fixture.path).toEqual(interpreted.snapshot);
+  }, 180000);
+}

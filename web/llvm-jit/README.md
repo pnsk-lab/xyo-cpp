@@ -8,7 +8,7 @@ This directory contains the browser port of xyo-cpp. It is built around the real
 - GPU-admissible warp `repeat` loops use the xyo GPU loop analyzer and a WGSL/WebGPU compute VM when WebGPU and cross-origin isolation are available. Otherwise they use the exact CPU path.
 - The player transfers the visible canvas to the runtime worker as an `OffscreenCanvas`; xyo's SDL renderer draws costumes, pen, text bubbles, monitors and stage UI there instead of approximating them in JavaScript.
 
-The implementation is intentionally conservative: LLVM only executes scripts that the real compiler can prove non-semantically-yielding (straight-line scripts and cooperative warp scripts). Other hats and bodies remain in the same `xyo::Runtime` and use the interpreter/WASM HotSpot path. Compiled entries are inserted behind an internal scheduler block, so mixed compiled/interpreted projects retain Scratch green-flag, event, target ordering, stop and clone-target semantics instead of running all compiled code out of order.
+LLVM compilation is admitted only when xyo-cpp's real compiler can preserve the script's control flow. In addition to straight-line and cooperative warp scripts, the browser compiler uses xyo's stackless LLVM coroutine lowering for scripts with semantic yields (non-warp loop yields, waits, blocking sound/broadcast continuations, procedures and recursive calls). Rejected bodies remain in the same `xyo::Runtime` and use the interpreter/WASM HotSpot path. Compiled entries are inserted behind an internal scheduler block, so mixed compiled/interpreted projects retain Scratch green-flag, event, target ordering, stop and clone-target semantics instead of running all compiled code out of order.
 
 ## Current verification
 
@@ -17,10 +17,11 @@ The Node/browser test suite currently covers:
 - SB3 → C++ `jitEmitScript` → wasm32 `llc` → wasm32 `lld` → `dlopen` in the live runtime.
 - Multiple green-flag scripts with unique side-module symbols.
 - Cooperative warp procedure loops (`repeat 2000`) through real LLVM code.
+- Browser LLVM coroutine continuations for procedures, recursion, waits, blocking broadcasts, clones, stop, glide, say-for-secs, sound and mixed loop control flow.
 - Straight-line pen/motion code through real LLVM helpers.
 - Key-event hats compiled through LLVM and dispatched by the normal Scratch input/scheduler path.
 - Mixed compiled and yielding scripts with scheduler-order regression coverage.
-- Fixture parity: browser LLVM output equals the xyo interpreter on `basic.sb3`, `parfor_fill.sb3`, the parallel scheduler fixtures, and `calculator_tests.sb3`; the large open-ended scratch-parity project runs as a mixed-mode compilation/scheduler smoke test.
+- Fixture parity: browser LLVM output equals the xyo interpreter on `basic.sb3`, `parfor_fill.sb3`, the parallel scheduler fixtures, `calculator_tests.sb3`, and the large scratch-parity project (all 163 scripts compile with zero diagnostics and the run matches for 100 deterministic steps with `COMPAT_STEPS=100`). The 51 generated coroutine/scheduler fixtures match for 20 deterministic steps (`bun run test:parity`); representative open-ended clone/broadcast/backdrop/loop fixtures match for 100 deterministic steps (`bun run test:parity:open`). The 14 differential probe projects and 19 differential regression projects also match for 20 deterministic steps (`bun run test:parity:probes` and `bun run test:parity:repro`).
 - WASM HotSpot execution in the browser runtime.
 - Chrome/OffscreenCanvas exact SDL rendering: SVG costumes, draggable sprite mouse input, keyboard input, stop, blue default pen strokes.
 - Chrome WebAudio `sound_playuntildone` completion and continuation.
@@ -67,6 +68,10 @@ bun run test:browser:pen
 bun run test:browser:sound
 bun run test:browser:ask
 bun run test:browser:webgpu
+bun run test:parity
+bun run test:parity:open
+bun run test:parity:probes
+bun run test:parity:repro
 ```
 
 The browser tests launch Vite plus headless Chrome. They use `/usr/bin/google-chrome-stable` when present and otherwise `/home/ubuntu/.local/bin/google-chrome`.
@@ -74,21 +79,20 @@ The browser tests launch Vite plus headless Chrome. They use `/usr/bin/google-ch
 ## Execution model
 
 1. The player loads an SB3 in a dedicated runtime worker and transfers the stage canvas once as an `OffscreenCanvas`.
-2. The C++ compiler instance scans every compilable top-level event hat. `jitEmitScript` emits wasm32 LLVM IR and slot metadata for each admitted atomic script.
+2. The C++ compiler instance scans every compilable top-level event hat. `jitEmitScript` emits wasm32 LLVM IR and slot metadata for each admitted script; yielding bodies use the switched-resume coroutine shape rather than being flattened into one atomic call.
 3. The host verifies pointer size, `JitCtx` layout, NaN tagging, target triple and slot identity metadata.
 4. Nested LLVM workers run wasm32 `llc` and `lld`; the resulting PIC side module is validated and dynamically linked into the runtime memory.
 5. Slots are bound expect-then-seal. Script bodies are replaced only in the loaded project copy by an internal `xyo_compiled_script` block keyed to the sealed entry; original blocks remain unreachable orphans.
-6. Scratch starts the real hats normally. When the scheduler reaches the bridge block, the primitive invokes the side-module entry with that real thread/target/runtime context. Yielding or rejected scripts are untouched and execute through interpreter/WASM HotSpot in the same runtime.
+6. Scratch starts the real hats normally. When the scheduler reaches the bridge block, the primitive invokes or resumes the side-module coroutine with that real thread/target/runtime context. Suspended generated procedure frames are parked with their owning Scratch thread so the ordinary interpreter does not advance them independently. Rejected scripts are untouched and execute through interpreter/WASM HotSpot in the same runtime.
 7. GPU-admissible counted warp loops are deliberately kept on the interpreter path in WebGPU-capable browsers. `control_repeat` compiles the xyo GPU bytecode once per source block and delegates the loop to the WGSL compute VM; lane results and pen records are committed back in Scratch order. Without WebGPU the same loop uses the exact CPU path and may be LLVM-compiled when admissible.
 
 ## Current boundaries
 
-- Semantic yields (`wait`, non-warp loop yields, blocking sound/broadcast/ask continuations, clone/event interactions that require suspension) are not yet executed as LLVM continuations in browser side modules. They remain on the exact interpreter/WASM HotSpot path.
 - LLVM compilation is per atomic top-level script body. The browser compiler uses the legacy `jitEmitScript` lowering path; native ORC fibers, nested OSR, Mega scheduling, MLIR and AOT object reuse are native-only subsystems and are not claimed to be browser-complete.
-- WebGPU compute is used for GPU-admissible counted warp loops. The final pen records are replayed through xyo's renderer; there is not yet a direct WebGPU stage compositor. WebGL is useful to SDL for rendering but has no compute shaders, so it is not a GPU-loop compute fallback.
+- WebGPU compute is used for GPU-admissible counted warp loops. The final pen records are replayed through xyo's renderer; there is not yet a direct WebGPU stage compositor. WebGL is useful to SDL for rendering but has no compute shaders, so non-WebGPU browsers use the exact CPU loop rather than a separate approximate GPU implementation.
 - Browser worker timeout recovery is limited after canvas transfer because an `OffscreenCanvas` cannot be transferred twice.
 - Side modules share host linear memory and must be treated as trusted code, not as a sandbox for malicious modules. ABI validation prevents accidental incompatibility, not hostile code.
-- Cloud variables, video sensing, extensions outside xyo-cpp's implemented set, exact timing parity for open-ended clone/broadcast stress projects, and full real-project performance parity need broader validation.
+- Cloud variables, video sensing, and extensions outside xyo-cpp's implemented set are outside the scope of the native runtime as well; the browser port does not add separate semantics for them. Real-project performance tuning is separate from the deterministic behavioral parity validated above.
 - Binary artifacts and LLVM build products are intentionally Git-ignored.
 
 Components adapted from [pnsk-lab/xyo-editor](https://github.com/pnsk-lab/xyo-editor/tree/main/packages/llvm-wasm) are distributed under its MIT license; see [THIRD_PARTY_LICENSE](THIRD_PARTY_LICENSE). The xyo-cpp source tree remains the one used to build the runtime and compiler.

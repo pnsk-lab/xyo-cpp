@@ -6,6 +6,7 @@ extern "C" {
 #endif
 /* Experimental, IR inspection only; no pointer or entry may be executed. */
 typedef struct XyoBrowserIrResult XyoBrowserIrResult;
+void xyo_browser_ir_set_trace(int enabled);
 XyoBrowserIrResult* xyo_browser_ir_compile(const uint8_t* sb3, size_t size,
                                              int requestedTarget,
                                              const char* requestedHat,

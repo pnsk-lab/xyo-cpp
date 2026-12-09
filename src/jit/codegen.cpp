@@ -930,9 +930,10 @@ struct Codegen {
         // v3 resolver is only worker-safe after the scheduler has
         // materialized every BlockCached slot on the caller thread.
         // Real compatibility helpers still require caller affinity.
-        if (std::string_view(name).starts_with("xyo_rt_") &&
-            !(aot && aot->lazyCached &&
-              std::string_view(name) == "xyo_rt_aot_cached"))
+        if ((std::string_view(name).starts_with("xyo_rt_") &&
+             !(aot && aot->lazyCached &&
+               std::string_view(name) == "xyo_rt_aot_cached")) ||
+            std::string_view(name).starts_with("xyo_arg_missing_"))
             mainThread = true;
         // Clone creation and deletion mutate the live scheduler/Target
         // arrays. The dependency analyzer already rejects parallel
@@ -1781,11 +1782,14 @@ struct Codegen {
             // In a warp definition this branch is statically unreachable
             // (isWarp is always 1), so it must not mark the function as
             // semantically yielding.
-            if (curFnWarp)
-                b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}),
-                             {ctxPtr(4)});
-            else
+            if (curFnWarp) {
+                auto* yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}),
+                                 {ctxPtr(4)}));
+                yield->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
+            } else {
                 call1("xyo_yield_fast", voidt, ctxPtr(4));
+            }
             reloadPromoted();
             transientAfterHandoff();
             b.CreateBr(done);
@@ -1845,10 +1849,14 @@ struct Codegen {
         // dynamic code shape for correctness if that invariant is ever
         // violated, but do not classify it as a semantic scheduler yield.
         if (curFnWarp) {
+            llvm::CallInst* yield;
             if (fullYield)
-                b.CreateCall(decl("xyo_yield", voidt, {ptrt}), {ctxArg});
+                yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield", voidt, {ptrt}), {ctxArg}));
             else
-                b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}), {ctxPtr(4)});
+                yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}), {ctxPtr(4)}));
+            yield->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
         } else if (fullYield) {
             call1("xyo_yield", voidt, ctxArg);
         } else {
@@ -1951,12 +1959,13 @@ struct Codegen {
     }
 
     llvm::Value* loadIsWarp() {
-        // isWarp は offset 8 の先頭 i32
-        llvm::Value* gep = b.CreateConstGEP1_32(i32t, ctxArg, 16);
+        llvm::Value* gep = b.CreateConstGEP1_32(
+            i8t, ctxArg, uint32_t(offsetof(JitCtx, isWarp)));
         return b.CreateLoad(i32t, gep);
     }
     void storeIsWarp(llvm::Value* v) {
-        llvm::Value* gep = b.CreateConstGEP1_32(i32t, ctxArg, 16);
+        llvm::Value* gep = b.CreateConstGEP1_32(
+            i8t, ctxArg, uint32_t(offsetof(JitCtx, isWarp)));
         b.CreateStore(v, gep);
     }
 
@@ -5141,11 +5150,12 @@ struct Codegen {
                        cacheBB, slowBB);
         b.SetInsertPoint(cacheBB);
         static SStr* const* kCache = xyo_ascii_cache();
-        llvm::Value* ent = b.CreateLoad(
-            i64t,
-            b.CreateGEP(i64t,
+        llvm::Value* entPtr = b.CreateLoad(
+            ptrt,
+            b.CreateGEP(ptrt,
                         slotPtr(AotSlotKind::AsciiCache, "", kCache),
                         b.CreateZExt(cp16, i64t)));
+        llvm::Value* ent = b.CreatePtrToInt(entPtr, i64t);
         llvm::Value* fastBits = b.CreateOr(ent, ci64(val::kTagStr));
         b.CreateBr(merge);
         b.SetInsertPoint(slowBB);
@@ -7515,6 +7525,12 @@ struct Codegen {
                         {ctxArg, b.CreateGlobalString(id), u16g(pname),
                          ci32(uint32_t(pname.size()))});
                 }
+                if (op == "argument_reporter_string_number")
+                    return callN("xyo_arg_missing_string", i64t,
+                        {ctxArg, u16g(pname), ci32(uint32_t(pname.size()))});
+                if (op == "argument_reporter_boolean")
+                    return callN("xyo_arg_missing_boolean", i64t,
+                        {ctxArg, u16g(pname), ci32(uint32_t(pname.size()))});
                 return call2("xyo_rt_reporter", i64t, ctxArg,
                              b.CreateGlobalString(id));
             }
@@ -7537,6 +7553,13 @@ struct Codegen {
                              b.CreateGlobalString(id));
             }
         }
+
+        // Scratch 1/2 scroll reporters are registered no-op legacy blocks in
+        // xyo's interpreter. They have no inputs and report undefined exactly;
+        // keeping them out of the generic compatibility reporter also makes
+        // them available inside browser coroutine continuations.
+        if (op == "motion_xscroll" || op == "motion_yscroll")
+            return ci64(Value::undefined().bits);
 
         // --- 演算 ---
         // 注意: call1/call2/call3 の引数式に emitInputOf を複数書くと
@@ -10144,24 +10167,35 @@ struct Codegen {
                 boundedNativeInner ||
                 (nestedOsrInFlightGuard && nestedOsrInFlightInnerYield &&
                  !osrFirstLoop);
+            // Browser coroutine continuations must resume at the exact
+            // per-iteration Scratch yield boundary. SSA batching is a
+            // warp-only optimization; keeping it in an ordinary non-warp
+            // browser coroutine makes the spill state depend on a chunk
+            // length that the slow path never had. Native Mega/AOT paths
+            // retain their existing performance-oriented specializations.
+            const bool exactCoroLoop = aot && aot->browserCoroutines &&
+                stacklessNormalLoop && !stacklessWarp;
             const auto conditionalRepeat = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::optional<ConditionalRepeatPlan>{}
                 : conditionalRepeatPlan(blk);
             const auto repeatCopies = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::nullopt : repeatCopyPlan(blk);
             if (verbose && repeatCopies)
                 std::fprintf(stderr, "xyo-jit: repeat SSA copies %s\n",
                              blk->id.c_str());
             const auto repeatAffine = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::nullopt : repeatAffinePlan(blk);
             if (verbose && repeatAffine)
                 std::fprintf(stderr, "xyo-jit: repeat SSA affine %s\n",
                              blk->id.c_str());
             if (!osrFirstLoop && !protectedNativeInner &&
-                !runtime.blockCountEnabled) {
+                !runtime.blockCountEnabled && !exactCoroLoop) {
                 if (auto plan = multiTransientPattern(blk)) {
                     emitTransientMultiRepeat(blk, *plan);
                     return;
@@ -10175,7 +10209,7 @@ struct Codegen {
             // Fixed-count straight-line bodies are eligible for bounded
             // strip-mining into groups of at most 512 logical iterations.
             if (auto plan = (osrFirstLoop || protectedNativeInner ||
-                runtime.blockCountEnabled)
+                runtime.blockCountEnabled || exactCoroLoop)
                     ? std::optional<RepeatUnrollPlan>{}
                     : repeatUnrollPlan(blk)) {
                 // Evaluate TIMES once, exactly as in the ordinary lowering.
@@ -10854,13 +10888,20 @@ struct Codegen {
             call2("xyo_wait_begin", voidt, ctxArg, s);
             BasicBlock* waitHead = BasicBlock::Create(lc, "", fn);
             BasicBlock* waitYield = BasicBlock::Create(lc, "", fn);
+            BasicBlock* waitBusy = BasicBlock::Create(lc, "", fn);
             BasicBlock* waitDone = BasicBlock::Create(lc, "", fn);
             b.CreateBr(waitHead);
             b.SetInsertPoint(waitHead);
             llvm::Value* more = call1("xyo_wait_poll", i32t, ctxArg);
-            b.CreateCondBr(b.CreateICmpNE(more, ci32(0)), waitYield, waitDone);
+            llvm::Value* waitFinished = b.CreateICmpEQ(more, ci32(0));
+            BasicBlock* waitNotDone = BasicBlock::Create(lc, "", fn);
+            b.CreateCondBr(waitFinished, waitDone, waitNotDone);
+            b.SetInsertPoint(waitNotDone);
+            b.CreateCondBr(b.CreateICmpEQ(more, ci32(1)), waitYield, waitBusy);
             b.SetInsertPoint(waitYield);
             call1("xyo_yield", voidt, ctxArg);
+            b.CreateBr(waitHead);
+            b.SetInsertPoint(waitBusy);
             b.CreateBr(waitHead);
             b.SetInsertPoint(waitDone);
             return;
@@ -11946,7 +11987,7 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
     if (!top) return false;
     // No scratch callback can enter warp in the strict direct-yield source
     // graph. Preserve the full generated scheduler everywhere else.
-    cg.stacklessNormalLoop = !aot && !osrStart &&
+    cg.stacklessNormalLoop = (!aot || aot->browserCoroutines) && !osrStart &&
         !standaloneOsrLoop && !runtime.blockCountEnabled &&
         !cg.portableCallFrames() && !std::getenv("XYO_PROF") &&
         (stackless::eligible(*blocks, *top) ||
@@ -12075,8 +12116,14 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
         return false;
     if (!top) return false;
     // ハット本体は emit しない（startHats が評価する）。
-    // edge-activated hat はコンパイル対象外。
-    if (runtime.getIsEdgeActivatedHat(top->opcode)) return false;
+    // Edge-activated hats are excluded from native HotSpot compilation
+    // because the native compiled object would also have to reproduce hat
+    // edge-trigger/restart ownership. Browser trusted scripts are entered
+    // through xyo_compiled_script after xyo's real sequencer has already
+    // started the hat thread, so the emitted body need not encode trigger
+    // semantics and remains exact.
+    if (runtime.getIsEdgeActivatedHat(top->opcode) &&
+        !(aot && aot->browserCoroutines)) return false;
 
     // For a nested procedure OSR, emit only the currently active loop.
     // The interpreter still owns the enclosing call stack and every suffix.

@@ -55,10 +55,13 @@ try {
     await Bun.sleep(100);
     if (i === 99) throw Error('Vite did not start');
   }
+  const webgpuEnabled = process.env.XYO_DISABLE_WEBGPU !== '1';
   browser = await chromium.launch({
     executablePath: existsSync('/usr/bin/google-chrome-stable') ? '/usr/bin/google-chrome-stable' : '/home/ubuntu/.local/bin/google-chrome',
     headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'],
+    args: webgpuEnabled
+      ? ['--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader']
+      : ['--no-sandbox', '--disable-dev-shm-usage'],
   });
   const page = await browser.newPage();
   const logs: string[] = [];
@@ -73,9 +76,14 @@ try {
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('SDL renderer'), {}, { timeout: 15000 });
   const pixel = await stagePixel(page, 270, 180);
   assert.ok(pixel[2]! >= 200 && pixel[0]! < 80 && pixel[1]! < 80, `default blue GPU pen stroke missing: ${pixel}`);
-  assert.ok(logs.some(line => line.includes('xyo gpu js dispatch complete lanes=100')), logs.join('\n'));
+  if (webgpuEnabled)
+    assert.ok(logs.some(line => line.includes('xyo gpu js dispatch complete lanes=100')), logs.join('\n'));
+  else
+    assert.ok(!logs.some(line => line.includes('xyo gpu js dispatch complete lanes=100')), logs.join('\n'));
   assert.ok(!logs.some(line => line.startsWith('pageerror:')), logs.join('\n'));
-  console.log('PASS: Chrome WebGPU warp repeat -> default blue pen stroke + variable writeback');
+  console.log(webgpuEnabled
+    ? 'PASS: Chrome WebGPU warp repeat -> default blue pen stroke + variable writeback'
+    : 'PASS: Chrome no-WebGPU exact CPU fallback -> default blue pen stroke + variable writeback');
 } finally {
   await browser?.close();
   app.kill(); await app.exited;

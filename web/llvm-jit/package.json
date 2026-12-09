@@ -12,13 +12,18 @@
     "copy:artifacts": "node scripts/copy-editor-artifacts.mjs",
     "copy:host": "node scripts/copy-host.mjs",
     "test:unified": "bun test tests/unified-runtime.test.ts",
+    "test:parity": "bun tests/coroutine-parity.ts",
     "copy:toolchain": "node scripts/copy-toolchain.mjs",
     "test:browser": "bun run tests/browser-e2e.ts",
     "test:browser:player": "bun tests/browser-player-e2e.ts",
     "test:browser:pen": "bun tests/browser-pen-e2e.ts",
     "test:browser:sound": "bun tests/browser-sound-e2e.ts",
     "test:browser:ask": "bun tests/browser-ask-e2e.ts",
-    "test:browser:webgpu": "bun tests/browser-webgpu-pen-e2e.ts"
+    "test:browser:webgpu": "bun tests/browser-webgpu-pen-e2e.ts",
+    "test:browser:webgpu:fallback": "XYO_DISABLE_WEBGPU=1 bun tests/browser-webgpu-pen-e2e.ts",
+    "test:parity:open": "PARITY_STEPS=100 PARITY_ONLY='general_clone,general_clone_wait,general_bcast_storm,general_backdrop_receiver,general_loop,general_parallel' bun tests/coroutine-parity.ts",
+    "test:parity:probes": "PARITY_FIXTURE_DIR='../../../tests/differential/probe/probes' bun tests/coroutine-parity.ts",
+    "test:parity:repro": "PARITY_FIXTURE_DIR='../../../tests/differential/repro' bun tests/coroutine-parity.ts"
   },
   "dependencies": {
     "fflate": "^0.8.3",

@@ -225,7 +225,11 @@ inline bool lower(llvm::Module& mod, const std::string& entryName) {
             auto* call = dyn_cast<CallInst>(&ins);
             if (!call) continue;
             Function* callee = call->getCalledFunction();
-            if (!callee) return false;
+            // Generated target/renderer hooks can be indirect. They are
+            // synchronous host callbacks and cannot suspend this fiber-less
+            // coroutine; only direct helpers on the audited yield list are
+            // unsafe.
+            if (!callee) continue;
             const StringRef name = callee->getName();
             if (name == "xyo_yield_fast" || name == "xyo_yield") {
                 yields.push_back(call);
@@ -242,7 +246,7 @@ inline bool lower(llvm::Module& mod, const std::string& entryName) {
             }
         }
     }
-    if (yields.empty() || returns.empty()) {
+    if (yields.empty()) {
         if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
             tr && tr[0] == '1')
             std::fprintf(stderr,
@@ -255,11 +259,12 @@ inline bool lower(llvm::Module& mod, const std::string& entryName) {
     Type* ptr = PointerType::get(lc, 0);
     Type* i8 = Type::getInt8Ty(lc);
     Type* i64 = Type::getInt64Ty(lc);
+    Type* sizeT = Type::getIntNTy(lc, mod.getDataLayout().getPointerSizeInBits());
     Type* voidt = Type::getVoidTy(lc);
     llvm::Value* none = ConstantTokenNone::get(lc);
     auto* idFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_id);
     auto* beginFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_begin);
-    auto* sizeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_size, {i64});
+    auto* sizeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_size, {sizeT});
     auto* suspendFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_suspend);
     auto* freeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_free);
     auto* endFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_end);
@@ -267,7 +272,7 @@ inline bool lower(llvm::Module& mod, const std::string& entryName) {
     auto* doneFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_done);
     auto* destroyFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_destroy);
     FunctionCallee alloc = mod.getOrInsertFunction(
-        "malloc", FunctionType::get(ptr, {i64}, false));
+        "malloc", FunctionType::get(ptr, {sizeT}, false));
     FunctionCallee dealloc = mod.getOrInsertFunction(
         "free", FunctionType::get(voidt, {ptr}, false));
 
@@ -288,7 +293,7 @@ inline bool lower(llvm::Module& mod, const std::string& entryName) {
     // conservative GC root while this coroutine is suspended.
     start.CreateStore(storage, start.CreateConstGEP1_32(i8, context,
         static_cast<unsigned>(offsetof(JitCtx, coroFrame))));
-    start.CreateStore(size, start.CreateConstGEP1_32(i8, context,
+    start.CreateStore(start.CreateZExt(size, i64), start.CreateConstGEP1_32(i8, context,
         static_cast<unsigned>(offsetof(JitCtx, coroFrameSize))));
 
     BasicBlock* suspended = BasicBlock::Create(lc, "coro.suspended", entry);
@@ -377,7 +382,7 @@ inline bool recursionEnabled() {
 
 namespace detail {
 
-inline bool directYieldSite(llvm::Function* f) {
+inline bool directYieldSite(llvm::Function* f, bool includeCoop = false) {
     using namespace llvm;
     for (BasicBlock& bb : *f) {
         for (Instruction& ins : bb) {
@@ -386,9 +391,16 @@ inline bool directYieldSite(llvm::Function* f) {
             Function* callee = call->getCalledFunction();
             if (!callee) continue;
             StringRef name = callee->getName();
-            if (name == "xyo_yield" || name == "xyo_yield_fast")
+            if ((name == "xyo_yield" || name == "xyo_yield_fast") &&
+                (includeCoop || !isCoopYield(call)))
                 return true;
-            if (internalYieldHelper(name)) return true;
+            // In the warp arm xyo_loop_yield is only the watchdog/GC poll.
+            // It is marked cooperative and is not a semantic suspension
+            // point, so it must not make a synchronous warp-only procedure
+            // look coroutine-requiring.
+            if (internalYieldHelper(name) &&
+                !(name == "xyo_loop_yield" && isCoopYield(call) && !includeCoop))
+                return true;
         }
     }
     return false;
@@ -402,11 +414,12 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
     Type* ptr = PointerType::get(lc, 0);
     Type* i8 = Type::getInt8Ty(lc);
     Type* i64 = Type::getInt64Ty(lc);
+    Type* sizeT = Type::getIntNTy(lc, mod.getDataLayout().getPointerSizeInBits());
     Type* voidt = Type::getVoidTy(lc);
     llvm::Value* none = ConstantTokenNone::get(lc);
     auto* idFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_id);
     auto* beginFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_begin);
-    auto* sizeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_size, {i64});
+    auto* sizeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_size, {sizeT});
     auto* suspendFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_suspend);
     auto* freeFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_free);
     auto* endFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_end);
@@ -414,7 +427,7 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
     auto* doneFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_done);
     auto* destroyFn = llvmc::intrinsicDeclaration(&mod, Intrinsic::coro_destroy);
     FunctionCallee alloc = mod.getOrInsertFunction(
-        "malloc", FunctionType::get(ptr, {i64}, false));
+        "malloc", FunctionType::get(ptr, {sizeT}, false));
     FunctionCallee dealloc = mod.getOrInsertFunction(
         "free", FunctionType::get(voidt, {ptr}, false));
     FunctionCallee pushFrame = mod.getOrInsertFunction(
@@ -440,10 +453,10 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
             static_cast<unsigned>(offsetof(JitCtx, coroHandle))));
         start.CreateStore(storage, start.CreateConstGEP1_32(i8, context,
             static_cast<unsigned>(offsetof(JitCtx, coroFrame))));
-        start.CreateStore(size, start.CreateConstGEP1_32(i8, context,
+        start.CreateStore(start.CreateZExt(size, i64), start.CreateConstGEP1_32(i8, context,
             static_cast<unsigned>(offsetof(JitCtx, coroFrameSize))));
     } else {
-        start.CreateCall(pushFrame, {context, handle, size});
+        start.CreateCall(pushFrame, {context, handle, start.CreateZExt(size, i64)});
     }
 
     BasicBlock* suspended = BasicBlock::Create(lc, "coro.suspended", fn);
@@ -482,7 +495,11 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
         g.CreateBr(check);
         IRBuilder<> c(check);
         llvm::Value* d = c.CreateCall(doneFn, {h});
-        c.CreateCondBr(d, after, resume);
+        // The initial callee call has already run until its first suspension.
+        // That suspension is the current Scratch thread's yield, so propagate
+        // it immediately instead of resuming the callee once more in the same
+        // scheduler turn.
+        c.CreateCondBr(d, after, yieldFrom);
         IRBuilder<> r(resume);
         r.CreateCall(resumeFn, {h});
         llvm::Value* d2 = r.CreateCall(doneFn, {h});
@@ -490,7 +507,7 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
         IRBuilder<> y(yieldFrom);
         llvm::Value* action = y.CreateCall(suspendFn, {none, y.getFalse()});
         auto* sw = y.CreateSwitch(action, suspended, 2);
-        sw->addCase(y.getInt8(0), check);
+        sw->addCase(y.getInt8(0), resume);
         sw->addCase(y.getInt8(1), cleanup);
         IRBuilder<> a(after);
         a.CreateCall(destroyFn, {h});
@@ -523,13 +540,16 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
             }
         }
     }
-    if (yields.empty() || returns.empty()) {
+    // A function with no direct loop yield can still suspend through a
+    // sibling coroutine call rewritten above. That propagated suspension is
+    // the required continuation point; do not demand a lexical xyo_yield.
+    if (yields.empty() && calls.empty()) {
         if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
             tr && tr[0] == '1')
             std::fprintf(stderr,
-                         "[coro-rec-reject] %s: yields=%zu returns=%zu\n",
+                         "[coro-rec-reject] %s: yields=%zu calls=%zu returns=%zu\n",
                          fn->getName().str().c_str(), yields.size(),
-                         returns.size());
+                         calls.size(), returns.size());
         return false;
     }
 
@@ -559,10 +579,8 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
     onFinal->addCase(finish.getInt8(1), cleanup);
 
     IRBuilder<> tearDown(cleanup);
-    if (isEntry) {
-        llvm::Value* released = tearDown.CreateCall(freeFn, {id, handle});
-        tearDown.CreateCall(dealloc, {released});
-    }
+    llvm::Value* released = tearDown.CreateCall(freeFn, {id, handle});
+    tearDown.CreateCall(dealloc, {released});
     tearDown.CreateBr(suspended);
 
     IRBuilder<> done(suspended);
@@ -595,7 +613,9 @@ inline bool lowerOne(llvm::Module& mod, llvm::Function* fn, bool isEntry,
 /// Lower a script whose procedures can suspend through recursive calls.
 /// `procNames` are the generated procedure symbols for this script.
 inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
-                           const std::vector<std::string>& procNames) {
+                           const std::vector<std::string>& procNames,
+                           bool relaxedCallGraph = false,
+                           bool cooperativeYieldSuspends = false) {
     using namespace llvm;
     if (!recursionEnabled()) return false;
     Function* entry = mod.getFunction(entryName);
@@ -615,7 +635,7 @@ inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
                                              candidates.end());
     for (Function& f : mod) {
         if (f.isDeclaration() || considered.count(&f)) continue;
-        if (detail::directYieldSite(&f)) {
+        if (detail::directYieldSite(&f, cooperativeYieldSuspends)) {
             if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
                 tr && tr[0] == '1')
                 std::fprintf(stderr, "[coro-rec] foreign yield in %s\n",
@@ -625,7 +645,7 @@ inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
     }
     std::unordered_set<Function*> suspendable;
     for (Function* f : candidates)
-        if (detail::directYieldSite(f)) suspendable.insert(f);
+        if (detail::directYieldSite(f, cooperativeYieldSuspends)) suspendable.insert(f);
     bool changed = true;
     while (changed) {
         changed = false;
@@ -650,21 +670,25 @@ inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
             }
         }
     }
+    if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
+        tr && tr[0] == '1') {
+        std::fprintf(stderr, "[coro-rec] candidates:");
+        for (Function* f : candidates)
+            std::fprintf(stderr, " %s%s%s", f->getName().str().c_str(),
+                         detail::directYieldSite(f, cooperativeYieldSuspends) ? "(y)" : "",
+                         suspendable.count(f) ? "(Y)" : "");
+        std::fprintf(stderr, "\n");
+    }
     if (!suspendable.count(entry)) {
         if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
-            tr && tr[0] == '1') {
-            std::fprintf(stderr, "[coro-rec] candidates:");
-            for (Function* f : candidates)
-                std::fprintf(stderr, " %s%s", f->getName().str().c_str(),
-                             suspendable.count(f) ? "(Y)" : "");
-            std::fprintf(stderr, " entry not suspendable\n");
-        }
+            tr && tr[0] == '1')
+            std::fprintf(stderr, "[coro-rec] entry not suspendable\n");
         return false;
     }
     // Validate every function before mutating the module: a half-lowered
     // graph (some functions already coroutine-ized, then a rejection) would
     // be compiled as invalid IR.
-    auto canLower = [](Function* f) {
+    auto canLower = [relaxedCallGraph, cooperativeYieldSuspends](Function* f) {
         bool hasYield = false, hasReturn = false;
         for (BasicBlock& bb : *f) {
             for (Instruction& ins : bb) {
@@ -672,16 +696,25 @@ inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
                 auto* call = dyn_cast<CallInst>(&ins);
                 if (!call) continue;
                 Function* callee = call->getCalledFunction();
-                if (!callee) return false;
+                // Generated target/renderer hooks can be indirect (for
+                // example Target::onTargetMoved). They are synchronous host
+                // callbacks and cannot suspend this fiber-less coroutine;
+                // only direct helpers on the audited yield list are unsafe.
+                if (!callee) continue;
                 StringRef name = callee->getName();
                 if ((name == "xyo_yield" || name == "xyo_yield_fast") &&
-                    !isCoopYield(call))
+                    (cooperativeYieldSuspends || !isCoopYield(call)))
                     hasYield = true;
                 else if (internalYieldHelper(name))
                     return false;
             }
         }
-        return hasYield && hasReturn;
+        if (!relaxedCallGraph && (!hasYield || !hasReturn)) return false;
+        // In browser mode, calls to sibling coroutines are rewritten into
+        // their own suspension points by lowerOne, so a caller need not
+        // contain a lexical xyo_yield in addition to the suspendable edge.
+        // Infinite loops have no return; their coroutine never reaches done.
+        return true;
     };
     for (Function* f : suspendable) {
         if (!canLower(f)) {
@@ -694,7 +727,7 @@ inline bool lowerRecursive(llvm::Module& mod, const std::string& entryName,
     }
     for (Function* f : suspendable) f->addFnAttr(Attribute::PresplitCoroutine);
     for (Function* f : suspendable) {
-        if (!detail::lowerOne(mod, f, f == entry, suspendable, true)) {
+        if (!detail::lowerOne(mod, f, f == entry, suspendable, !cooperativeYieldSuspends)) {
             if (const char* tr = std::getenv("XYO_JIT_CORO_TRACE");
                 tr && tr[0] == '1')
                 std::fprintf(stderr, "[coro-rec] lower failed for %s\n",

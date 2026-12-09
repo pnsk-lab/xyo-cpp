@@ -25,6 +25,7 @@
 #endif
 
 #include "../core/cast.hpp"
+#include "../core/gc.hpp"
 #include "../engine/block_utility.hpp"
 #include "../engine/runtime.hpp"
 #include "../engine/sequencer.hpp"
@@ -1155,7 +1156,7 @@ Value motGlide(const ArgValues& a, BlockUtility& u) {
             t->setXY(sf.endX, sf.endY);
         }
     } else {
-        sf.timer = std::make_unique<Timer>();
+        sf.timer = std::make_unique<Timer>([rt = u.runtime()] { return rt->currentMSecs; });
         sf.timer->start();
         sf.duration = num(a, "SECS");
         sf.startX = t->x;
@@ -1566,6 +1567,43 @@ Value procArgBoolean(const ArgValues& a, BlockUtility& u) {
     return p;
 }
 
+namespace {
+
+void restoreParkedCoroFrames(Thread& thread) {
+    if (thread.coroParkedStack.empty()) return;
+    while (thread.stackFrames.size() < thread.stack.size())
+        thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    for (size_t i = thread.coroParkedStack.size(); i-- > 0;) {
+        thread.stack.push_back(std::move(thread.coroParkedStack[i]));
+        if (i < thread.coroParkedFrames.size() && thread.coroParkedFrames[i])
+            thread.stackFrames.push_back(std::move(thread.coroParkedFrames[i]));
+        else
+            thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    }
+    thread.coroParkedStack.clear();
+    thread.coroParkedFrames.clear();
+}
+
+void parkSuspendedCoroFrames(Thread& thread) {
+    if (!thread.coroParkBaseValid || thread.stack.size() <= thread.coroParkBase)
+        return;
+    while (thread.stackFrames.size() < thread.stack.size())
+        thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    while (thread.stack.size() > thread.coroParkBase) {
+        thread.coroParkedStack.push_back(std::move(thread.stack.back()));
+        thread.stack.pop_back();
+        thread.coroParkedFrames.push_back(std::move(thread.stackFrames.back()));
+        thread.stackFrames.pop_back();
+    }
+}
+
+void discardParkedCoroFrames(Thread& thread) {
+    thread.coroParkedStack.clear();
+    thread.coroParkedFrames.clear();
+}
+
+} // namespace
+
 Value xyoCompiledScript(const ArgValues&, BlockUtility& u) {
     if (!u.op || !u.thread || !u.runtime()) return Value::undefined();
     const auto field = u.op->fields.find("XYO_KEY");
@@ -1577,17 +1615,112 @@ Value xyoCompiledScript(const ArgValues&, BlockUtility& u) {
         key.push_back(static_cast<char>(ch));
     }
     const auto entry = u.runtime()->externalScripts.find(key);
-    if (entry == u.runtime()->externalScripts.end() || !entry->second) {
+    if (entry == u.runtime()->externalScripts.end() || !entry->second.entry) {
         std::fprintf(stderr, "xyo compiled script missing: %s\n", key.c_str());
         return Value::undefined();
     }
-    JitCtx ctx{};
-    ctx.thread = u.thread;
-    ctx.target = u.target();
-    ctx.runtime = u.runtime();
-    ctx.sequencer = u.sequencer;
-    ctx.fiber = u.thread->fiber;
-    entry->second(&ctx);
+    const Runtime::ExternalScript& script = entry->second;
+    if (!script.coroResume || !script.coroDone || !script.coroDestroy) {
+        JitCtx ctx{};
+        ctx.thread = u.thread;
+        ctx.target = u.target();
+        ctx.runtime = u.runtime();
+        ctx.sequencer = u.sequencer;
+        ctx.fiber = u.thread->fiber;
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.entry(&ctx);
+        return Value::undefined();
+    }
+
+    // Browser wasm cannot create or switch native Fiber stacks. The compiler
+    // therefore emits the same switched-resume LLVM coroutine shape used by
+    // xyo's native scheduler. Keep the JitCtx on the Scratch Thread across
+    // scheduler yields; the coroutine frame itself owns suspended SSA state.
+    JitCtx* ctx = u.thread->jitCtx;
+    if (!ctx) {
+        ctx = new JitCtx{};
+        ctx->thread = u.thread;
+        ctx->runtime = u.runtime();
+        ctx->sequencer = u.sequencer;
+        ctx->compatEc = &u.thread->compatibilityStackFrame;
+        ctx->yieldQuantum = 64;
+        ctx->observedStopEpoch =
+            u.runtime()->stopEpoch.load(std::memory_order_relaxed);
+        ctx->quantumHintPtr = &u.runtime()->yieldQuantumHint;
+        ctx->stopEpochPtr = &u.runtime()->stopEpoch;
+        u.thread->jitCtx = ctx;
+    }
+    ctx->thread = u.thread;
+    ctx->target = u.target();
+    ctx->runtime = u.runtime();
+    ctx->sequencer = u.sequencer;
+    ctx->fiber = nullptr;
+    ctx->compatEc = &u.thread->compatibilityStackFrame;
+
+    const auto binding = u.target()->variableBindingStamp();
+    if (!ctx->coroHandle) {
+        ctx->coroBoundTarget = u.target();
+        ctx->coroBoundStage = binding.stage;
+        ctx->coroLocalGeneration = binding.localGeneration;
+        ctx->coroStageGeneration = binding.stageGeneration;
+        ctx->coroDestroyFn = script.coroDestroy;
+        Gc::get().removeRootProvider(ctx);
+        Gc::get().addRootProvider(ctx, [ctx](Gc& gc) {
+            if (ctx->coroFrame && ctx->coroFrameSize)
+                gc.scanRange(ctx->coroFrame,
+                             static_cast<const char*>(ctx->coroFrame) +
+                                 ctx->coroFrameSize);
+            xyo_coro_scan_frames(ctx, gc);
+        });
+        u.thread->coroParkBase = u.thread->stack.size();
+        u.thread->coroParkBaseValid = true;
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.entry(ctx);
+    } else {
+        if (ctx->coroBoundTarget != u.target() ||
+            ctx->coroBoundStage != binding.stage ||
+            ctx->coroLocalGeneration != binding.localGeneration ||
+            ctx->coroStageGeneration != binding.stageGeneration) {
+            script.coroDestroy(ctx->coroHandle);
+            ctx->coroHandle = nullptr;
+            ctx->coroFrame = nullptr;
+            ctx->coroFrameSize = 0;
+            discardParkedCoroFrames(*u.thread);
+            u.thread->coroParkBaseValid = false;
+            Gc::get().removeRootProvider(ctx);
+            u.stopThisScript();
+            return Value::undefined();
+        }
+        restoreParkedCoroFrames(*u.thread);
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.coroResume(ctx->coroHandle);
+    }
+
+    const bool done = !ctx->coroHandle || script.coroDone(ctx->coroHandle) ||
+        u.thread->isKilled || u.thread->status == STATUS_DONE;
+    if (done) {
+        if (ctx->coroHandle) script.coroDestroy(ctx->coroHandle);
+        ctx->coroHandle = nullptr;
+        ctx->coroFrame = nullptr;
+        ctx->coroFrameSize = 0;
+        discardParkedCoroFrames(*u.thread);
+        u.thread->coroParkBaseValid = false;
+        Gc::get().removeRootProvider(ctx);
+    } else {
+        parkSuspendedCoroFrames(*u.thread);
+        // Same interpreter primitive protocol as control_wait: re-enter this
+        // dispatch block on the next scheduler turn and resume the coroutine.
+        // Poll helpers such as broadcast-and-wait publish the more precise
+        // STATUS_YIELD_TICK before the coroutine suspends; do not degrade it
+        // to an ordinary same-tick yield.
+        if (u.thread->status != STATUS_YIELD_TICK &&
+            u.thread->status != STATUS_PROMISE_WAIT &&
+            u.thread->status != STATUS_DONE)
+            u.yield();
+    }
     return Value::undefined();
 }
 

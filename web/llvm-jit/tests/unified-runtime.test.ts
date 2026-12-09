@@ -9,24 +9,26 @@ import { verifyBrowserCompilerMetadata } from '../src/compiler-metadata';
 import { BrowserIrCompiler, type XyoBrowserIrModule } from '../src/browser-ir-compiler';
 import { UnifiedSB3Executor } from '../src/unified-runtime';
 import type { RunRequest, RunResult } from '../src/protocol';
+import { runTool } from '../src/runtime';
 
 const host = join(import.meta.dir, '../native/build/xyo_browser_unified.mjs');
 const cpp = join(import.meta.dir, '../native/build/xyo_browser_ir.mjs');
 const hasCpp = existsSync(cpp) && existsSync(join(import.meta.dir, '../native/build/xyo_browser_ir.wasm'));
 const hasHost = existsSync(host) && existsSync(join(import.meta.dir, '../native/build/xyo_browser_unified.wasm'));
 class NativeLLVM implements PipelineToolClient {
+  private async factory(name: 'llc' | 'wasm-ld') {
+    const file = name === 'llc' ? 'llc-browser.mjs' : 'lld-browser.mjs';
+    const url = pathToFileURL(join(import.meta.dir, '../public/llvm-assets', file)).href;
+    const imported = await import(url);
+    return imported.default;
+  }
   async run(request: RunRequest): Promise<RunResult> {
-    const dir = mkdtempSync(join(import.meta.dir, '.unified-tool-'));
-    try {
-      for (const input of request.inputs) writeFileSync(join(dir, input.path), input.data);
-      const cmd = request.tool === 'llc'
-        ? (process.env.XYO_NATIVE_LLC || '/usr/lib/llvm-18/bin/llc')
-        : (process.env.XYO_NATIVE_WASM_LD || '/usr/lib/llvm-18/bin/wasm-ld');
-      const result = Bun.spawnSync([cmd, ...request.args], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
-      if (result.exitCode !== 0) throw Error(result.stderr.toString());
-      return { stdout: result.stdout.toString(), stderr: result.stderr.toString(),
-        files: request.outputs.map(path => ({ path, data: new Uint8Array(readFileSync(join(dir, path))) })) };
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    // Use the same LLVM 19 wasm tools as the browser. Native system llc is
+    // intentionally not a substitute: LLVM IR text is not forward/backward
+    // compatible across the coroutine-lowering versions used here.
+    const llcFactory = await this.factory('llc');
+    const lldFactory = await this.factory('wasm-ld');
+    return runTool({ llc: llcFactory, 'wasm-ld': lldFactory }, request);
   }
   stop() {}
   restart() {}
@@ -198,7 +200,7 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     try {
       await executor.load(pack({ targets: [compiledTarget, yieldingTarget], monitors: [], extensions: [], meta: { semver: '3.0.0' } }));
       expect(executor.mode).toBe('llvm');
-      expect(executor.compiledCount).toBe(1);
+      expect(executor.compiledCount).toBe(2);
       executor.greenFlag();
       for (let i = 0; i < 8; ++i) executor.step();
       const snapshot = executor.snapshot() as any;
@@ -229,7 +231,7 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     try {
       await executor.load(pack({ targets: [target], monitors: [], extensions: [], meta: { semver: '3.0.0' } }));
       expect(executor.mode).toBe('llvm');
-      expect(executor.compiledCount).toBe(1);
+      expect(executor.compiledCount).toBe(2);
       executor.greenFlag();
       executor.step();
       const snapshot = executor.snapshot() as any;
@@ -275,7 +277,7 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     } finally { executor.dispose(); pipeline.stop(); }
   });
 
-  test.skipIf(!hasHost || !hasCpp)('warp forever loops stay on the resumable interpreter path', async () => {
+  test.skipIf(!hasHost || !hasCpp)('warp forever loops use resumable LLVM coroutine admission', async () => {
     const [{ default: createRuntime }, { default: createCompiler }] = await Promise.all([
       import(pathToFileURL(host).href),
       import(pathToFileURL(cpp).href),
@@ -300,15 +302,16 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     }], monitors: [], extensions: [], meta: { semver: '3.0.0' } };
     try {
       await executor.load(pack(project));
-      // Do not green-flag this project here: the correct result is rejection
-      // from synchronous LLVM admission. Interpreter/WASM HotSpot can suspend
-      // it at the warp watchdog, while a no-Fiber side module could not.
-      expect(executor.mode).toBe('interpreter');
-      expect(executor.compileDiagnostic).toContain('non-terminating loop');
+      // Do not green-flag this unbounded project. Admission is the point:
+      // the browser side module now owns a switched-resume coroutine, so a
+      // warp watchdog suspension no longer requires a native Fiber.
+      expect(executor.mode).toBe('llvm');
+      expect(executor.compilerBackend).toBe('cpp-jit-emit');
+      expect(executor.compiledCount).toBe(1);
     } finally { executor.dispose(); pipeline.stop(); }
   });
 
-  test.skipIf(!hasHost || !hasCpp)('recursive non-warp procedures stay off synchronous LLVM admission', async () => {
+  test.skipIf(!hasHost || !hasCpp)('recursive non-warp procedures use resumable LLVM coroutine admission', async () => {
     const [{ default: createRuntime }, { default: createCompiler }] = await Promise.all([
       import(pathToFileURL(host).href),
       import(pathToFileURL(cpp).href),
@@ -332,10 +335,12 @@ describe('unified xyo Runtime using real PIC LLVM side module', () => {
     }], monitors: [], extensions: [], meta: { semver: '3.0.0' } };
     try {
       await executor.load(pack(project));
-      // Do not green-flag: correct admission is rejection before the no-Fiber
-      // side module can enter an unsuspendable recursive cycle.
-      expect(executor.mode).toBe('interpreter');
-      expect(executor.compileDiagnostic).toContain('recursive procedure rejected');
+      // Do not green-flag this infinite recursion. Recursive procedure
+      // coroutines propagate suspension through the call graph instead of
+      // requiring a native Fiber stack.
+      expect(executor.mode).toBe('llvm');
+      expect(executor.compilerBackend).toBe('cpp-jit-emit');
+      expect(executor.compiledCount).toBe(1);
     } finally { executor.dispose(); pipeline.stop(); }
   });
 

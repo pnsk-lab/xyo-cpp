@@ -1,6 +1,9 @@
 // Browser runtime bridge for the current xyo-cpp tree.
 // Adapted to the xyo-editor unified host contract (MIT).
 #include "engine/runtime.hpp"
+#include "engine/sequencer.hpp"
+#include "engine/thread.hpp"
+#include "core/rng.hpp"
 #include "jit/jit.hpp"
 #include "load/sb3.hpp"
 #include "model/target.hpp"
@@ -106,6 +109,14 @@ const char* xyo_browser_abi_descriptor() {
         add("ctx_thread", offsetof(xyo::JitCtx, thread));
         add("ctx_target", offsetof(xyo::JitCtx, target));
         add("ctx_runtime", offsetof(xyo::JitCtx, runtime));
+        add("ctx_coro_handle", offsetof(xyo::JitCtx, coroHandle));
+        add("ctx_coro_frame", offsetof(xyo::JitCtx, coroFrame));
+        add("ctx_coro_frame_size", offsetof(xyo::JitCtx, coroFrameSize));
+        add("ctx_wait_start", offsetof(xyo::JitCtx, waitStartMs));
+        add("ctx_wait_duration", offsetof(xyo::JitCtx, waitDurationMs));
+        add("ctx_wait_immediate", offsetof(xyo::JitCtx, waitImmediate));
+        add("ctx_glide_start", offsetof(xyo::JitCtx, glideStartMs));
+        add("ctx_glide_active", offsetof(xyo::JitCtx, glideActive));
         add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
         add("variable_size", sizeof(xyo::Variable));
         add("variable_align", alignof(xyo::Variable));
@@ -217,6 +228,22 @@ int xyo_browser_clock(uint32_t handle, double ms) {
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded) return 0;
     instance->runtime->setClockOverride(ms);
+    return 1;
+}
+int xyo_browser_work_passes(uint32_t handle, uint32_t passes) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance || !instance->runtime || !instance->runtime->sequencer)
+        return 0;
+    instance->runtime->sequencer->deterministicWorkPassLimit = passes;
+    if (passes) instance->runtime->sequencer->deterministicWorkNowMs = 0.0;
+    return 1;
+}
+int xyo_browser_seed(uint32_t handle, double seed) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance) return 0;
+    xyo::Rng::global().seed(static_cast<uint64_t>(seed));
     return 1;
 }
 int xyo_browser_step(uint32_t handle) {
@@ -393,6 +420,7 @@ const char* xyo_browser_error(uint32_t handle) {
     auto* instance = find(handle);
     return instance ? instance->error.c_str() : "invalid handle";
 }
+
 const char* xyo_browser_snapshot(uint32_t handle) {
     Enter lock;
     auto* instance = find(handle);
@@ -449,4 +477,5 @@ const char* xyo_browser_snapshot(uint32_t handle) {
     instance->snapshot = std::move(json);
     return instance->snapshot.c_str();
 }
+
 } // extern "C"

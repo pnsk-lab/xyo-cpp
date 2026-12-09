@@ -58,7 +58,7 @@ export class BrowserIrCompiler {
       if (m._xyo_browser_ir_ok(result) !== 1) {
         throw Error(readString(m, m._xyo_browser_ir_error(result), 8192));
       }
-      const ir = readString(m, m._xyo_browser_ir_text(result), 8 * 1024 * 1024);
+      const ir = readString(m, m._xyo_browser_ir_text(result), 64 * 1024 * 1024);
       const raw = readString(m, m._xyo_browser_ir_metadata(result), 1024 * 1024);
       const metadata = JSON.parse(raw) as BrowserCompilerMetadata;
       verifyBrowserCompilerMetadata(metadata, hostDescriptor, expectedTarget);
@@ -69,6 +69,7 @@ export class BrowserIrCompiler {
         hat: metadata.hat,
         target: metadata.targetIndex,
         entry: metadata.entry,
+        coroutine: metadata.coroutine === true,
         source: 'cpp-jit-emit',
       };
     } finally {

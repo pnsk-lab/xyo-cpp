@@ -25,6 +25,8 @@ export interface RuntimeIR {
   target: number;
   /** Exported entry function for C++ jitEmitScript output. */
   entry?: string;
+  /** True when entry has xyo's switched-resume LLVM coroutine companions. */
+  coroutine?: boolean;
   /** This is a limited compatibility lowering, not xyo's C++ jitEmitScript. */
   source: 'typescript-restricted' | 'cpp-jit-emit';
 }

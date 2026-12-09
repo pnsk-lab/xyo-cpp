@@ -98,6 +98,13 @@ struct MegaStepProfile {
 } // namespace
 
 Sequencer::Sequencer(Runtime& rt) : runtime(rt) {
+    if (const char* setting = std::getenv("XYO_SCHED_WORK_PASSES");
+        setting && *setting) {
+        char* end = nullptr;
+        const unsigned long passes = std::strtoul(setting, &end, 10);
+        if (end != setting && end && !*end && passes >= 1 && passes <= 1000000)
+            deterministicWorkPassLimit = static_cast<uint32_t>(passes);
+    }
     // `XYO_JIT_MEGA=1` must reach every function-local flag cache below,
     // including the JitEngine built after this Sequencer.
     applyMegaPreset();
@@ -1613,7 +1620,14 @@ std::vector<Thread*> Sequencer::stepThreads() {
     }();
     const double WORK_TIME = explicitWorkBudgetMs > 0.0
         ? explicitWorkBudgetMs : 0.75 * runtime.currentStepTime;
+    // Deterministic parity harnesses may replace wall-clock frame work with
+    // a fixed number of scheduler passes. This is intentionally opt-in:
+    // Scratch/TurboWarp production semantics use real elapsed time.
+    const uint32_t explicitWorkPasses = deterministicWorkPassLimit;
+    uint32_t workPass = 0;
     runtime.updateCurrentMSecs();
+    if (explicitWorkPasses)
+        timer = Timer([this] { return deterministicWorkNowMs; });
     timer.start();
     const bool eventDriven = eventSchedulerEnabled();
     const bool isolatedWatch = isolatedEventWaitDependencyEnabled();
@@ -1656,8 +1670,15 @@ std::vector<Thread*> Sequencer::stepThreads() {
     }();
 
     while (!runtime.threads.empty() && numActiveThreads > 0 &&
-           timer.timeElapsed() < WORK_TIME &&
+           (explicitWorkPasses ? workPass < explicitWorkPasses
+                               : timer.timeElapsed() < WORK_TIME) &&
            (runtime.turboMode || !runtime.redrawRequested)) {
+        ++workPass;
+        if (explicitWorkPasses) {
+            const double budget = explicitWorkBudgetMs > 0.0
+                ? explicitWorkBudgetMs : 0.75 * runtime.currentStepTime;
+            deterministicWorkNowMs += budget / double(explicitWorkPasses);
+        }
         // Only the outer scheduler loop can legally coalesce successive
         // passes: callers of runSchedulerPass observe its one-pass contract.
         // A pure, isolated headless Thread cannot wake other scripts or
@@ -2151,6 +2172,8 @@ void Sequencer::stepThread(Thread& thread) {
             // would incorrectly extend the atomic window after transfer.
             if (!thread.hasWarpTimer) {
                 thread.hasWarpTimer = true;
+                if (deterministicWorkPassLimit)
+                    thread.warpTimer = Timer([this] { return deterministicWorkNowMs; });
                 if (timer.usesSteadyClock() &&
                     thread.warpTimer.usesSteadyClock())
                     thread.warpTimer.setStartTime(timer.startTime());
@@ -3060,6 +3083,8 @@ void Sequencer::stepThreadBound(Thread& thread, size_t minDepth,
         bool isWarpMode = thread.peekStackFrame()->warpMode;
         if (isWarpMode && !thread.hasWarpTimer) {
             thread.hasWarpTimer = true;
+            if (deterministicWorkPassLimit)
+                thread.warpTimer = Timer([this] { return deterministicWorkNowMs; });
             thread.warpTimer.start();
         }
         if (thread.target == nullptr) {
@@ -3083,6 +3108,12 @@ void Sequencer::stepThreadBound(Thread& thread, size_t minDepth,
             // 他スレッドが進まないと条件が変わらず、回り続けても完了しない。
             if (isWarpMode && !runtime.dangerMode &&
                 !warpBudgetExhausted(thread)) {
+                // In the deterministic harness logical time does not flow
+                // while this warp spin stays inside one scheduler pass.
+                // Charge the spin itself so production's wall-clock warp
+                // budget has a deterministic analogue instead of deadlocking.
+                if (deterministicWorkPassLimit)
+                    deterministicWorkNowMs += 1.0;
                 continue;
             }
             if (yielded) *yielded = true;
@@ -3180,6 +3211,8 @@ void Sequencer::numericStepThread(Thread& thread) {
     // the interpreter. Normal Scratch repeat yields after every iteration.
     if (session->warp && !thread.hasWarpTimer) {
         thread.hasWarpTimer = true;
+        if (deterministicWorkPassLimit)
+            thread.warpTimer = Timer([this] { return deterministicWorkNowMs; });
         thread.warpTimer.start();
     }
     auto run = [&](uint64_t* slots, uint64_t* frame) -> uint64_t {

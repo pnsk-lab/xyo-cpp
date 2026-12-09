@@ -191,7 +191,13 @@ public:
     /// Scratch thread preserves green-flag/broadcast ordering, stop behavior,
     /// clone target resolution, and renderer affinity. Browser dynamic-linking
     /// hosts populate this after validating and sealing their side modules.
-    std::unordered_map<std::string, ScriptFn> externalScripts;
+    struct ExternalScript {
+        ScriptFn entry = nullptr;
+        void (*coroResume)(void*) = nullptr;
+        bool (*coroDone)(void*) = nullptr;
+        void (*coroDestroy)(void*) = nullptr;
+    };
+    std::unordered_map<std::string, ExternalScript> externalScripts;
 
     /// Exact count of interpreter primitive evaluations, including reporters
     /// and repeated control-block checks. Literal/dropdown shadows are not
