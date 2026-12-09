@@ -4061,6 +4061,102 @@ int xyo::editorMainQt(const char* path, bool danger) {
     });
     actTimer.start(30);
 
+    // START-016 ヘッドレス自己テスト: セマンティックなフィールド編集が
+    // エディタの commit 経路（applyEdit → Blocks::setBlockField）を通り、
+    // AOT source revision を進めることを検証する。イベントループへ入らず
+    // 終了する（旧 SDL エディタの XYO_EDIT_TEST と同じ契約）。
+    if (std::getenv("XYO_EDIT_TEST")) {
+        int fails = 0;
+        auto check = [&](bool cond, const char* what) {
+            if (!cond) {
+                ++fails;
+                std::fprintf(stderr, "EDIT-TEST FAIL: %s\n", what);
+            }
+        };
+        EdCore& e = ctrl.ed;
+        Target* t = e.selected();
+        check(t != nullptr && t->blocks != nullptr, "no target");
+        if (t && t->blocks) {
+            Blocks* blocks = t->blocks;
+            // フィールドを持つ非 shadow ブロックを拾う
+            std::string fid, fname;
+            for (const auto& [bid, b] : blocks->allBlocks()) {
+                if (b.shadow || b.fields.empty()) continue;
+                fid = bid;
+                fname = b.fields.begin()->first;
+                break;
+            }
+            check(!fid.empty(), "no editable field block");
+            // (1) 既存ブロックの編集は true で revision が進む
+            if (!fid.empty()) {
+                const uint64_t rev0 = blocks->revision();
+                BlockField v;
+                v.value = Value::string(SStr::fromUtf8("__edittest__"));
+                check(blocks->setBlockField(fid, fname, v),
+                      "setBlockField returned false");
+                check(blocks->revision() != rev0,
+                      "field edit did not advance source revision");
+            }
+            // (2) 未知ブロックは false で revision は進まない
+            {
+                const uint64_t rev0 = blocks->revision();
+                BlockField v;
+                v.value = Value::num(1);
+                check(!blocks->setBlockField("__no_such_block__", "X", v),
+                      "unknown block edit succeeded");
+                check(blocks->revision() == rev0,
+                      "unknown block edit advanced source revision");
+            }
+            // (3) shadow ブロックの編集も同じ commit で revision が進む
+            {
+                Block sh;
+                sh.id = "__edittest_shadow__";
+                sh.opcode = "math_number";
+                sh.shadow = true;
+                BlockField f;
+                f.value = Value::num(1);
+                sh.fields["NUM"] = f;
+                blocks->createBlock(sh);
+                const uint64_t rev0 = blocks->revision();
+                BlockField v;
+                v.value = Value::num(2);
+                check(blocks->setBlockField(sh.id, "NUM", v),
+                      "shadow setBlockField returned false");
+                check(blocks->revision() != rev0,
+                      "shadow edit did not advance source revision");
+            }
+            // (4) エディタの commit 経路 applyEdit が setBlockField へ届き、
+            // 値と revision の両方が更新される
+            if (!fid.empty()) {
+                const uint64_t rev0 = blocks->revision();
+                e.fedit_.active = true;
+                e.fedit_.blockId = fid;
+                e.fedit_.field = fname;
+                e.fedit_.buf = "42";
+                e.fedit_.numeric = true;
+                e.applyEdit();
+                check(!e.fedit_.active, "applyEdit did not commit");
+                check(blocks->revision() != rev0,
+                      "editor applyEdit did not advance source revision");
+                const auto& bf =
+                    blocks->allBlocks().at(fid).fields.at(fname);
+                check(bf.value.isNumber() &&
+                      bf.value.asNumberUnchecked() == 42.0,
+                      "editor applyEdit did not commit value");
+            }
+        }
+        if (fails == 0)
+            std::fprintf(stderr, "EDIT-TEST: all checks passed\n");
+        else
+            std::fprintf(stderr, "EDIT-TEST: %d failure(s)\n", fails);
+        ctrl.ren.~SdlRenderer();
+        new (&ctrl.ren) SdlRenderer();
+        if (ctrl.stageTex) SDL_DestroyTexture(ctrl.stageTex);
+        SDL_DestroyRenderer(ctrl.sdlR);
+        SDL_DestroyWindow(ctrl.sdlWin);
+        return fails == 0 ? 0 : 1;
+    }
+
     // ネストイベントループ（ランチャーの app.exec() 内でも機能する）
     QEventLoop loop;
     // QQuickWindow::closing の引数 QQuickCloseEvent は Qt 6.4 の public

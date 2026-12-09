@@ -21,6 +21,7 @@ Item {
     readonly property color cToolboxBg: "#E9EEF2"
     readonly property color cBorder: "#D5D9E2"
     readonly property color cFg: "#575E75"
+    readonly property color cWsBg: "#FFFFFF"
     readonly property color cFgDim: "#8691A7"
     readonly property color cGreen: "#45993D"
     readonly property color cStop: "#EC5959"

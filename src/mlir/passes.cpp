@@ -1950,13 +1950,20 @@ struct Promoter {
             return false;
         }
         std::unordered_set<std::string> active;
-        for (auto& [id, c] : cands)
+        for (auto& [id, c] : cands) {
             // 整数値だけでなく storage type も数値と証明できる変数だけを
             // i32/i64 輸送する。intEligibleVars は canonical integer string
             // を整数値として許すが、そのままでは set/copy の文字列型を
             // 数値へ変えてしまうため、numericVars との交差を使う。
-            if (m.intEligibleVars.count(id) && m.numericVars.count(id))
-                active.insert(id);
+            // ボックス版（relaxClean）は入口ガード int_exact_ok・反復内
+            // inrange・0-trip での元 bits 書き戻しが型を実行時に守り、
+            // ループ内の書き込みが整数式かは後段の badWrite 検査が見る。
+            // ループ外に非数値書き込みがある変数こそ救う設計なので、
+            // プロジェクト全体の numericVars は要求しない。
+            if (!m.intEligibleVars.count(id)) continue;
+            if (!relaxClean && !m.numericVars.count(id)) continue;
+            active.insert(id);
+        }
         if (active.empty()) {
             intTrace("no eligible cands (%s)", std::string());
             return false;
