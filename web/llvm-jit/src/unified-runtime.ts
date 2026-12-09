@@ -7,7 +7,7 @@ import { SideModuleCache } from './side-module-cache';
 
 export interface XyoUnifiedModule {
   HEAPU8: Uint8Array;
-  FS: { writeFile(path: string, bytes: Uint8Array): void };
+  FS: { writeFile(path: string, bytes: Uint8Array): void; unlink(path: string): void };
   _malloc(length: number): number;
   _free(pointer: number): void;
   _xyo_browser_create(): number;
@@ -223,6 +223,18 @@ export class UnifiedSB3Executor {
   private withCString<T>(value: string, f: (ptr: number) => T): T {
     return this.withBytes(this.encoder.encode(value + '\0'), f);
   }
+
+  private writeAndDlopen(path: string, bytes: Uint8Array): number {
+    this.m.FS.writeFile(path, bytes);
+    try {
+      return this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
+    } finally {
+      // MEMFS is only the handoff mechanism for dlopen. Once dlopen returns,
+      // Emscripten has instantiated (or cached) the module, so retaining the
+      // temporary bytes would leak one copy per loaded project.
+      try { this.m.FS.unlink(path); } catch { /* already absent */ }
+    }
+  }
   private readCString(ptr: number): string {
     if (!ptr) return '';
     const bytes = this.m.HEAPU8;
@@ -347,8 +359,7 @@ export class UnifiedSB3Executor {
           // different project at the same ordinal must never resolve to the
           // previous project's side module.
           const path = '/xyo-compiled-side-' + item.exportName + '.wasm';
-          this.m.FS.writeFile(path, item.side);
-          const opened = this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
+          const opened = this.writeAndDlopen(path, item.side);
           if (!opened) throw this.error();
           const sym = (name: string): number => this.withCString(name, p => this.m._xyo_llvm_dlsym(opened, p));
           for (const slot of item.ir.slots) {
@@ -440,8 +451,7 @@ export class UnifiedSB3Executor {
       const descriptor = this.readCString(this.m._xyo_browser_abi_descriptor());
       const moduleKey = await sharedSideModuleCache.key(sb3, descriptor, -1, 'legacy');
       const path = '/xyo-compiled-side-' + (moduleKey ?? 'uncached-' + (++this.legacySideCounter)) + '.wasm';
-      this.m.FS.writeFile(path, side);
-      const opened = this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
+      const opened = this.writeAndDlopen(path, side);
       if (!opened) throw this.error();
       const sym = (name: string): number => this.withCString(name, p => this.m._xyo_llvm_dlsym(opened, p));
       for (const slot of ir.slots) {
