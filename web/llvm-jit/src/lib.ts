@@ -21,8 +21,11 @@ export function createXyoPlayer(options: XyoEmbeddedPlayerOptions): XyoPlayer {
   // バンドラ（vite/webpack）が worker entry を静的に検出して正しく再バンドル
   // する。単なる URL 渡しだと asset コピーになり、worker 内の import が
   // 消費側ビルドで解決されない。
-  const createWorker = options.createWorker ??
-    (() => new Worker(new URL('./player-worker.js', import.meta.url), { type: 'module' }));
+  // workerUrl 指定時はそちらを優先する。既定ファクトリは workerUrl 未指定の
+  // 場合だけ差し込み、ユーザ指定を潰さない。
+  const createWorker = options.createWorker ?? (options.workerUrl
+    ? undefined
+    : () => new Worker(new URL('./player-worker.js', import.meta.url), { type: 'module' }));
   const toolWorkerUrl = options.toolWorkerUrl ?? new URL('./worker.js', import.meta.url);
   const assetBase = options.assetBase ?? new URL('./llvm-assets/', import.meta.url).href;
   return new XyoPlayer({ ...options, createWorker, toolWorkerUrl, assetBase });
