@@ -930,6 +930,10 @@ void testRunFibPreservesCopiedInitialType() {
     CHECK(initial.ok);
     CHECK(r.ok);
     CHECK_EQ(r.a, 1.0);
+    if (r.aString != initial.bString)
+        std::printf("fib type detail: runs=%lld rejects=%lld aString=%d initialBString=%d\n",
+                    (long long)r.runs, (long long)r.rejects,
+                    int(r.aString), int(initial.bString));
     CHECK_EQ(r.aString, initial.bString);
 }
 
