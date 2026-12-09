@@ -77,4 +77,7 @@ try {
   await browser?.close();
   app.kill();
   await app.exited;
+  // vp は vite を子プロセスとして起動し、kill が伝播しないことがある
+  // （特に preview）。孤児が port を握ると次回起動に失敗するので掃除する。
+  Bun.spawnSync(['pkill', '-f', 'vite.js (preview|dev) .*53989']);
 }
