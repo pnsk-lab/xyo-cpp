@@ -855,7 +855,7 @@ void xyo_sns_resettimer(JitCtx* c) {
 uint64_t xyo_sns_current(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);
     std::u16string option = u16lower(toV(menu));
-    std::time_t now = std::time(nullptr);
+    std::time_t now = rt::wallTimeForCurrent(c->runtime->clockOverrideEnabled);
     std::tm tm;
 #ifdef _WIN32
     localtime_s(&tm, &now);   // 引数順が POSIX localtime_r と逆

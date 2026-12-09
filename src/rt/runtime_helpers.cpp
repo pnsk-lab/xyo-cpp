@@ -613,4 +613,14 @@ double daysSince2000() {
     return (nowMs - 946684800000.0) / (24 * 60 * 60 * 1000);
 }
 
+
+std::time_t wallTimeForCurrent(bool deterministic) {
+    // deterministic harness は clock override で scheduler time を固定する。
+    // sensing_current は通常 wall clock だが、このモードで実行系ごとの
+    // 秒境界跨ぎが意味論差分に見えないよう、固定 epoch を使う。
+    if (deterministic)
+        return static_cast<std::time_t>(1700000000);
+    return std::time(nullptr);
+}
+
 } // namespace xyo::rt

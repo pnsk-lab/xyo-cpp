@@ -1274,9 +1274,9 @@ Value snsSetDragMode(const ArgValues& a, BlockUtility& u) {
 Value snsKeyPressed(const ArgValues& a, BlockUtility& u) {
     return V(u.keyboardIsDown(v(a, "KEY_OPTION")));
 }
-Value snsCurrent(const ArgValues& a, BlockUtility&) {
+Value snsCurrent(const ArgValues& a, BlockUtility& u) {
     std::u16string option = strLower(a, "CURRENTMENU");
-    std::time_t now = std::time(nullptr);
+    std::time_t now = rt::wallTimeForCurrent(u.runtime()->clockOverrideEnabled);
     std::tm tm;
 #ifdef _WIN32
     localtime_s(&tm, &now);      // ordem invertida da POSIX localtime_r
