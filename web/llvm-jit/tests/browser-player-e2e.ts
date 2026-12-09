@@ -5,7 +5,7 @@ import { zipSync, strToU8 } from 'fflate';
 
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect x="0" y="0" width="40" height="40" fill="#ff0000"/></svg>';
 const stage = {
-  isStage: true, name: 'Stage', variables: { score: ['score', 0], adown: ['adown', 0], lastkey: ['lastkey', ''] },
+  isStage: true, name: 'Stage', variables: { score: ['score', 0], adown: ['adown', 0], anydown: ['anydown', 0], lastkey: ['lastkey', ''] },
   lists: {}, broadcasts: {}, blocks: {
     hat: { opcode: 'event_whenflagclicked', next: 'set', topLevel: true, parent: null, x: 0, y: 0, inputs: {}, fields: {} },
     set: { opcode: 'data_setvariableto', parent: 'hat', next: null,
@@ -24,10 +24,16 @@ const stage = {
       inputs: { KEY_OPTION: [1, 'keyopt'] }, fields: {} },
     keyopt: { opcode: 'sensing_keyoptions', parent: 'keypressed', next: null,
       inputs: {}, fields: { KEY_OPTION: ['a', null] }, shadow: true, topLevel: false },
-    setlast: { opcode: 'data_setvariableto', parent: 'setdown', next: null,
+    setlast: { opcode: 'data_setvariableto', parent: 'setdown', next: 'setany',
       inputs: { VALUE: [1, 'lastkeyreport'] }, fields: { VARIABLE: ['lastkey', 'lastkey'] } },
     lastkeyreport: { opcode: 'argument_reporter_string_number', parent: 'setlast', next: null,
       inputs: {}, fields: { VALUE: ['last key pressed', null] }, shadow: false, topLevel: false },
+    setany: { opcode: 'data_setvariableto', parent: 'setlast', next: null,
+      inputs: { VALUE: [1, 'anypressed'] }, fields: { VARIABLE: ['anydown', 'anydown'] } },
+    anypressed: { opcode: 'sensing_keypressed', parent: 'setany', next: null,
+      inputs: { KEY_OPTION: [1, 'anykeyopt'] }, fields: {} },
+    anykeyopt: { opcode: 'sensing_keyoptions', parent: 'anypressed', next: null,
+      inputs: {}, fields: { KEY_OPTION: ['any', null] }, shadow: true, topLevel: false },
   }, costumes: [], sounds: [], currentCostume: 0, volume: 100, layerOrder: 0,
 };
 const sprite = {
@@ -130,6 +136,13 @@ try {
   }, {}, { timeout: 15000, polling: 100 });
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', code: 'KeyA' })));
   await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('adown: false'), {}, { timeout: 15000, polling: 100 });
+  // トルコ語配列の Shift+i では keydown が "İ"、Shift を先に離した keyup が
+  // "i" になる。caseless な文字一致では外れても、同じ physical key として
+  // 解放しなければ any-key pressed が残る。
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'İ', code: 'KeyI' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: true'), {}, { timeout: 15000, polling: 100 });
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'i', code: 'KeyI' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('anydown: false'), {}, { timeout: 15000, polling: 100 });
   await page.locator('#stop').click();
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('停止'), {}, { timeout: 15000 });
   const firstCacheHits = Number(await page.locator('#stage').getAttribute('data-cache-hits') ?? '0');

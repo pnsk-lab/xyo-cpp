@@ -374,13 +374,6 @@ canvas.addEventListener('wheel', event => {
   input({ type: 'wheel', dx: event.deltaX, dy: event.deltaY });
 }, { passive: false });
 const browserKey = (key: string) => key === 'Space' ? ' ' : key;
-const captureKey = (key: string) => {
-  const normalized = browserKey(key);
-  // Shift を先に離すと keydown/keyup の文字ケースだけが変わる
-  // （"A" → "a"）。capture bookkeeping だけは caseless にし、
-  // runtime へ送る文字自体は実際の event.key を保つ。
-  return normalized.length === 1 ? normalized.toLowerCase() : normalized;
-};
 const browserKeyCode = (event: KeyboardEvent) => {
   if (event.keyCode) return event.keyCode;
   if (/^Key[A-Z]$/.test(event.code)) return event.code.charCodeAt(3);
@@ -393,28 +386,38 @@ const browserKeyCode = (event: KeyboardEvent) => {
   if (event.code === 'Enter') return 13;
   return -1;
 };
+const captureKey = (event: KeyboardEvent) => {
+  // Shift を先に離すと keydown/keyup の文字だけが変わる。ラテン大文字
+  // だけでなくトルコ語配列の "İ"→"i" でも physical key は同じなので、
+  // capture bookkeeping は文字ではなく code/keyCode の物理 identity を使う。
+  if (event.code) return `code:${event.code}`;
+  const keyCode = browserKeyCode(event);
+  if (keyCode >= 0) return `keycode:${keyCode}`;
+  const normalized = browserKey(event.key);
+  return `key:${normalized.length === 1 ? normalized.toLowerCase() : normalized}`;
+};
 const interactiveTarget = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.closest('button,input,textarea,select') !== null || target.isContentEditable);
-const pressedKeys = new Set<string>();
+const pressedKeys = new Map<string, string>();
 window.addEventListener('keydown', event => {
   // Native button activation also uses Space/Enter. Leaving preventDefault()
   // active for those controls makes the player chrome itself inaccessible
   // from the keyboard, so only the stage/canvas path is captured here.
   if (interactiveTarget(event.target)) return;
   if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
-  pressedKeys.add(captureKey(event.key));
+  pressedKeys.set(captureKey(event), browserKey(event.key));
   input({ type: 'key', key: browserKey(event.key), down: true, keyCode: browserKeyCode(event) });
 });
 window.addEventListener('keyup', event => {
   // Focus may move from the stage to a button between down and up (for
   // example Shift+Tab). Release events belong to the key capture started on
   // the stage even when the focused control would otherwise own them.
-  if (pressedKeys.delete(captureKey(event.key)))
+  if (pressedKeys.delete(captureKey(event)))
     input({ type: 'key', key: browserKey(event.key), down: false, keyCode: browserKeyCode(event) });
 });
 window.addEventListener('blur', () => {
-  for (const key of pressedKeys) input({ type: 'key', key, down: false, keyCode: -1 });
+  for (const key of pressedKeys.values()) input({ type: 'key', key, down: false, keyCode: -1 });
   pressedKeys.clear();
 });
 
