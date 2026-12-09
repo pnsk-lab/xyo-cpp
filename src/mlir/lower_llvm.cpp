@@ -2193,7 +2193,7 @@ void Lowerer::emitMatPowTry(Op& op) {
 
     llvm::AllocaInst* varsArr = entryAlloca(ptr(), "mp.vars", uint32_t(kv));
     llvm::AllocaInst* valuesArr = entryAlloca(i64(), "mp.values", uint32_t(kv));
-    llvm::AllocaInst* outArr = entryAlloca(f64(), "mp.out", uint32_t(kv));
+    llvm::AllocaInst* outArr = entryAlloca(i64(), "mp.out", uint32_t(kv));
     std::vector<LValue*> varPtrs;
     varPtrs.reserve(size_t(kv));
     for (int64_t i = 0; i < kv; ++i) {
@@ -2249,10 +2249,10 @@ void Lowerer::emitMatPowTry(Op& op) {
     b.SetInsertPoint(applyBB);
     for (int64_t i = 0; i < kv; ++i) {
         if (writRaw[size_t(i)] != '1') continue;  // 読み専用は書き戻さない
-        LValue* dv = b.CreateLoad(
-            f64(), b.CreateGEP(f64(), outArr,
+        LValue* bits = b.CreateLoad(
+            i64(), b.CreateGEP(i64(), outArr,
                                llvm::ConstantInt::get(i64(), uint64_t(i))));
-        b.CreateStore(b.CreateBitCast(dv, i64()), varPtrs[size_t(i)]);
+        b.CreateStore(bits, varPtrs[size_t(i)]);
     }
     BasicBlock* applyEnd = b.GetInsertBlock();
     b.CreateBr(doneBB);

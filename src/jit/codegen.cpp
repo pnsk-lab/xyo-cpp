@@ -713,7 +713,7 @@ struct Codegen {
         // 関数ローカルのコピーへ移し、そのコピーへのポインタを渡す。
         AllocaInst* varsArr = entryAlloca(ptrt, uint32_t(k), "mp_vars");
         AllocaInst* valuesArr = entryAlloca(i64t, uint32_t(k), "mp_values");
-        AllocaInst* outArr = entryAlloca(f64t, uint32_t(k), "mp_out");
+        AllocaInst* outArr = entryAlloca(i64t, uint32_t(k), "mp_out");
         for (int64_t i = 0; i < k; ++i) {
             llvm::Value* copy = b.CreateGEP(i64t, valuesArr, ci64(uint64_t(i)));
             b.CreateStore(b.CreateLoad(i64t, varValuePtr(plan.vars[size_t(i)])),
@@ -764,9 +764,9 @@ struct Codegen {
             // 読み専用の変数はループで変化しない — 書き戻さない
             // （文字列のまま保持され得る値を数値で上書きしないため）。
             if (!plan.written[size_t(i)]) continue;
-            llvm::Value* d = b.CreateLoad(
-                f64t, b.CreateGEP(f64t, outArr, ci64(uint64_t(i))));
-            emitVarSet(plan.vars[size_t(i)], emitCanon(d));
+            llvm::Value* bits = b.CreateLoad(
+                i64t, b.CreateGEP(i64t, outArr, ci64(uint64_t(i))));
+            emitVarSet(plan.vars[size_t(i)], bits);
         }
         b.CreateBr(merge);
 

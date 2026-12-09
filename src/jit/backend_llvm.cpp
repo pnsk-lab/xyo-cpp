@@ -497,7 +497,7 @@ int xyo_par_for(JitCtx*, int64_t trip, double init, double delta,
 // matpow（線形漸化式ループの行列累乗）— matpow_rt.cpp
 int xyo_matpow(void*, double n, const Value* const* vars, int64_t k,
                const int64_t* mat, int64_t dim, int64_t stmtBound,
-               double* out, const int32_t* postSrc, const uint8_t* writ,
+               uint64_t* out, const int32_t* postSrc, const uint8_t* writ,
                int32_t flags, int32_t condKind, int32_t cmpKind,
                const int64_t* diff);
 }

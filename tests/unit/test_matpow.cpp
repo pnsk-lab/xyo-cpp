@@ -421,6 +421,7 @@ std::vector<uint8_t> zipWithProject(const std::string& json) {
 struct RunResult {
     bool ok = false;
     double a = 0, b = 0, t = 0, x = 0;
+    bool aString = false, bString = false, tString = false, xString = false;
     int64_t runs = 0, rejects = 0;
 };
 
@@ -445,14 +446,25 @@ RunResult runProject(const std::string& initStmts,
     Target* sp = rt.getSpriteTargetByName(u"S");
     CHECK(sp != nullptr);
     if (!sp) return res;
+    auto getVar = [&](const char* id) -> Variable* {
+        return sp->lookupVariableById(id);
+    };
     auto getNum = [&](const char* id) -> double {
-        Variable* v = sp->lookupVariableById(id);
+        Variable* v = getVar(id);
         return v ? cast::toNumber(v->value) : -1.0;
+    };
+    auto isString = [&](const char* id) -> bool {
+        Variable* v = getVar(id);
+        return v && v->value.isString();
     };
     res.a = getNum("va");
     res.b = getNum("vb");
     res.t = getNum("vt");
     res.x = getNum("vx");
+    res.aString = isString("va");
+    res.bString = isString("vb");
+    res.tString = isString("vt");
+    res.xString = isString("vx");
     res.runs = xyo_matpow_runs - runsBefore;
     res.rejects = xyo_matpow_rejects - rejBefore;
     res.ok = true;
@@ -490,6 +502,20 @@ void testRunFib() {
         CHECK(r.runs >= 1);   // 行列累乗で実行された
         CHECK_EQ(r.rejects, 0);
     }
+#endif
+}
+
+void testRunFibPreservesCanonicalStringType() {
+    // n=1 では fib recurrence の a は初期 b をそのままコピーした文字列
+    // "1" のまま残る。matpow が数値へ握り替えると、単一文字 list join が
+    // Scratch より空白区切りへ変わる。
+    RunResult r = runProject(fibInit(), fibBody(), "1");
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 1.0);
+    CHECK(r.aString);
+    CHECK(!r.bString);
+#ifndef XYO_JIT_DISABLED
+    if (jitEnabled()) CHECK(r.runs >= 1);
 #endif
 }
 
@@ -889,6 +915,7 @@ int test_matpow_main() {
     xyo::setJitMode(JitMode::Eager);
     testDetect();
     testRunFib();
+    testRunFibPreservesCanonicalStringType();
     testRunIncr();
     testRunAffine();
     testRunBoundReject();

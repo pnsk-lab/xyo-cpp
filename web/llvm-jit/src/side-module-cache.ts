@@ -2,7 +2,7 @@ import type { RuntimeIR } from './runtime-ir';
 
 const databaseName = 'xyo-llvm-side-module-cache';
 const storeName = 'side-modules';
-const schema = 'xyo-webport-side-cache-v2';
+const schema = 'xyo-webport-side-cache-v3';
 
 export interface CachedSideModule {
   side: Uint8Array;
