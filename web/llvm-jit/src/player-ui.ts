@@ -17,6 +17,7 @@ type Response = { id: number; ok: boolean; type: string; mode?: string; backend?
   diagnostic?: string; exactRenderer?: boolean; stageWidth?: number; stageHeight?: number; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
 
 const canvas = document.querySelector<HTMLCanvasElement>('#stage')!;
+const stageWrap = document.querySelector<HTMLElement>('#stage-wrap');
 const file = document.querySelector<HTMLInputElement>('#project')!;
 const play = document.querySelector<HTMLButtonElement>('#play')!;
 const stop = document.querySelector<HTMLButtonElement>('#stop')!;
@@ -127,7 +128,7 @@ function drawSprite(context: CanvasRenderingContext2D, sprite: Sprite) {
   const bitmap = assets.get(filename);
   if (!bitmap || ![sprite.x, sprite.y, sprite.size, sprite.direction].every(Number.isFinite)) return;
   context.save();
-  context.translate(240 + sprite.x, 180 - sprite.y);
+  context.translate(stageWidth / 2 + sprite.x, stageHeight / 2 - sprite.y);
   if (sprite.rotationStyle === 'all around' && !sprite.isStage)
     context.rotate((90 - sprite.direction) * Math.PI / 180);
   if (sprite.rotationStyle === 'left-right' && sprite.direction < 0 && !sprite.isStage)
@@ -166,7 +167,7 @@ function render(snapshot: Snapshot) {
   const ordered = [...snapshot.targets].sort((a, b) => a.layerOrder - b.layerOrder || a.drawableId - b.drawableId);
   if (!exactRenderer) {
   for (const event of snapshot.pen ?? []) {
-    if (event.type === 'clear') pen.clearRect(0, 0, 480, 360);
+    if (event.type === 'clear') pen.clearRect(0, 0, stageWidth, stageHeight);
     else if (event.type === 'stamp') {
       const sprite = snapshot.targets.find(t => t.drawableId === event.drawableId);
       if (sprite) drawSprite(pen, sprite);
@@ -180,17 +181,17 @@ function render(snapshot: Snapshot) {
       pen.lineWidth = Math.max(0.1, event.size ?? 1);
       pen.lineCap = 'round';
       pen.beginPath();
-      pen.moveTo(240 + event.x0!, 180 - event.y0!);
-      pen.lineTo(240 + event.x1!, 180 - event.y1!);
+      pen.moveTo(stageWidth / 2 + event.x0!, stageHeight / 2 - event.y0!);
+      pen.lineTo(stageWidth / 2 + event.x1!, stageHeight / 2 - event.y1!);
       pen.stroke();
       if (event.x0 === event.x1 && event.y0 === event.y1) {
         pen.beginPath();
-        pen.arc(240 + event.x0!, 180 - event.y0!, Math.max(0.05, (event.size ?? 1) / 2), 0, Math.PI * 2);
+        pen.arc(stageWidth / 2 + event.x0!, stageHeight / 2 - event.y0!, Math.max(0.05, (event.size ?? 1) / 2), 0, Math.PI * 2);
         pen.fill();
       }
     }
   }
-  ctx!.fillStyle = '#fff'; ctx!.fillRect(0, 0, 480, 360);
+  ctx!.fillStyle = '#fff'; ctx!.fillRect(0, 0, stageWidth, stageHeight);
   for (const sprite of ordered) if (sprite.isStage) drawSprite(ctx!, sprite);
   ctx!.drawImage(penCanvas, 0, 0);
   for (const sprite of ordered) if (!sprite.isStage) drawSprite(ctx!, sprite);
@@ -199,8 +200,8 @@ function render(snapshot: Snapshot) {
     const text = sprite.bubbleText.slice(0, 90);
     ctx!.font = '13px system-ui';
     const width = Math.min(260, ctx!.measureText(text).width + 24);
-    const x = Math.max(0, Math.min(480 - width, 260 + sprite.x));
-    const y = Math.max(22, Math.min(342, 130 - sprite.y));
+    const x = Math.max(0, Math.min(stageWidth - width, stageWidth / 2 + 20 + sprite.x));
+    const y = Math.max(22, Math.min(stageHeight - 18, stageHeight / 2 - 50 - sprite.y));
     ctx!.fillStyle = '#fff'; ctx!.strokeStyle = '#b6b6b6'; ctx!.lineWidth = 1;
     ctx!.beginPath(); ctx!.roundRect(x, y - 18, width, 27, 10); ctx!.fill(); ctx!.stroke();
     ctx!.fillStyle = '#222'; ctx!.fillText(text, x + 10, y, width - 16);
@@ -252,7 +253,7 @@ async function readProject(upload: File): Promise<Uint8Array> {
       if (image.naturalWidth) assets.set(filename, image);
     }
   })));
-  pen.clearRect(0, 0, 480, 360);
+  pen.clearRect(0, 0, stageWidth, stageHeight);
   ticks = 0;
   return bytes;
 }
@@ -277,6 +278,15 @@ play.addEventListener('click', async () => {
     exactRenderer = loaded.exactRenderer === true;
     stageWidth = loaded.stageWidth && loaded.stageWidth > 0 ? loaded.stageWidth : 480;
     stageHeight = loaded.stageHeight && loaded.stageHeight > 0 ? loaded.stageHeight : 360;
+    penCanvas.width = stageWidth;
+    penCanvas.height = stageHeight;
+    pen.clearRect(0, 0, stageWidth, stageHeight);
+    if (fallbackCanvas) {
+      fallbackCanvas.width = stageWidth;
+      fallbackCanvas.height = stageHeight;
+    }
+    if (stageWrap) stageWrap.style.aspectRatio = `${stageWidth} / ${stageHeight}`;
+    ctx = null;
     if (loaded.snapshot) render(loaded.snapshot);
     const started = await send({ type: 'greenFlag' });
     if (started.snapshot) render(started.snapshot);
