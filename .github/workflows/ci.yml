@@ -55,8 +55,11 @@ jobs:
       - name: Build (limit parallelism on M1 runner)
         run: |
           cmake --build build-macos --parallel 2
-          # Qt は LGPL のため動的リンク必須（framework dylib への参照を確認）
-          otool -L build-macos/xyo | grep Qt6Core
+          # Qt は LGPL のため動的リンク必須。macOS の framework 名は
+          # Qt6Core ではなく QtCore.framework なので、Linux の libQt6Core と
+          # 同じ文字列を要求すると link 成功後に必ず失敗する。
+          otool -L build-macos/xyo | grep -E "/QtCore\.framework/" \
+            || { echo "QtCore framework にリンクされていません"; exit 1; }
 
       - name: Unit and interpreter/JIT parity
         run: |
