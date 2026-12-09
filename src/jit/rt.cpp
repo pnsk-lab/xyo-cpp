@@ -93,6 +93,12 @@ bool isStuck(JitCtx* c) {
     // JS jsexecute: sequencer.timer.timeElapsed() > 500（tick 単位でリセット）。
     // dangerMode はスレッドごとの時間予算そのものが無いので時計も読まない。
     if (c->runtime->dangerMode) return false;
+    // The deterministic parity harness replaces wall-clock work with logical
+    // passes. A warp busy-spin remains inside one pass, so the pass clock
+    // would never advance by itself; charge one logical millisecond to each
+    // warp-budget poll, matching the interpreter's deterministic spin path.
+    if (c->sequencer->deterministicWorkPassLimit)
+        c->sequencer->deterministicWorkNowMs += 1.0;
     return c->sequencer->timer.timeElapsed() > c->runtime->warpTimeMs;
 }
 
@@ -183,6 +189,11 @@ struct BroadcastJoinCensus {
 };
 thread_local BroadcastJoinCensus broadcastJoinCensus;
 #endif
+
+std::mutex& coroFrameMutex() {
+    static std::mutex m;
+    return m;
+}
 
 } // namespace
 
@@ -392,6 +403,47 @@ double xyo_to_num(uint64_t bits) {
 // safe: SStr is immutable and publishNumCache uses release semantics.
 double xyo_to_num_uncached(SStr* str) {
     return cast::parseNumberStringUncached(str);
+}
+
+// Exact entry predicate for guarded integer loop promotion. Arithmetic
+// coercion accepts invalid strings as zero, but an integer-specialized loop
+// may also use the value in Scratch comparisons, where those strings are
+// lexical. Accept only operands that cast::compare itself treats as numeric.
+int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg) {
+    double number = 0.0;
+    if (!cast::numericCompareOperand(toV(bits), number)) return 0;
+    // 整数輸送は storage type を数値へ変える。正準形の整数文字列は数値と
+    // 観測的に区別がつかない（全ての読みは数値 parse か正準文字列化を
+    // 通る）が、非正準形（"01"・" 4"・"4.0" 等）は join やリスト内容で
+    // 文字列型が観測できるため、ガードで弾き float ループへ落とす。
+    // boolean も数値 1/0 として扱われるが、join 等では "true"/"false"
+    // と観測できるので数値への暗黙変換はできない。数値か正準整数文字列
+    // だけを受け入れる。
+    if (!toV(bits).isNumber() && !toV(bits).isString()) return 0;
+    if (toV(bits).isString()) {
+        SStr* s = toV(bits).asStrPtr();
+        if (!s || s->len == 0 || s->len > 12) return 0;
+        size_t i = 0;
+        const char16_t u0 = s->unitAt(0);
+        if (u0 == u'-') {
+            if (s->len == 1) return 0;
+            i = 1;
+        }
+        // 先行ゼロは非正準（"0" 自体だけは正準）。"-0" は数値側の
+        // -0.0 検査で既に弾かれるが、文字列形式としても正準でない。
+        if (s->unitAt(i) == u'0' && (i + 1 != s->len || u0 == u'-'))
+            return 0;
+        for (; i < s->len; ++i) {
+            const char16_t ch = s->unitAt(i);
+            if (ch < u'0' || ch > u'9') return 0;
+        }
+    }
+    if (!std::isfinite(number) || number != std::trunc(number)) return 0;
+    if (std::bit_cast<uint64_t>(number) == 0x8000000000000000ULL) return 0;
+    constexpr double kBound = 1073741824.0; // 2^30
+    return nonneg
+        ? (number >= 0.0 && number <= kBound ? 1 : 0)
+        : (std::fabs(number) <= kBound ? 1 : 0);
 }
 
 int32_t xyo_truthy(uint64_t bits) { return cast::toBoolean(toV(bits)) ? 1 : 0; }
@@ -953,6 +1005,40 @@ uint64_t xyo_arg_get(JitCtx* c, uint64_t index) {
                               : toB(Value::undefined());
 }
 
+uint64_t xyo_arg_missing_string(JitCtx* c, const char16_t* name,
+                                uint32_t length) {
+    XYO_RT_PROF(kArg);
+    // This helper is the generated reporter implementation, not a wrapper
+    // around the interpreter executor. Preserve exact block accounting even
+    // when the value is read directly from a live procedure frame.
+    if (c && c->blockCounter) ++c->pendingBlockCount;
+    const std::u16string_view view(name, length);
+    const Value param = c && c->thread
+        ? c->thread->getParam(std::u16string(view)) : Value::undefined();
+    if (!param.isUndefined()) return toB(param);
+    if (u16ToLower(view) == u"last key pressed") {
+        auto& util = jitUtil(c);
+        return toB(Value::string(SStr::create(util.keyboardLastKeyPressed())));
+    }
+    return toB(Value::num(0.0));
+}
+
+uint64_t xyo_arg_missing_boolean(JitCtx* c, const char16_t* name,
+                                 uint32_t length) {
+    XYO_RT_PROF(kArg);
+    if (c && c->blockCounter) ++c->pendingBlockCount;
+    const std::u16string_view view(name, length);
+    const Value param = c && c->thread
+        ? c->thread->getParam(std::u16string(view)) : Value::undefined();
+    if (!param.isUndefined()) return toB(param);
+    const std::u16string lower = u16ToLower(view);
+    if (lower == u"is compiled?" && c && c->runtime &&
+        c->runtime->compilerOptionsEnabled)
+        return toB(Value::boolean(true));
+    if (lower == u"is turbowarp?") return toB(Value::boolean(true));
+    return toB(Value::num(0.0));
+}
+
 // --- 制御 -----------------------------------------------------------------
 
 void xyo_rt_wait(JitCtx* c, double secs) {
@@ -995,7 +1081,9 @@ int32_t xyo_wait_poll(JitCtx* c) {
     }
     if (!(c->runtime->currentMSecs - c->waitStartMs < c->waitDurationMs))
         return 0;
-    return waitShouldYield(c) ? 1 : 0;
+    // 0 = done, 1 = scheduler yield, 2 = warp busy-spin. In a warp the wait
+    // must not complete early merely because the 500ms handoff is not due.
+    return waitShouldYield(c) ? 1 : 2;
 }
 
 void xyo_stop_all_begin(JitCtx* c) {
@@ -1321,16 +1409,23 @@ uint64_t xyo_rt_compat(JitCtx* c, const BlockCached* op) {
         BlockUtility& util;
         const BlockCached* savedOp;
         void* savedContext;
-        ScopedPrimitiveContext(BlockUtility& u, const BlockCached* op)
-            : util(u), savedOp(u.op), savedContext(u.primitiveContext) {
+        Thread* savedThread;
+        Sequencer* savedSequencer;
+        ScopedPrimitiveContext(BlockUtility& u, const BlockCached* op, JitCtx* c)
+            : util(u), savedOp(u.op), savedContext(u.primitiveContext),
+              savedThread(u.thread), savedSequencer(u.sequencer) {
             util.op = op;
             util.primitiveContext = op->primitiveContext;
+            util.thread = c->thread;
+            util.sequencer = c->sequencer;
         }
         ~ScopedPrimitiveContext() {
             util.op = savedOp;
             util.primitiveContext = savedContext;
+            util.thread = savedThread;
+            util.sequencer = savedSequencer;
         }
-    } scopedContext(util, op);
+    } scopedContext(util, op, c);
     ExecContext ec;
     // プリミティブが stackFrame() を要求したとき合成 EC を返す
     util.jitCompatEc = &ec;
@@ -1364,6 +1459,8 @@ uint64_t xyo_rt_compat(JitCtx* c, const BlockCached* op) {
         util.jitCompatEc = &ec;
         util.op = op;
         util.primitiveContext = op->primitiveContext;
+        util.thread = c->thread;
+        util.sequencer = c->sequencer;
         rv = op->blockFunction
             ? op->blockFunction(op->argValues, util)
             : Value::undefined();
@@ -2139,11 +2236,6 @@ void xyo_proc_frame_checkpoint_path_phase(
 // 各フレームは呼出し元のコルーチンフレーム内の SSA から参照されるだけで、
 // GC からは見えない。停止中は handle/size を JitCtx のリンクリストに
 // 登録し、Sequencer の root provider が conservatively 走査する。
-std::mutex& coroFrameMutex() {
-    static std::mutex m;
-    return m;
-}
-
 extern "C" void xyo_coro_push_frame(JitCtx* c, void* handle, uint64_t size) {
     if (!c || !handle) return;
     auto* node = new CoroFrameNode{handle, size, nullptr};
@@ -2176,13 +2268,23 @@ extern "C" void xyo_coro_pop_frame(JitCtx* c, void* handle) {
 
 void xyo_coro_clear_frames(JitCtx* c) {
     if (!c) return;
-    std::lock_guard<std::mutex> lk(coroFrameMutex());
-    while (c->coroFrames) {
-        CoroFrameNode* node = c->coroFrames;
-        c->coroFrames = node->next;
-        delete node;
+    std::vector<void*> handles;
+    {
+        std::lock_guard<std::mutex> lk(coroFrameMutex());
+        while (c->coroFrames) {
+            CoroFrameNode* node = c->coroFrames;
+            c->coroFrames = node->next;
+            if (node->handle) handles.push_back(node->handle);
+            delete node;
+        }
+        c->coroDepth = 0;
     }
-    c->coroDepth = 0;
+    // coro.destroy is handle-based and does not depend on the callee's
+    // static type. A suspended parent cannot run its normal destroy/pop
+    // sequence when the Scratch thread is retired, so retire child frames
+    // explicitly before the root frame is destroyed.
+    if (c->coroDestroyFn)
+        for (void* handle : handles) c->coroDestroyFn(handle);
 }
 
 void xyo_coro_scan_frames(JitCtx* c, Gc& g) {

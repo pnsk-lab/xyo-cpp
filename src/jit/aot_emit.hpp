@@ -53,6 +53,15 @@ struct AotEmit {
     // Old objects remain loadable by the versioned AOT loader.
     bool packedSlots = false;
     bool lazyCached = false; // Explicit opt-in v3, never reinterpret a v2 slot.
+    /// Optional module-local symbol suffix. Browser side modules are linked
+    /// independently and then dlopened into one runtime, so their otherwise
+    /// identical xyo_aot_slot_N exports must not collide. Native AOT keeps the
+    /// empty default and its stable object format.
+    std::string symbolSuffix;
+    /// Browser side modules use the same stackless coroutine continuations as
+    /// native JIT. Native AOT keeps this false because its object format and
+    /// execution entry points predate the coroutine scheduler integration.
+    bool browserCoroutines = false;
     // Per-script transitive slot references, including generated procedures.
     // Capture every use (not only the first insertion into index).
     bool recordingScript = false;
@@ -77,7 +86,7 @@ struct AotEmit {
             i = it->second;
         } else {
             i = static_cast<uint32_t>(slots.size());
-            slots.push_back({kind, key, "xyo_aot_slot_" + std::to_string(i)});
+            slots.push_back({kind, key, "xyo_aot_slot_" + std::to_string(i) + symbolSuffix});
             index.emplace(std::move(k), i);
         }
         if (recordingScript && kind == AotSlotKind::BlockCached)

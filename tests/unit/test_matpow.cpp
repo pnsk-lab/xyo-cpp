@@ -284,7 +284,7 @@ std::string makeProject(const std::string& initStmtsIn,
      "sounds": [], "currentCostume": 0, "volume": 100, "layerOrder": 0},
     {"isStage": false, "name": "S", "layerOrder": 1,
      "variables": {"va": ["a", 0], "vb": ["b", 0], "vt": ["t", 0],
-                   "vx": ["x", 0]},
+                   "vx": ["x", 0], "vk": ["k", 0]},
      "lists": {}, "broadcasts": {},
      "blocks": {
        "hat": {"opcode": "event_whenflagclicked", "next": "call",
@@ -421,6 +421,7 @@ std::vector<uint8_t> zipWithProject(const std::string& json) {
 struct RunResult {
     bool ok = false;
     double a = 0, b = 0, t = 0, x = 0;
+    bool aString = false, bString = false, tString = false, xString = false;
     int64_t runs = 0, rejects = 0;
 };
 
@@ -428,12 +429,23 @@ struct RunResult {
 /// 鎖で、loop の parent に "last" を置く（seti の next が loop）。
 RunResult runProject(const std::string& initStmts,
                      const std::string& bodyStmts,
-                     const std::string& times) {
+                     const std::string& times,
+                     const std::vector<std::pair<std::string, std::string>>& initials = {}) {
     const int64_t runsBefore = xyo_matpow_runs;
     const int64_t rejBefore = xyo_matpow_rejects;
     // initStmts の最後のブロック id は "last" で next="loop"。
     // def の next は "init0"。body の先頭 id は "body0"。
     std::string proj = makeProject(initStmts, bodyStmts, times);
+    for (const auto& [id, json] : initials) {
+        const std::string marker = "\"" + id + "\": [";
+        const size_t begin = proj.find(marker);
+        CHECK(begin != std::string::npos);
+        if (begin == std::string::npos) continue;
+        const size_t comma = proj.find(", 0]", begin);
+        CHECK(comma != std::string::npos);
+        if (comma == std::string::npos) continue;
+        proj.replace(comma, 4, ", " + json + "]");
+    }
     const auto sb3 = zipWithProject(proj);
     Runtime rt;
     RunResult res;
@@ -453,6 +465,14 @@ RunResult runProject(const std::string& initStmts,
     res.b = getNum("vb");
     res.t = getNum("vt");
     res.x = getNum("vx");
+    auto isString = [&](const char* id) -> bool {
+        Variable* v = sp->lookupVariableById(id);
+        return v && v->value.isString();
+    };
+    res.aString = isString("va");
+    res.bString = isString("vb");
+    res.tString = isString("vt");
+    res.xString = isString("vx");
     res.runs = xyo_matpow_runs - runsBefore;
     res.rejects = xyo_matpow_rejects - rejBefore;
     res.ok = true;
@@ -860,8 +880,10 @@ void testRunRoundIdentity() {
 
 void testRunDynamicInner() {
     // repeat n { repeat k { change x by 1 } } with k = 3 → x = 3n
-    std::string init = initSet("init0", "x", "vx", "0", "init1") +
-                       initSet("init1", "k", "vk", "3", "last") +
+    // x/k はプロジェクト変数の素の数値初期値を使う。set の数値 shadow は
+    // 文字列を保存するため、それで初期化すると動的内側ループの 0 回/正回数で
+    // 型が分岐し、matpow は正しく逐次 fallback を選ぶ（後述の別テスト）。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
                        initSet("last", "a", "va", "0", "loop");
     std::string body = std::string(R"JSON("body0": {
         "opcode": "control_repeat", "next": null, "parent": "loop",
@@ -872,11 +894,187 @@ void testRunDynamicInner() {
               "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
               "topLevel": false, "shadow": false},)JSON") +
         changeStmt("inner0", "x", "vx", numInput("1"), "");
-    RunResult r = runProject(init, body, "1000");
+    RunResult r = runProject(init, body, "1000", {{"vx", "0"}, {"vk", "3"}});
     CHECK(r.ok);
     CHECK_EQ(r.x, 3000.0);
 #ifndef XYO_JIT_DISABLED
     if (jitEnabled()) CHECK(r.runs >= 1);
+#endif
+}
+
+
+void testRunArithmeticZeroBecomesNumeric() {
+    // `set x to x + 0` は affine 係数だけ見ると裸コピーと同じだが、
+    // Scratch では算術式なので結果は必ず数値。初期 x を文字列にしても
+    // 文字列型へ引きずられてはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "x", "vx", "[3, \"zeroadd\", [4, \"0\"]]", "") +
+        binopBlock("zeroadd", "operator_add", refInput("x_r"), numInput("0")) +
+        varRef("x_r", "x", "vx");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"1\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 1.0);
+    CHECK(!r.xString);
+#ifndef XYO_JIT_DISABLED
+    if (jitEnabled()) CHECK(r.runs >= 1);
+#endif
+}
+
+void testRunFibPreservesCopiedInitialType() {
+    // fib 1 回では a は初期 b の裸コピー。行列累乗が数値へ書き換えたり、
+    // 逆に算術結果を文字列へ書き換えたりせず、逐次と同じ型を保つ。
+    // CI 上でだけ型伝播の入力を残し、通過時の通常出力は汚さない。
+#ifdef _WIN32
+    _putenv("XYO_MATPOW_DEBUG=1");
+#else
+    setenv("XYO_MATPOW_DEBUG", "1", 1);
+#endif
+    RunResult initial = runProject(fibInit(), fibBody(), "0");
+    RunResult r = runProject(fibInit(), fibBody(), "1");
+#ifdef _WIN32
+    _putenv("XYO_MATPOW_DEBUG=");
+#else
+    unsetenv("XYO_MATPOW_DEBUG");
+#endif
+    CHECK(initial.ok);
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 1.0);
+    if (r.aString != initial.bString)
+        std::printf("fib type detail: runs=%lld rejects=%lld aString=%d initialBString=%d\n",
+                    (long long)r.runs, (long long)r.rejects,
+                    int(r.aString), int(initial.bString));
+    CHECK_EQ(r.aString, initial.bString);
+}
+
+void testRunDynamicInnerStringArithmeticType() {
+    // 動的な内側 repeat が実際に走れば change/by の結果は数値。
+    // 0 回の可能性を残すため型だけでは matpow を通さず逐次へ落ちてよいが、
+    // 正の回数では文字列型を書き戻してはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = std::string(R"JSON("body0": {
+        "opcode": "control_repeat", "next": null, "parent": "loop",
+        "inputs": {"TIMES": [3, "k_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "k_r": {"opcode": "data_variable", "next": null, "parent": "body0",
+              "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "x", "vx", numInput("1"), "");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"1\""}, {"vk", "3"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 4.0);
+    CHECK(!r.xString);
+}
+
+
+void testRunLiteralTypeFallback() {
+    // ループ内の `set x to 1` は算術ではなく numeric literal shadow の raw
+    // bits（文字列 "1"）を保存する。行列累乗が数値 1 へ変換してはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = setStmt("body0", "x", "vx", numInput("1"), "");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"7\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 1.0);
+    CHECK(r.xString);
+}
+
+
+void testRunConditionalCopySourceTypeChanges() {
+    // 1 回目は数値 x=0 を a へコピーし、終端で x="000" になる。
+    // 2 回目は a が "000" をコピーし、内側 repeat（不変の k=0）は走らない。
+    // したがって最終 a は数値 0 ではなく文字列 "000" を保持する。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "a", "va", refInput("x_r"), "innerloop") +
+        std::string(R"JSON("innerloop": {
+        "opcode": "control_repeat", "next": "body2", "parent": "loop",
+        "inputs": {"TIMES": [3, "k_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "k_r": {"opcode": "data_variable", "next": null, "parent": "innerloop",
+              "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "a", "va", numInput("1"), "") +
+        setStmt("body2", "x", "vx", refInput("b_r"), "") +
+        varRef("x_r", "x", "vx") + varRef("b_r", "b", "vb");
+    RunResult r = runProject(init, body, "2",
+        {{"va", "0"}, {"vx", "0"}, {"vb", "\"000\""}, {"vk", "0"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 0.0);
+    CHECK(r.aString);
+}
+
+void testRunMutableInnerCountNegativeFallback() {
+    // 1 回目は repeat x=3 で a=3、その後 x=-2。2 回目の repeat x は
+    // 負なので逐次では 0 回。負の回数を affine 加算へ畳むと a=1 にずれる。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = std::string(R"JSON("body0": {
+        "opcode": "control_repeat", "next": "body1", "parent": "loop",
+        "inputs": {"TIMES": [3, "x_r", [4, "0"]],
+                   "SUBSTACK": [2, "inner0"]},
+        "fields": {}, "topLevel": false, "shadow": false},
+      "x_r": {"opcode": "data_variable", "next": null, "parent": "body0",
+              "inputs": {}, "fields": {"VARIABLE": ["x", "vx"]},
+              "topLevel": false, "shadow": false},)JSON") +
+        changeStmt("inner0", "a", "va", numInput("1"), "") +
+        changeStmt("body1", "x", "vx", numInput("-5"), "");
+    RunResult r = runProject(init, body, "2", {{"va", "0"}, {"vx", "3"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 3.0);
+    CHECK_EQ(r.x, -7.0);
+}
+
+void testRunSwapTypeCycle() {
+    // 数値 a と文字列 b を 5 回入れ替える。型変換も値と同じく 5 回分
+    // 合成されなければならず、早期打切りで 4 回分の型を使ってはいけない。
+    std::string init = initSet("init0", "x", "vx", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body =
+        setStmt("body0", "t", "vt", refInput("sa_r"), "body1") +
+        setStmt("body1", "a", "va", refInput("sb_r"), "body2") +
+        setStmt("body2", "b", "vb", refInput("st_r"), "") +
+        varRef("sa_r", "a", "va") + varRef("sb_r", "b", "vb") +
+        varRef("st_r", "t", "vt");
+    RunResult r = runProject(init, body, "5", {{"vb", "\"1\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.a, 1.0);
+    CHECK_EQ(r.b, 0.0);
+    CHECK(r.aString);
+    CHECK(!r.bString);
+}
+
+
+void testRunRoundedIdentityFallback() {
+    // 初期 x が文字列の大きな整数で repeat 1 { set x to (x * 3) / 3 }。
+    // affine 上は恒等式だが、逐次は x*3 が 2^53 を超えて丸められるため
+    // x へ戻らない。行列累乗は中間式の peak まで範囲証明できず fallback
+    // しなければならない。
+    std::string init = initSet("init0", "x", "vx", "4499999999999999", "last") +
+                       initSet("last", "a", "va", "0", "loop");
+    std::string body =
+        setStmt("body0", "x", "vx", "[3, \"d3\", [4, \"0\"]]", "") +
+        binopBlock("d3", "operator_divide", "[3, \"m3\", [4, \"0\"]]",
+                   numInput("3")) +
+        binopBlock("m3", "operator_multiply", refInput("x_r"),
+                   numInput("3")) +
+        varRef("x_r", "x", "vx");
+    RunResult r = runProject(init, body, "1");
+    CHECK(r.ok);
+    const double x0 = 4499999999999999.0;
+    const double expected = (x0 * 3.0) / 3.0;
+    CHECK(expected != x0);
+    CHECK_EQ(r.x, expected);
+#ifndef XYO_JIT_DISABLED
+    if (jitEnabled()) {
+        CHECK_EQ(r.runs, 0);
+        CHECK(r.rejects >= 1);
+    }
 #endif
 }
 
@@ -902,6 +1100,14 @@ int test_matpow_main() {
     testRunNegativeStep();
     testRunRoundIdentity();
     testRunDynamicInner();
+    testRunArithmeticZeroBecomesNumeric();
+    testRunFibPreservesCopiedInitialType();
+    testRunDynamicInnerStringArithmeticType();
+    testRunLiteralTypeFallback();
+    testRunConditionalCopySourceTypeChanges();
+    testRunMutableInnerCountNegativeFallback();
+    testRunSwapTypeCycle();
+    testRunRoundedIdentityFallback();
     xyo::setJitMode(savedMode);
     std::printf("matpow: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail;

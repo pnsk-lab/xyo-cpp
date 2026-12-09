@@ -4,13 +4,18 @@
 #include "browser_ir_api.h"
 #include "aot_emit.hpp"
 #include "jit.hpp"
+#include "mega_goto.hpp"
+#include "mega_partial.hpp"
+#include "stackless_coro_lower.hpp"
 #include "llvm_compat.hpp"
 #include "engine/runtime.hpp"
+#include "ir/scratch_pipeline.hpp"
 #include "load/sb3.hpp"
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -25,12 +30,17 @@
 #include <vector>
 #include "core/sstr.hpp"
 #include "core/value.hpp"
+#include "gpu/gpu_compile.hpp"
+#include "gpu/gpu_webgpu.hpp"
 
 namespace xyo {
 bool jitEmitScript(llvm::Module&, llvm::LLVMContext&, Runtime&, Target*, Blocks*,
                    const std::string&, const std::string&, CompiledScript&,
                    JitPinned&, std::vector<std::string>&,
-                   std::map<std::string, std::string>&, AotEmit*);
+                   std::map<std::string, std::string>&, AotEmit* = nullptr,
+                   const Block* = nullptr,
+                   const ir::ScratchCompilationUnit* = nullptr,
+                   bool = false);
 }
 struct XyoBrowserIrResult { std::string ir, metadata, error; bool ok = false; };
 
@@ -66,7 +76,16 @@ static std::string descriptor(const llvm::Module& module) {
     add("ptr_size", sizeof(void*)); add("ptr_align", alignof(void*));
     add("ctx_size", sizeof(xyo::JitCtx)); add("ctx_align", alignof(xyo::JitCtx));
     add("ctx_thread", offsetof(xyo::JitCtx, thread)); add("ctx_target", offsetof(xyo::JitCtx, target));
-    add("ctx_runtime", offsetof(xyo::JitCtx, runtime)); add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
+    add("ctx_runtime", offsetof(xyo::JitCtx, runtime));
+    add("ctx_coro_handle", offsetof(xyo::JitCtx, coroHandle));
+    add("ctx_coro_frame", offsetof(xyo::JitCtx, coroFrame));
+    add("ctx_coro_frame_size", offsetof(xyo::JitCtx, coroFrameSize));
+    add("ctx_wait_start", offsetof(xyo::JitCtx, waitStartMs));
+    add("ctx_wait_duration", offsetof(xyo::JitCtx, waitDurationMs));
+    add("ctx_wait_immediate", offsetof(xyo::JitCtx, waitImmediate));
+    add("ctx_glide_start", offsetof(xyo::JitCtx, glideStartMs));
+    add("ctx_glide_active", offsetof(xyo::JitCtx, glideActive));
+    add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
     add("variable_size", sizeof(xyo::Variable)); add("variable_align", alignof(xyo::Variable));
     add("variable_value", offsetof(xyo::Variable, value)); add("variable_list", offsetof(xyo::Variable, list));
     add("value_size", sizeof(xyo::Value)); add("value_align", alignof(xyo::Value));
@@ -98,9 +117,15 @@ static std::string fnv64(const std::string& input) {
     char buf[17]; std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
     return buf;
 }
-static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot) {
+static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot, const std::string& hat, const std::string& entry, bool coroutine, bool mlirFrontend, bool megaGotoFused, size_t megaPartialInlined) {
     const auto abi = descriptor(module);
     std::string out = "{\"version\":1,\"targetIndex\":" + std::to_string(aot.targetIndex) +
+        ",\"hat\":" + quoteJson(hat) +
+        ",\"entry\":" + quoteJson(entry) +
+        ",\"coroutine\":" + std::string(coroutine ? "true" : "false") +
+        ",\"mlirFrontend\":" + std::string(mlirFrontend ? "true" : "false") +
+        ",\"megaGotoFused\":" + std::string(megaGotoFused ? "true" : "false") +
+        ",\"megaPartialInlined\":" + std::to_string(megaPartialInlined) +
         ",\"targetTriple\":" + quoteJson(targetTripleString(module)) +
         ",\"dataLayout\":" + quoteJson(module.getDataLayoutStr()) +
         ",\"abiDescriptor\":" + quoteJson(abi) + ",\"abiFingerprintFNV1a64\":" + quoteJson(fnv64(abi)) +
@@ -184,7 +209,14 @@ bool preflightZip(const uint8_t* data, size_t size, std::string& error) {
 }
 } // namespace
 
-extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(const uint8_t* data, size_t size) {
+
+extern "C" void xyo_browser_ir_set_trace(int enabled) {
+    setenv("XYO_JIT_CORO_TRACE", enabled ? "1" : "0", 1);
+}
+
+extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
+        const uint8_t* data, size_t size, int requestedTarget, const char* requestedHat,
+        const char* requestedEntry) {
     auto r = std::make_unique<XyoBrowserIrResult>();
     auto fail = [&](const std::string& msg) { r->error = msg; return r.release(); };
     if (!data || !size || size > 16u * 1024u * 1024u) return fail("invalid input size");
@@ -196,59 +228,67 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(const uint8_t* data, size_
     xyo::Target* target = nullptr;
     std::string top;
     uint32_t ti = 0, selected = 0, scripts = 0;
+    const bool selective = requestedHat && *requestedHat;
     for (auto* t : rt.targets) {
         if (t && t->isOriginal && t->blocks) {
             for (const auto& id : t->blocks->getScripts()) {
-                ++scripts;
                 auto* b = t->blocks->getBlock(id);
-                if (b && b->opcode == "event_whenflagclicked") {
-                    if (target) return fail("more than one green flag script");
-                    target = t; top = id; selected = ti;
+                if (!b) continue;
+                if (selective) {
+                    if (int(ti) == requestedTarget && id == requestedHat) {
+                        target = t; top = id; selected = ti;
+                    }
+                    continue;
                 }
+                if (b->opcode != "event_whenflagclicked") continue;
+                ++scripts;
+                if (target) return fail("more than one green flag script");
+                target = t; top = id; selected = ti;
             }
         }
         ++ti;
     }
-    // Match the real host gate: exactly one script overall, and it is the flag.
-    if (scripts != 1 || !target) return fail("expected exactly one green flag script");
-    auto* hat = target->blocks->getBlock(top);
-    // Deliberately minimal, closed subset: a short straight-line chain of set
-    // and change blocks with numeric shadows (no procedures, branches, loops
-    // or arbitrary reporters). changevariableby lowers inline for constant
-    // deltas (no helper call); mayYield below still rejects anything that can
-    // yield. Chains are capped so modules stay small and bounded.
-    {
-        auto* chain = target->blocks->getBlock(hat->next);
-        size_t blocks = 0;
-        for (; chain; chain = target->blocks->getBlock(chain->next)) {
-            if (++blocks > 8) return fail("script chain too long");
-            if (chain->opcode != "data_setvariableto" && chain->opcode != "data_changevariableby")
-                return fail("expected only variable set/change blocks");
-            if (chain->mutation || chain->inputs.size() != 1 || !chain->fields.count("VARIABLE"))
-                return fail("malformed set/change block");
-            // Variable ids become C strings (VarId slot) and the display name
-            // becomes a NUL-terminated UTF-16 global; embedded NUL would
-            // silently truncate, so reject before codegen. StrLit keys keep
-            // explicit lengths and may hold NUL.
-            const auto& varField = chain->fields.find("VARIABLE")->second;
-            if (varField.id.empty() || varField.id.find('\0') != std::string::npos)
-                return fail("VARIABLE id must be non-empty without NUL");
-            if (varField.value.isString() && varField.value.bits != xyo::val::kEmptyStr) {
-                const xyo::SStr* name = varField.value.asStrPtr();
-                if (name && name->view().find(u'\0') != std::u16string_view::npos)
-                    return fail("VARIABLE name must not contain NUL");
-            }
-            auto* input = chain->inputs.find("VALUE");
-            if (!input) return fail("missing VALUE");
-            const std::string& child = input->block.empty() ? input->shadow : input->block;
-            auto* literal = target->blocks->getBlock(child);
-            if (!literal || !literal->shadow || literal->opcode != "math_number" ||
-                !literal->next.empty() || !literal->inputs.empty() || literal->mutation ||
-                !literal->fields.count("NUM")) return fail("VALUE must be a numeric shadow");
-            if (chain->next.empty()) break;
-        }
-        if (blocks == 0) return fail("expected a variable set/change chain");
+    if (selective) {
+        if (!target) return fail("requested script not found");
+    } else if (scripts != 1 || !target) {
+        return fail("expected exactly one green flag script");
     }
+    auto* hat = target->blocks->getBlock(top);
+#if defined(__EMSCRIPTEN__)
+    // A browser side module cannot use GPU program objects allocated inside
+    // this compiler instance. Prefer the exact shared interpreter/WASM
+    // HotSpot path for GPU-admissible counted loops; control_repeat there
+    // delegates the whole loop to the WebGPU executor. Keep LLVM compilation
+    // on hosts without WebGPU (including Node-based tests), where the same
+    // loop runs as an exact CPU fallback.
+    if (xyo::gpu::webgpuExecSupported()) {
+        auto inWarpProcedure = [&](const xyo::Block* block) {
+            const xyo::Block* cursor = block;
+            for (int depth = 0; cursor && depth < 128; ++depth) {
+                if (cursor->opcode == "procedures_definition") {
+                    const xyo::BlockInput* protoInput = cursor->inputs.find("custom_block");
+                    const xyo::Block* proto = protoInput ?
+                        target->blocks->getBlock(!protoInput->block.empty() ? protoInput->block : protoInput->shadow) : nullptr;
+                    return proto && proto->mutation && proto->mutation->warp();
+                }
+                if (cursor->parent.empty()) return false;
+                cursor = target->blocks->getBlock(cursor->parent);
+            }
+            return false;
+        };
+        for (const auto& [id, block] : target->blocks->allBlocks()) {
+            (void)id;
+            if (block.opcode != "control_repeat" || !inWarpProcedure(&block)) continue;
+            std::string gpuWhy;
+            if (xyo::gpu::compileParallelLoop(target->blocks, &block, &gpuWhy))
+                return fail("GPU-admissible repeat delegated to WebGPU interpreter path");
+        }
+    }
+#endif
+    // The compiler admission boundary is jitEmitScript itself plus the
+    // runtime ABI gates below. Do not duplicate a narrow syntactic subset here:
+    // doing so prevented valid non-yielding Scratch programs from using the
+    // browser LLVM path even though the real compiler can lower them.
 
     LLVMInitializeWebAssemblyTargetInfo();
     LLVMInitializeWebAssemblyTarget();
@@ -270,22 +310,135 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(const uint8_t* data, size_
     xyo::JitPinned pinned;
     xyo::AotEmit aot;
     aot.targetIndex = selected;
+    aot.browserCoroutines = true;
+    // The browser compiler instance is dedicated to coroutine-capable side
+    // modules. Native mega presets normally set this process-wide experiment;
+    // wasm has no host shell environment in which the embedder can do so.
+    setenv("XYO_JIT_CORO_GENERAL", "1", 1);
+    // The browser compiler uses the same MLIR-style frontend as native Mega
+    // when its verifier accepts the script. Browser execution still validates
+    // the resulting LLVM ABI before linking the wasm side module.
+    setenv("XYO_MLIR", "1", 1);
+    setenv("XYO_JIT_MEGA_PARTIAL", "1", 1);
+    std::string entryName = "xyo_browser_script";
+    if (requestedEntry && *requestedEntry) {
+        entryName = requestedEntry;
+        if (entryName.size() > 128) return fail("entry name too long");
+        for (char ch : entryName) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if (!(c == '_' || (c >= '0' && c <= '9') ||
+                  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+                return fail("invalid entry name");
+        }
+        // Independent dlopened side modules otherwise export identical
+        // xyo_aot_slot_N globals. Use the validated unique entry name as a
+        // module-local suffix instead of rewriting LLVM IR textually.
+        constexpr char prefix[] = "xyo_browser_script";
+        if (entryName.rfind(prefix, 0) == 0 && entryName.size() > sizeof(prefix) - 1)
+            aot.symbolSuffix = entryName.substr(sizeof(prefix) - 1);
+        else
+            aot.symbolSuffix = "_" + entryName;
+    }
     std::vector<std::string> pending;
     std::map<std::string, std::string> procs;
     if (!xyo::jitEmitScript(module, context, rt, target, target->blocks, top,
-                            "xyo_browser_script", compiled, pinned, pending, procs, &aot))
+                            entryName, compiled, pinned, pending, procs, &aot))
         return fail("jitEmitScript rejected script");
-    // no-yield gate and strict slot allowlist; this still does not authorize execution.
-    if (compiled.mayYield || !procs.empty()) return fail("yield/procedure rejected");
+    // Browser wasm cannot suspend generated code in the middle of a helper
+    // call through a native Fiber. Reuse xyo's native switched-resume LLVM
+    // coroutine lowering instead: the scheduler calls the exported entry,
+    // resume and done functions at explicit Scratch continuation boundaries.
+    // Procedure bodies emitted into the same module are fused or lowered as
+    // sibling coroutines; unsupported graphs still fail closed. Browser
+    // wasm cannot host native Fibers, but it can call the exported resume/done
+    // entry points once per Scratch scheduler turn through xyo_compiled_script.
+    const bool narrowCoro = xyo::stackless::eligible(*target->blocks, *hat);
+    const bool generalCoro = !narrowCoro &&
+        xyo::stackless::generalCandidate(*target->blocks, *hat);
+    bool coroutine = false;
+    bool megaGotoFused = false;
+    size_t megaPartialInlined = 0;
+    if (!(narrowCoro || generalCoro) && !procs.empty()) {
+        // Browser compilation is ahead-of-time rather than ORC-tiered, but the
+        // intra-script Mega transformations are still applicable before the IR
+        // is handed to wasm llc. Use the native all-or-nothing procedure-graph
+        // fusion first and the bounded partial fusion as its exact fallback.
+        const auto mega = xyo::mega_goto::fuse(module, entryName, procs, true);
+        megaGotoFused = mega.fused;
+        if (!megaGotoFused) {
+            const auto partial = xyo::mega_partial::fuse(module, procs);
+            megaPartialInlined = partial.inlined;
+            if (!partial.valid) return fail("invalid LLVM module after mega-partial fusion");
+        }
+    }
+    if (narrowCoro || generalCoro) {
+        bool ready = true;
+        if (generalCoro && !procs.empty()) {
+            const auto fused = xyo::mega_goto::fuse(
+                module, entryName, procs, true, 8192);
+            megaGotoFused = megaGotoFused || fused.fused;
+            ready = fused.fused ||
+                std::string_view(fused.reason) == "no-reachable-procedure-calls";
+            if (!ready && xyo::stackless::recursionEnabled()) {
+                std::vector<std::string> procSymbols;
+                procSymbols.reserve(procs.size());
+                for (const auto& [key, symbol] : procs) {
+                    (void)key;
+                    procSymbols.push_back(symbol);
+                }
+                coroutine = xyo::stackless::lowerRecursive(
+                    module, entryName, procSymbols, true, true);
+                if (coroutine) ready = true;
+            }
+        }
+        if (ready && !coroutine)
+            coroutine = xyo::stackless::lower(module, entryName);
+    }
+    {
+        // llvm.coro.* intrinsics are IR-level abstractions: llc does not expand
+        // them by itself. Non-coroutine scripts also need the native backend's
+        // IR-level optimization pipeline; wasm llc alone does not perform the
+        // IPO/inlining/scalar cleanup that the native ORC path relies on.
+        llvm::PassBuilder passBuilder;
+        llvm::LoopAnalysisManager loopAnalysis;
+        llvm::FunctionAnalysisManager functionAnalysis;
+        llvm::CGSCCAnalysisManager cgsccAnalysis;
+        llvm::ModuleAnalysisManager moduleAnalysis;
+        passBuilder.registerModuleAnalyses(moduleAnalysis);
+        passBuilder.registerCGSCCAnalyses(cgsccAnalysis);
+        passBuilder.registerFunctionAnalyses(functionAnalysis);
+        passBuilder.registerLoopAnalyses(loopAnalysis);
+        passBuilder.crossRegisterProxies(loopAnalysis, functionAnalysis,
+                                         cgsccAnalysis, moduleAnalysis);
+        auto passes = passBuilder.buildPerModuleDefaultPipeline(
+            llvm::OptimizationLevel::O2);
+        passes.run(module, moduleAnalysis);
+    }
+    if (!coroutine) {
+        auto rejected = [&](const std::string& message) {
+            llvm::raw_string_ostream rejectedStream(r->ir);
+            module.print(rejectedStream, nullptr);
+            rejectedStream.flush();
+            return fail(message);
+        };
+        if (compiled.hasRecursiveProcedure && compiled.mayYield &&
+            !compiled.cooperativeOnly)
+            return rejected("recursive procedure rejected without browser coroutine lowering");
+        if (compiled.hasUnboundedLoop)
+            return rejected("potentially non-terminating loop rejected without browser coroutine lowering");
+        if (compiled.mayYield && !compiled.cooperativeOnly)
+            return rejected("yielding script rejected without browser coroutine lowering mayYield=" + std::to_string(compiled.mayYield) + " cooperativeOnly=" + std::to_string(compiled.cooperativeOnly));
+    }
     for (const auto& slot : aot.slots) {
-        if (slot.kind != xyo::AotSlotKind::VarId && slot.kind != xyo::AotSlotKind::StrLit)
-            return fail("unexpected AOT slot kind");
-        // VarId keys become C strings at bind time; NUL would truncate or be
-        // rejected there, so fail here instead of emitting unrunnable IR.
-        // StrLit keys carry explicit lengths and may preserve NUL.
-        if ((slot.kind == xyo::AotSlotKind::VarId) &&
+        // VarId/Name keys become C strings at bind time; NUL would truncate
+        // or be rejected there. BlockCached keys use \x01 as the target
+        // separator but must not otherwise contain NUL. StrLit keys carry an
+        // explicit length and may preserve NUL.
+        if ((slot.kind == xyo::AotSlotKind::VarId ||
+             slot.kind == xyo::AotSlotKind::Name ||
+             slot.kind == xyo::AotSlotKind::BlockCached) &&
             slot.key.find('\0') != std::string::npos)
-            return fail("VarId slot key must not contain NUL");
+            return fail("C-string slot key must not contain NUL");
     }
     std::string diagnostics;
     llvm::raw_string_ostream errors(diagnostics);
@@ -295,7 +448,8 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(const uint8_t* data, size_
     llvm::raw_string_ostream stream(r->ir);
     module.print(stream, nullptr);
     stream.flush();
-    r->metadata = buildMetadata(module, aot);
+    r->metadata = buildMetadata(module, aot, top, entryName, coroutine, compiled.mlirFrontend,
+                                megaGotoFused, megaPartialInlined);
     r->ok = true;
     return r.release();
 }

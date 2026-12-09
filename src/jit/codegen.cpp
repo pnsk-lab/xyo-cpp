@@ -651,6 +651,14 @@ struct Codegen {
             return false;
         }
         if (planOpt->condKind != 0) return false;
+        if (std::getenv("XYO_MATPOW_DEBUG")) {
+            std::fprintf(stderr, "xyo-jit: matpow k=%d post/writ:",
+                         int(planOpt->postSrc.size()));
+            for (size_t i = 0; i < planOpt->postSrc.size(); ++i)
+                std::fprintf(stderr, " %d/%d", planOpt->postSrc[i],
+                             int(planOpt->written[i]));
+            std::fprintf(stderr, "\n");
+        }
         return emitMatPowPlan(*planOpt, n, fallback, merge, nullptr);
     }
 
@@ -706,18 +714,20 @@ struct Codegen {
             ConstantArray::get(matTy, rows),
             prefix + "_matpow_" + std::to_string(procCounter++));
 
-        // 状態変数の Value* 配列と結果の f64 配列
+        // 状態変数の Value* 配列と結果の f64 配列。helper へ実変数の
+        // アドレスを渡すと、LLVM は「失敗時は読み取り専用」という契約を
+        // 知らないまま fallback 側の実メモリを不明瞭化し、ループ入口の
+        // 文字列リテラル畳込みまで壊す。Value bits は呼出し時点で
+        // 関数ローカルのコピーへ移し、そのコピーへのポインタを渡す。
         AllocaInst* varsArr = entryAlloca(ptrt, uint32_t(k), "mp_vars");
+        AllocaInst* valuesArr = entryAlloca(i64t, uint32_t(k), "mp_values");
         AllocaInst* outArr = entryAlloca(f64t, uint32_t(k), "mp_out");
-        // 読み出しは varValuePtr（= ループ昇格中のスロット、非昇格なら
-        // 実ストレージ）。昇格スロットは beginLoopPromotion がループ入口で
-        // 実メモリから初期化済みで、内側ループから呼ぶ場合も本体の更新が
-        // スロットに載っているため実メモリより新しい。書き戻しも
-        // emitVarSet 経由で同じスロットへ入り、merge の endLoopPromotion が
-        // 実メモリへ流す（p.written が立つ）。
-        for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(varValuePtr(plan.vars[size_t(i)]),
-                          b.CreateGEP(ptrt, varsArr, ci64(uint64_t(i))));
+        for (int64_t i = 0; i < k; ++i) {
+            llvm::Value* copy = b.CreateGEP(i64t, valuesArr, ci64(uint64_t(i)));
+            b.CreateStore(b.CreateLoad(i64t, varValuePtr(plan.vars[size_t(i)])),
+                          copy);
+            b.CreateStore(copy, b.CreateGEP(ptrt, varsArr, ci64(uint64_t(i))));
+        }
 
         // warp 中かつ（条件ループなら）条件が affine 単調であることを
         // 検出時に証明済み — 実行時の追加条件があれば併せる。
@@ -727,33 +737,53 @@ struct Codegen {
         BasicBlock* applyBB = BasicBlock::Create(lc, "", fn);
         b.CreateCondBr(cond, callBB, fallback);
         b.SetInsertPoint(callBB);
-        // postSrc: -1 = 算術で数値確定、w>=0 = 初期値 w の型を引き継ぐ
-        AllocaInst* postArr = entryAlloca(i32t, uint32_t(k), "mp_post");
+        // postSrc: -1 = 算術で数値確定、w>=0 = 初期値 w の型を引き継ぐ。
+        // post/writ/diff は mat と同じくコンパイル時定数なので、隣接する
+        // 小さな定数 store のマージに生成コードの正しさを依存させず、
+        // 定数グローバルとして emit する（store マージで係数が壊れると
+        // 型保持の判定が静かに数値確定へ倒れる）。
+        ArrayType* postTy = ArrayType::get(i32t, uint64_t(k));
+        std::vector<Constant*> postVals;
+        postVals.reserve(size_t(k));
         for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(ci32(uint32_t(plan.postSrc[size_t(i)])),
-                          b.CreateGEP(i32t, postArr, ci64(uint64_t(i))));
-        AllocaInst* wrArr = entryAlloca(i8t, uint32_t(k), "mp_wr");
+            postVals.push_back(ci32(plan.postSrc[size_t(i)]));
+        auto* postGlobal = new GlobalVariable(
+            mod, postTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+            ConstantArray::get(postTy, postVals),
+            prefix + "_matpowpost_" + std::to_string(procCounter++));
+        ArrayType* wrTy = ArrayType::get(i8t, uint64_t(k));
+        std::vector<Constant*> wrVals;
+        wrVals.reserve(size_t(k));
         for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(ci8(uint8_t(plan.written[size_t(i)])),
-                          b.CreateGEP(i8t, wrArr, ci64(uint64_t(i))));
-        AllocaInst* diffArr = nullptr;
+            wrVals.push_back(ci8(uint8_t(plan.written[size_t(i)])));
+        auto* wrGlobal = new GlobalVariable(
+            mod, wrTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+            ConstantArray::get(wrTy, wrVals),
+            prefix + "_matpowwrit_" + std::to_string(procCounter++));
+        llvm::Value* diffPtr = ConstantPointerNull::get(
+            llvm::cast<PointerType>(ptrt));
         if (plan.condKind != 0) {
-            diffArr = entryAlloca(i64t, uint32_t(dim), "mp_diff");
+            ArrayType* diffTy = ArrayType::get(i64t, uint64_t(dim));
+            std::vector<Constant*> diffVals;
+            diffVals.reserve(size_t(dim));
             for (int64_t i = 0; i < dim; ++i)
-                b.CreateStore(ci64(uint64_t(plan.diff[size_t(i)])),
-                              b.CreateGEP(i64t, diffArr, ci64(uint64_t(i))));
+                diffVals.push_back(ci64(uint64_t(plan.diff[size_t(i)])));
+            auto* diffGlobal = new GlobalVariable(
+                mod, diffTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+                ConstantArray::get(diffTy, diffVals),
+                prefix + "_matpowdiff_" + std::to_string(procCounter++));
+            diffPtr = b.CreatePointerCast(diffGlobal, ptrt);
         }
         llvm::Value* r = callN(
             "xyo_matpow", i32t,
             {ctxArg, n, varsArr, ci64(uint64_t(k)),
              b.CreatePointerCast(matGlobal, ptrt), ci64(uint64_t(dim)),
-             ci64(uint64_t(plan.stmtBound)), outArr, postArr, wrArr,
+             ci64(uint64_t(plan.stmtBound)), outArr,
+             b.CreatePointerCast(postGlobal, ptrt),
+             b.CreatePointerCast(wrGlobal, ptrt),
              ci32(plan.needsNonnegState ? 1u : 0u),
              ci32(uint32_t(plan.condKind)), ci32(uint32_t(plan.cmpKind)),
-             diffArr
-                 ? static_cast<llvm::Value*>(diffArr)
-                 : static_cast<llvm::Value*>(ConstantPointerNull::get(
-                       llvm::cast<PointerType>(ptrt)))});
+             diffPtr});
         auto* sw = b.CreateSwitch(r, fallback, 2);
         sw->addCase(llvm::cast<llvm::ConstantInt>(ci32(1)), applyBB);
         sw->addCase(llvm::cast<llvm::ConstantInt>(ci32(2)), merge);
@@ -764,9 +794,18 @@ struct Codegen {
             if (!plan.written[size_t(i)]) continue;
             llvm::Value* d = b.CreateLoad(
                 f64t, b.CreateGEP(f64t, outArr, ci64(uint64_t(i))));
-            emitVarSet(plan.vars[size_t(i)], emitCanon(d));
+            // xyo_matpow は数値結果だけでなく、型保持が必要な初期文字列
+            // コピーの生 bits も out へ書く。canonicalize すると文字列
+            // tag（NaN 空間）が数値 NaN へ潰れるので raw bitcast のまま。
+            emitVarSet(plan.vars[size_t(i)], b.CreateBitCast(d, i64t));
         }
         b.CreateBr(merge);
+
+        // xyo_matpow は const Value* const* を通じて状態を読むだけで、
+        // 失敗時も実変数を書かない。fallback は逐次ループ入口として
+        // 反復ごとに再訪れるため、ここで入口時点のコピーを実変数へ戻しては
+        // ならない（戻すとループ中の更新が毎回初期値へ巻き戻る）。
+        b.SetInsertPoint(fallback);
         return true;
     }
 
@@ -930,9 +969,10 @@ struct Codegen {
         // v3 resolver is only worker-safe after the scheduler has
         // materialized every BlockCached slot on the caller thread.
         // Real compatibility helpers still require caller affinity.
-        if (std::string_view(name).starts_with("xyo_rt_") &&
-            !(aot && aot->lazyCached &&
-              std::string_view(name) == "xyo_rt_aot_cached"))
+        if ((std::string_view(name).starts_with("xyo_rt_") &&
+             !(aot && aot->lazyCached &&
+               std::string_view(name) == "xyo_rt_aot_cached")) ||
+            std::string_view(name).starts_with("xyo_arg_missing_"))
             mainThread = true;
         // Clone creation and deletion mutate the live scheduler/Target
         // arrays. The dependency analyzer already rejects parallel
@@ -968,6 +1008,13 @@ struct Codegen {
     std::unordered_map<llvm::Function*, bool> fnSemanticYield;
     std::unordered_map<llvm::Function*, std::vector<llvm::Function*>>
         callEdges;
+    /// Reachable potentially non-terminating Scratch loop. This metadata is
+    /// conservative for while/until because their condition may eventually
+    /// become true; browser synchronous callers use it as a hard rejection.
+    bool hasUnboundedLoop = false;
+    /// Procedure call graph contains a cycle. Native fibers can suspend at
+    /// recursive-entry checks; synchronous browser side modules cannot.
+    bool hasRecursiveProcedure = false;
     /// 内部で fiber yield し得る extern "C" ヘルパ。
     /// rt.cpp/rt_blocks.cpp 内の xyo_yield 呼出しと対応（漏れは
     /// fiber=nullptr での同期実行を壊すため新規 yield 追加時は必ず更新）。
@@ -983,6 +1030,8 @@ struct Codegen {
             "xyo_looks_saysecs", "xyo_looks_thinksecs",
             "xyo_looks_switchbackdropwait", "xyo_sns_askwait",
             "xyo_ctl_deleteclone", "xyo_snd_playwait",
+            "xyo_music_playnote", "xyo_music_playdrum",
+            "xyo_music_mididrum", "xyo_music_rest",
             "xyo_snd_seteffect", "xyo_snd_changeeffect",
             "xyo_snd_setvolume", "xyo_snd_changevolume",
         };
@@ -1005,6 +1054,18 @@ struct Codegen {
         // Mark warp-budget sampling so the stackless lowering does not turn
         // it into a coroutine suspension (it is a cooperative Fiber switch,
         // not a semantic continuation).
+        call->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
+        return call;
+    }
+
+    // emitWarpDeadlineCheck is only reached from the warp arm of a loop
+    // scheduler. xyo_loop_yield retains its dynamic non-warp check, but that
+    // arm is unreachable here; the call is therefore a cooperative stuck /
+    // GC-budget poll rather than a semantic Scratch scheduler yield. Keep it
+    // in fnDirect for mayYield, not fnSemanticYield for cooperativeOnly.
+    llvm::Value* callCooperativeLoopYield() {
+        if (fn) fnDirect[fn] = true;
+        auto* call = b.CreateCall(decl("xyo_loop_yield", voidt, {ptrt}), {ctxArg});
         call->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
         return call;
     }
@@ -1621,7 +1682,7 @@ struct Codegen {
             transientBeforeHandoff();
             emitPortableLoopCheckpoint();
             emitNestedOsrYieldCheckpoint();
-            call1("xyo_loop_yield", voidt, ctxArg);
+            callCooperativeLoopYield();
             transientAfterHandoff();
             b.CreateBr(done);
             if (handoff) layqEmitHandoff(handoff, done);
@@ -1699,7 +1760,10 @@ struct Codegen {
         spillPromoted();
         emitPortableLoopCheckpoint();
         emitNestedOsrYieldCheckpoint();
-        call1("xyo_yield", voidt, ctxArg);
+        // layqEmitHandoff is used only by warp deadline / stop-epoch polls.
+        // It is not a semantic non-warp per-iteration Scratch yield, so keep
+        // cooperativeOnly accurate for synchronous browser/Mega execution.
+        callCooperativeYield();
         reloadPromoted();
         transientAfterHandoff();
         if (!layqOff()) {
@@ -1759,11 +1823,14 @@ struct Codegen {
             // In a warp definition this branch is statically unreachable
             // (isWarp is always 1), so it must not mark the function as
             // semantically yielding.
-            if (curFnWarp)
-                b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}),
-                             {ctxPtr(4)});
-            else
+            if (curFnWarp) {
+                auto* yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}),
+                                 {ctxPtr(4)}));
+                yield->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
+            } else {
                 call1("xyo_yield_fast", voidt, ctxPtr(4));
+            }
             reloadPromoted();
             transientAfterHandoff();
             b.CreateBr(done);
@@ -1816,11 +1883,26 @@ struct Codegen {
         // those that normally bypass the full helper via xyo_yield_fast.
         // Do not change the default fast-yield path when the experiment
         // is disabled.
-        if ((portableCallFrames() && !aot) ||
-            runtime.blockCountEnabled || std::getenv("XYO_PROF"))
+        const bool fullYield = (portableCallFrames() && !aot) ||
+            runtime.blockCountEnabled || std::getenv("XYO_PROF");
+        // In a warp definition procedure entry has already stored isWarp=1,
+        // so this non-warp arm is statically unreachable. Emit the same
+        // dynamic code shape for correctness if that invariant is ever
+        // violated, but do not classify it as a semantic scheduler yield.
+        if (curFnWarp) {
+            llvm::CallInst* yield;
+            if (fullYield)
+                yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield", voidt, {ptrt}), {ctxArg}));
+            else
+                yield = llvm::cast<llvm::CallInst>(
+                    b.CreateCall(decl("xyo_yield_fast", voidt, {ptrt}), {ctxPtr(4)}));
+            yield->setMetadata("xyo.coop", llvm::MDNode::get(lc, {}));
+        } else if (fullYield) {
             call1("xyo_yield", voidt, ctxArg);
-        else
+        } else {
             call1("xyo_yield_fast", voidt, ctxPtr(4));
+        }
         reloadPromoted();
         transientAfterHandoff();
         b.CreateBr(done);
@@ -1918,12 +2000,13 @@ struct Codegen {
     }
 
     llvm::Value* loadIsWarp() {
-        // isWarp は offset 8 の先頭 i32
-        llvm::Value* gep = b.CreateConstGEP1_32(i32t, ctxArg, 16);
+        llvm::Value* gep = b.CreateConstGEP1_32(
+            i8t, ctxArg, uint32_t(offsetof(JitCtx, isWarp)));
         return b.CreateLoad(i32t, gep);
     }
     void storeIsWarp(llvm::Value* v) {
-        llvm::Value* gep = b.CreateConstGEP1_32(i32t, ctxArg, 16);
+        llvm::Value* gep = b.CreateConstGEP1_32(
+            i8t, ctxArg, uint32_t(offsetof(JitCtx, isWarp)));
         b.CreateStore(v, gep);
     }
 
@@ -5108,11 +5191,12 @@ struct Codegen {
                        cacheBB, slowBB);
         b.SetInsertPoint(cacheBB);
         static SStr* const* kCache = xyo_ascii_cache();
-        llvm::Value* ent = b.CreateLoad(
-            i64t,
-            b.CreateGEP(i64t,
+        llvm::Value* entPtr = b.CreateLoad(
+            ptrt,
+            b.CreateGEP(ptrt,
                         slotPtr(AotSlotKind::AsciiCache, "", kCache),
                         b.CreateZExt(cp16, i64t)));
+        llvm::Value* ent = b.CreatePtrToInt(entPtr, i64t);
         llvm::Value* fastBits = b.CreateOr(ent, ci64(val::kTagStr));
         b.CreateBr(merge);
         b.SetInsertPoint(slowBB);
@@ -5743,10 +5827,11 @@ struct Codegen {
             i32t, b.CreateConstGEP1_32(i8t, sp2, kSStrLenOff));
         b.CreateCondBr(b.CreateICmpEQ(l1, l2), memBB, diffBB);
         b.SetInsertPoint(memBB);
+        Type* sizeT = mod.getDataLayout().getIntPtrType(lc);
         llvm::Value* nBytes = b.CreateShl(
-            b.CreateZExt(l1, i64t), ci64(1));
+            b.CreateZExt(l1, sizeT), ConstantInt::get(sizeT, 1));
         llvm::Value* mc = b.CreateCall(
-            decl("memcmp", i32t, {ptrt, ptrt, i64t}),
+            decl("memcmp", i32t, {ptrt, ptrt, sizeT}),
             {b.CreateConstGEP1_32(i8t, sp1, kSStrDataOff),
              b.CreateConstGEP1_32(i8t, sp2, kSStrDataOff), nBytes});
         b.CreateCondBr(b.CreateICmpEQ(mc, ci32(0)), ret1BB, diffBB);
@@ -7202,6 +7287,9 @@ struct Codegen {
     bool scanChain(const std::vector<Block*>& chain) {
         for (Block* blk : chain) {
             const std::string& op = blk->opcode;
+            if (op == "control_forever" || op == "control_while" ||
+                op == "control_repeat_until")
+                hasUnboundedLoop = true;
             if (isLoweredStackOp(op)) {
                 for (const char* sn : {"SUBSTACK", "SUBSTACK2"}) {
                     const BlockInput* in = blk->inputs.find(sn);
@@ -7478,6 +7566,12 @@ struct Codegen {
                         {ctxArg, b.CreateGlobalString(id), u16g(pname),
                          ci32(uint32_t(pname.size()))});
                 }
+                if (op == "argument_reporter_string_number")
+                    return callN("xyo_arg_missing_string", i64t,
+                        {ctxArg, u16g(pname), ci32(uint32_t(pname.size()))});
+                if (op == "argument_reporter_boolean")
+                    return callN("xyo_arg_missing_boolean", i64t,
+                        {ctxArg, u16g(pname), ci32(uint32_t(pname.size()))});
                 return call2("xyo_rt_reporter", i64t, ctxArg,
                              b.CreateGlobalString(id));
             }
@@ -7500,6 +7594,13 @@ struct Codegen {
                              b.CreateGlobalString(id));
             }
         }
+
+        // Scratch 1/2 scroll reporters are registered no-op legacy blocks in
+        // xyo's interpreter. They have no inputs and report undefined exactly;
+        // keeping them out of the generic compatibility reporter also makes
+        // them available inside browser coroutine continuations.
+        if (op == "motion_xscroll" || op == "motion_yscroll")
+            return ci64(Value::undefined().bits);
 
         // --- 演算 ---
         // 注意: call1/call2/call3 の引数式に emitInputOf を複数書くと
@@ -8056,6 +8157,7 @@ struct Codegen {
             {"sensing_dayssince2000",{"xyo_sns_dayssince2000",{},{}}},
             {"sensing_of",         {"xyo_sns_of",{"OBJECT"},{"PROPERTY"}}},
             {"sound_volume",       {"xyo_snd_getvolume",{},{}}},
+            {"music_getTempo",     {"xyo_music_gettempo",{},{}}},
         };
         return m;
     }
@@ -8110,6 +8212,14 @@ struct Codegen {
             {"sound_cleareffects", {"xyo_snd_cleareffects",{},{}}},
             {"sound_setvolumeto",  {"xyo_snd_setvolume",{"VOLUME"},{}}},
             {"sound_changevolumeby",{"xyo_snd_changevolume",{"VOLUME"},{}}},
+            {"music_playNoteForBeats",{"xyo_music_playnote",{"NOTE","BEATS"},{}}},
+            {"music_playDrumForBeats",{"xyo_music_playdrum",{"DRUM","BEATS"},{}}},
+            {"music_midiPlayDrumForBeats",{"xyo_music_mididrum",{"DRUM","BEATS"},{}}},
+            {"music_restForBeats", {"xyo_music_rest",{"BEATS"},{}}},
+            {"music_setInstrument",{"xyo_music_setinstrument",{"INSTRUMENT"},{}}},
+            {"music_midiSetInstrument",{"xyo_music_midiinstrument",{"INSTRUMENT"},{}}},
+            {"music_setTempo",     {"xyo_music_settempo",{"TEMPO"},{}}},
+            {"music_changeTempo",  {"xyo_music_changetempo",{"TEMPO"},{}}},
             // 実害のない no-op（インタプリタも noop 登録）
             {"looks_hideallsprites",{nullptr,{},{}}},
             {"looks_changestretchby",{nullptr,{},{}}},
@@ -10107,24 +10217,35 @@ struct Codegen {
                 boundedNativeInner ||
                 (nestedOsrInFlightGuard && nestedOsrInFlightInnerYield &&
                  !osrFirstLoop);
+            // Browser coroutine continuations must resume at the exact
+            // per-iteration Scratch yield boundary. SSA batching is a
+            // warp-only optimization; keeping it in an ordinary non-warp
+            // browser coroutine makes the spill state depend on a chunk
+            // length that the slow path never had. Native Mega/AOT paths
+            // retain their existing performance-oriented specializations.
+            const bool exactCoroLoop = aot && aot->browserCoroutines &&
+                stacklessNormalLoop && !stacklessWarp;
             const auto conditionalRepeat = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::optional<ConditionalRepeatPlan>{}
                 : conditionalRepeatPlan(blk);
             const auto repeatCopies = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::nullopt : repeatCopyPlan(blk);
             if (verbose && repeatCopies)
                 std::fprintf(stderr, "xyo-jit: repeat SSA copies %s\n",
                              blk->id.c_str());
             const auto repeatAffine = (osrFirstLoop ||
-                protectedNativeInner || runtime.blockCountEnabled)
+                protectedNativeInner || runtime.blockCountEnabled ||
+                exactCoroLoop)
                 ? std::nullopt : repeatAffinePlan(blk);
             if (verbose && repeatAffine)
                 std::fprintf(stderr, "xyo-jit: repeat SSA affine %s\n",
                              blk->id.c_str());
             if (!osrFirstLoop && !protectedNativeInner &&
-                !runtime.blockCountEnabled) {
+                !runtime.blockCountEnabled && !exactCoroLoop) {
                 if (auto plan = multiTransientPattern(blk)) {
                     emitTransientMultiRepeat(blk, *plan);
                     return;
@@ -10138,7 +10259,7 @@ struct Codegen {
             // Fixed-count straight-line bodies are eligible for bounded
             // strip-mining into groups of at most 512 logical iterations.
             if (auto plan = (osrFirstLoop || protectedNativeInner ||
-                runtime.blockCountEnabled)
+                runtime.blockCountEnabled || exactCoroLoop)
                     ? std::optional<RepeatUnrollPlan>{}
                     : repeatUnrollPlan(blk)) {
                 // Evaluate TIMES once, exactly as in the ordinary lowering.
@@ -10410,25 +10531,33 @@ struct Codegen {
         }
 
         if (op == "control_while" || op == "control_repeat_until") {
-            BasicBlock* inductionDone = nullptr;
+            BasicBlock* acceleratedDone = nullptr;
             BasicBlock* head = BasicBlock::Create(lc, "", fn);
             BasicBlock* bodyBB = BasicBlock::Create(lc, "", fn);
             BasicBlock* merge = BasicBlock::Create(lc, "", fn);
             // 条件が単調な affine 比較なら、反復回数を二分探索して行列累乗
-            // O(log N) へ置き換える。ここで成功した場合は以下のチョーク型
-            // 誘導ループ／GPU／逐次ループを丸ごと省略する（意味論は同じ）。
-            const bool matPowApplied =
-                !nestedOsrInFlightGuard && !runtime.blockCountEnabled &&
-                tryEmitMatPowCond(blk, head, merge);
-            if (matPowApplied) {
-                b.SetInsertPoint(merge);
-                return;
+            // O(log N) へ置き換える。実行時の値が証明条件を外れた場合は
+            // xyo_matpow が 0 を返すので、逐次ループも必ず fallback として
+            // 残す。文字列・小数・NaN を入力にしたループを 0 反復へ誤判定
+            // してはいけない。
+            bool matPowApplied = false;
+            if (!nestedOsrInFlightGuard && !runtime.blockCountEnabled) {
+                BasicBlock* matPowFallback = newBB("matpow.fallback");
+                BasicBlock* matPowDone = newBB("matpow.done");
+                matPowApplied = tryEmitMatPowCond(blk, matPowFallback, matPowDone);
+                if (matPowApplied) {
+                    acceleratedDone = matPowDone;
+                    b.SetInsertPoint(matPowFallback);
+                } else {
+                    matPowFallback->eraseFromParent();
+                    matPowDone->eraseFromParent();
+                }
             }
             if (!runtime.blockCountEnabled)
             if (auto plan = warpInductionPlan(blk)) {
                 BasicBlock* fallback = newBB("induction.fallback");
-                inductionDone = newBB("induction.done");
-                emitWarpInduction(*plan, blk, fallback, inductionDone);
+                if (!acceleratedDone) acceleratedDone = newBB("induction.done");
+                emitWarpInduction(*plan, blk, fallback, acceleratedDone);
                 if (verbose)
                     std::fprintf(stderr,
                         "xyo-jit: guarded warp induction %s\n", blk->id.c_str());
@@ -10447,7 +10576,14 @@ struct Codegen {
             // ループ前に一度だけ評価する。元の条件は CPU パスで
             // 変更なく再評価される。
             beginLoopYieldScope(blk);
-            const bool promotedLoop = beginLoopPromotion(blk, false);
+            // A matpow fallback re-enters this same source loop only when
+            // the runtime proof rejects a value (often precisely because a
+            // string comparison is lexical). Scalar promotion may otherwise
+            // speculate the value through arithmetic conversion before the
+            // first condition. The accelerated proof remains the fast path;
+            // the rare fallback keeps the ordinary unpromoted Scratch loop.
+            const bool promotedLoop = matPowApplied
+                ? false : beginLoopPromotion(blk, false);
             const gpu::ParallelLoop* pl =
                 promotedLoop ? nullptr : tryGpuLoopEx(blk);
             if (pl && pl->limitParent && !pl->limitInput.empty()) {
@@ -10504,9 +10640,9 @@ struct Codegen {
             b.SetInsertPoint(merge);
             endLoopYieldScope(true);
             endLoopPromotion(promotedLoop);
-            if (inductionDone) {
-                b.CreateBr(inductionDone);
-                b.SetInsertPoint(inductionDone);
+            if (acceleratedDone) {
+                b.CreateBr(acceleratedDone);
+                b.SetInsertPoint(acceleratedDone);
             }
             return;
         }
@@ -10817,13 +10953,20 @@ struct Codegen {
             call2("xyo_wait_begin", voidt, ctxArg, s);
             BasicBlock* waitHead = BasicBlock::Create(lc, "", fn);
             BasicBlock* waitYield = BasicBlock::Create(lc, "", fn);
+            BasicBlock* waitBusy = BasicBlock::Create(lc, "", fn);
             BasicBlock* waitDone = BasicBlock::Create(lc, "", fn);
             b.CreateBr(waitHead);
             b.SetInsertPoint(waitHead);
             llvm::Value* more = call1("xyo_wait_poll", i32t, ctxArg);
-            b.CreateCondBr(b.CreateICmpNE(more, ci32(0)), waitYield, waitDone);
+            llvm::Value* waitFinished = b.CreateICmpEQ(more, ci32(0));
+            BasicBlock* waitNotDone = BasicBlock::Create(lc, "", fn);
+            b.CreateCondBr(waitFinished, waitDone, waitNotDone);
+            b.SetInsertPoint(waitNotDone);
+            b.CreateCondBr(b.CreateICmpEQ(more, ci32(1)), waitYield, waitBusy);
             b.SetInsertPoint(waitYield);
             call1("xyo_yield", voidt, ctxArg);
+            b.CreateBr(waitHead);
+            b.SetInsertPoint(waitBusy);
             b.CreateBr(waitHead);
             b.SetInsertPoint(waitDone);
             return;
@@ -11471,6 +11614,7 @@ struct Codegen {
             if (visits(start)) cyclic.insert(start);
         }
 
+        hasRecursiveProcedure = hasRecursiveProcedure || !cyclic.empty();
         std::unordered_set<Function*> safeRecursive;
         safeRecursiveProcs.clear();
         for (Function* f : cyclic) {
@@ -11845,16 +11989,23 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
     // 既定で有効（`XYO_MLIR=0` で無効化）。対応サブセットのスクリプトを
     // 先に試し、失敗時は mod を変更せずに false を返すので、以下の既存
     // 経路がそのまま走る（フォールバックは常に安全側）。
-    if (!aot && !osrStart && !standaloneOsrLoop &&
+    if ((!aot || aot->browserCoroutines) && !osrStart && !standaloneOsrLoop &&
         mlir::tryEmitScript(mod, lc, runtime, target, blocks, topBlockId,
                             entryName, out, pinned, pendingFnNames,
-                            procNameMap))
+                            procNameMap, aot))
         return true;
     Codegen cg{lc, mod, IRBuilder<>(lc), runtime, pinned};
     cg.target = target;
     cg.blocks = blocks;
     cg.gpuProgs = &out.gpuProgs;
     cg.aot = aot;
+#ifdef __EMSCRIPTEN__
+    // Browser side modules cannot reference gpu::ParallelLoop objects
+    // allocated in the compiler module instance. Until GPU programs are
+    // serialized into the emitted wasm, force the exact CPU fallback. Native
+    // AOT already serializes GPU programs through its own object slots.
+    if (aot) cg.gpuDisabled = true;
+#endif
     cg.osrStartLoop = osrStart;
     if (const char* direct = std::getenv("XYO_JIT_OSR_NESTED_DIRECT_ARGS");
         direct && direct[0] == '1' && standaloneOsrLoop)
@@ -11899,7 +12050,7 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
     if (!top) return false;
     // No scratch callback can enter warp in the strict direct-yield source
     // graph. Preserve the full generated scheduler everywhere else.
-    cg.stacklessNormalLoop = !aot && !osrStart &&
+    cg.stacklessNormalLoop = (!aot || aot->browserCoroutines) && !osrStart &&
         !standaloneOsrLoop && !runtime.blockCountEnabled &&
         !cg.portableCallFrames() && !std::getenv("XYO_PROF") &&
         (stackless::eligible(*blocks, *top) ||
@@ -12028,8 +12179,14 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
         return false;
     if (!top) return false;
     // ハット本体は emit しない（startHats が評価する）。
-    // edge-activated hat はコンパイル対象外。
-    if (runtime.getIsEdgeActivatedHat(top->opcode)) return false;
+    // Edge-activated hats are excluded from native HotSpot compilation
+    // because the native compiled object would also have to reproduce hat
+    // edge-trigger/restart ownership. Browser trusted scripts are entered
+    // through xyo_compiled_script after xyo's real sequencer has already
+    // started the hat thread, so the emitted body need not encode trigger
+    // semantics and remains exact.
+    if (runtime.getIsEdgeActivatedHat(top->opcode) &&
+        !(aot && aot->browserCoroutines)) return false;
 
     // For a nested procedure OSR, emit only the currently active loop.
     // The interpreter still owns the enclosing call stack and every suffix.
@@ -12968,7 +13125,8 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
             [&](llvm::Function* g) -> bool {
                 auto it = semMemo.find(g);
                 if (it != semMemo.end()) return it->second;
-                if (!semVisiting.insert(g).second) return false;
+                if (!semVisiting.insert(g).second)
+                    return !cg.safeRecursiveProcs.count(g);
                 bool v = false;
                 auto dit = cg.fnSemanticYield.find(g);
                 if (dit != cg.fnSemanticYield.end()) v = dit->second;
@@ -12984,6 +13142,8 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
             };
         out.cooperativeOnly = !semantic(f);
     }
+    out.hasUnboundedLoop = cg.hasUnboundedLoop;
+    out.hasRecursiveProcedure = cg.hasRecursiveProcedure;
     procNameMap.clear();
     for (auto& [k, pf] : cg.procFns) procNameMap[k] = pf->getName().str();
     return true;

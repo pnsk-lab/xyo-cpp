@@ -18,6 +18,8 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/Error.h>
 
+#include "../../src/jit/llvm_compat.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -104,7 +106,7 @@ struct SymbolInfo {
 };
 
 class RealFdeLifecyclePlugin final
-    : public llvm::orc::LinkGraphLinkingLayer::Plugin {
+    : public xyo::llvmc::OrcLinkingLayer::Plugin {
 public:
     explicit RealFdeLifecyclePlugin(FindFde fde)
         : findFde_(fde) {}

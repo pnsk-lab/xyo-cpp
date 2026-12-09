@@ -5,7 +5,7 @@ export interface XyoBrowserIrModule {
   HEAPU8: Uint8Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
-  _xyo_browser_ir_compile(bytes: number, length: number): number;
+  _xyo_browser_ir_compile(bytes: number, length: number, target: number, hat: number, entry: number): number;
   _xyo_browser_ir_ok(result: number): number;
   _xyo_browser_ir_text(result: number): number;
   _xyo_browser_ir_metadata(result: number): number;
@@ -27,9 +27,10 @@ function readString(module: XyoBrowserIrModule, ptr: number, limit: number): str
  * No C++ compiler artifact is bundled; a missing build is not substituted for one.
  */
 export class BrowserIrCompiler {
-  constructor(private readonly module: XyoBrowserIrModule) {}
+  constructor(private readonly module: XyoBrowserIrModule,
+              readonly fingerprint = 'unknown') {}
 
-  compile(sb3: Uint8Array, hostDescriptor: string, expectedTarget = 0): RuntimeIR {
+  compile(sb3: Uint8Array, hostDescriptor: string, expectedTarget = -1, hat?: string, entryName?: string): RuntimeIR {
     if (!sb3.length || sb3.length > 16 * 1024 * 1024) throw Error('SB3 exceeds C++ compiler input limit');
     const m = this.module;
     const buffer = m._malloc(sb3.length);
@@ -37,20 +38,42 @@ export class BrowserIrCompiler {
     let result = 0;
     try {
       m.HEAPU8.set(sb3, buffer);
-      result = m._xyo_browser_ir_compile(buffer, sb3.length);
+      let hatPtr = 0;
+      let entryPtr = 0;
+      const allocateCString = (value: string, label: string): number => {
+        const encoded = new TextEncoder().encode(value + '\0');
+        const ptr = m._malloc(encoded.length);
+        if (!ptr) throw Error('C++ compiler ' + label + ' allocation failed');
+        m.HEAPU8.set(encoded, ptr);
+        return ptr;
+      };
+      if (hat !== undefined) hatPtr = allocateCString(hat, 'hat');
+      if (entryName !== undefined) entryPtr = allocateCString(entryName, 'entry');
+      try {
+        result = m._xyo_browser_ir_compile(buffer, sb3.length, expectedTarget, hatPtr, entryPtr);
+      } finally {
+        if (hatPtr) m._free(hatPtr);
+        if (entryPtr) m._free(entryPtr);
+      }
       if (!result) throw Error('C++ compiler returned null');
       if (m._xyo_browser_ir_ok(result) !== 1) {
         throw Error(readString(m, m._xyo_browser_ir_error(result), 8192));
       }
-      const ir = readString(m, m._xyo_browser_ir_text(result), 8 * 1024 * 1024);
+      const ir = readString(m, m._xyo_browser_ir_text(result), 64 * 1024 * 1024);
       const raw = readString(m, m._xyo_browser_ir_metadata(result), 1024 * 1024);
       const metadata = JSON.parse(raw) as BrowserCompilerMetadata;
       verifyBrowserCompilerMetadata(metadata, hostDescriptor, expectedTarget);
+      if (!metadata.hat) throw Error('C++ compiler metadata omitted hat id');
       return {
         ir,
         slots: metadata.slots,
-        hat: '', // resolved against the source project by UnifiedSB3Executor
+        hat: metadata.hat,
         target: metadata.targetIndex,
+        entry: metadata.entry,
+        coroutine: metadata.coroutine === true,
+        mlirFrontend: metadata.mlirFrontend === true,
+        megaGotoFused: metadata.megaGotoFused === true,
+        megaPartialInlined: metadata.megaPartialInlined ?? 0,
         source: 'cpp-jit-emit',
       };
     } finally {

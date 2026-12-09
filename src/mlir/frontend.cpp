@@ -7,7 +7,7 @@
 // 返し、既存 codegen がそのまま走る（フォールバックは常に安全側）。
 #include "frontend.hpp"
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <atomic>
 #include <cstdarg>
@@ -180,11 +180,11 @@ bool blockNumericExpr(const Blocks& tb, const xyo::Block* b,
         op == "math_angle") {
         auto it = b->fields.find("NUM");
         if (it == b->fields.end()) return false;
-        // project.json では NUM も文字列。フロントは数値に変換して const に
-        // するので、数値として読めるものは数値式として扱う。
-        if (it->second.value.isNumber()) return true;
-        return it->second.value.isString() &&
-               !std::isnan(xyo::cast::toNumberOrNaN(it->second.value));
+        // data_setvariableto は shadow の生の Value を保存する。project.json
+        // 由来の NUM="1" は数値に読めても文字列 "1" なので、set の結果を
+        // 数値専用変数の証明には使えない（算術 op 側は常に数値を返すため
+        // ここで文字列 literal を数値式へ扱う必要はない）。
+        return it->second.value.isNumber();
     }
     if (op == "data_variable") {
         auto it = b->fields.find("VARIABLE");
@@ -230,7 +230,20 @@ void computeNumericTypes(Runtime& runtime, Target* target, Blocks* blocks,
     for (const auto& [vid, var] : target->variables) {
         if (var.isCloud || sliders.count(vid)) continue;
         if (var.type == Variable::kListType) {
-            lists.insert(vid);
+            // set/add は生の Value を保存するので、初期要素に文字列や
+            // boolean が混ざるリストは数値専用と証明できない。空リストは
+            // この時点では vacuous に数値専用だが、後続の全ストアも
+            // 不動点で検査する。
+            bool numericInit = true;
+            if (var.list) {
+                for (uint32_t i = 0; i < var.list->len; ++i) {
+                    if (!var.list->items[i].isNumber()) {
+                        numericInit = false;
+                        break;
+                    }
+                }
+            }
+            if (numericInit) lists.insert(vid);
         } else {
             // 初期値が素の数値であること（数値文字列・bool・空文字は不可）。
             if (var.value.isNumber()) vars.insert(vid);
@@ -256,9 +269,22 @@ void computeNumericTypes(Runtime& runtime, Target* target, Blocks* blocks,
                     if (it == blk.fields.end() || it->second.id.empty())
                         continue;
                     if (!vars.count(it->second.id)) continue;
+                    // change-by は入力の storage type に関係なく結果を
+                    // 数値へ coercion して書く。set だけは生の入力型を残す。
+                    if (op == "data_changevariableby") continue;
                     const xyo::Block* vin =
                         resolveInputBlock(tb, blk, "VALUE");
                     if (!blockNumericExpr(tb, vin, vars, lists)) badVars.insert(it->second.id);
+                    continue;
+                }
+                if (op == "control_for_each") {
+                    // for-each は反復開始時に VARIABLE へ要素を暗黙代入する。
+                    // 要素型を証明できないばかりか、0 回反復では入口型が
+                    // 残るため、単一の storage type 証明には使えない。
+                    auto it = blk.fields.find("VARIABLE");
+                    if (it != blk.fields.end() && !it->second.id.empty() &&
+                        vars.count(it->second.id))
+                        badVars.insert(it->second.id);
                     continue;
                 }
                 if (op == "data_addtolist" || op == "data_insertatlist" ||
@@ -510,8 +536,28 @@ void computeIntEligibility(Runtime& runtime, Target* target, Blocks* blocks,
             // for_each の添字代入は保守的に数えない（従来どおり）。
             // 数えるのは「非整数になり得る書き込み」だけ。
             if (op == "control_for_each") continue;
-            if (!writeIsCleanInt(tb, blk, cleanVars, m.intListRanges))
+            const bool clean =
+                writeIsCleanInt(tb, blk, cleanVars, m.intListRanges);
+            if (!clean)
                 m.intNonLiteralWrites[it->second.id]++;
+            // box-repeat の交錯解析用: 非整数になり得る書き込みを
+            // スクリプトルート（topLevel ブロック）ごとに分類する。
+            // ループを含まないスレッドが yield 中に小数や文字列を
+            // 書き込むと reload の to_int が黙って丸めるため、書き込みが
+            // 複数スクリプトにまたがる変数は対象外にする。手続き本体の
+            // 書き込みは呼び出し元スレッドで動くが、どこから呼ばれるか
+            // 分からないので独立したルートとして保守的に数える。
+            if (!clean) {
+                const xyo::Block* root = &blk;
+                for (int depth = 0; depth < 10000; ++depth) {
+                    if (root->parent.empty()) break;
+                    const xyo::Block* pb = tb.getBlock(root->parent);
+                    if (!pb) break;
+                    root = pb;
+                    if (root->topLevel) break;
+                }
+                m.intNonLiteralWriteRoots[it->second.id].insert(root->id);
+            }
         }
     }
     // 整数値のみを持つリスト（NaN チェック省略用）。
@@ -615,7 +661,8 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
                    const std::string& entryName, CompiledScript& out,
                    JitPinned& pinned,
                    std::vector<std::string>& pendingFnNames,
-                   std::map<std::string, std::string>& procNameMap) {
+                   std::map<std::string, std::string>& procNameMap,
+                   AotEmit* aot) {
     if (!isEnabled()) return false;
     if (!blocks || !target) return false;
     // ブロック数カウント実行（xyo test の assert 等）は既存 codegen が
@@ -647,6 +694,7 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
     // 同一スクリプト関数の多重実行が無い。入口ガード版の解析が同一関数
     // 内の外書きを許す条件に使う（broadcast/clone 等は多重起動し得る）。
     m.singleSpawn = top && top->opcode == "event_whenflagclicked";
+    m.scriptRootId = topBlockId;
     computeIntEligibility(runtime, target, blocks, m);
     const StringPinner pin = [&](const xyo::Value& lit) -> uint64_t {
         // 既存の SStr を pin してポインタ同一性を保つ。非文字列 Value が
@@ -730,7 +778,7 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
     }
 
     const LoweredFunction lowered =
-        lowerToLLVM(m, mod, lc, entryName, coroCandidate);
+        lowerToLLVM(m, mod, lc, entryName, coroCandidate, aot);
     if (!lowered.ok || !lowered.fn || !lowered.error.empty()) {
         g_fallback.fetch_add(1, std::memory_order_relaxed);
         trace("fallback %s: lowering failed (%s)", topBlockId.c_str(),
@@ -866,4 +914,4 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
 
 } // namespace xyo::mlir
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

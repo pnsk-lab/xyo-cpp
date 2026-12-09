@@ -16,6 +16,22 @@
 namespace xyo {
 
 namespace {
+
+void destroyCoroutineState(JitCtx* c) {
+    if (!c) return;
+    // Child procedure frames are referenced only by the suspended parent
+    // coroutine. Destroy them before the root handle; normal completion has
+    // already popped them, so this list is empty on the ordinary path.
+    xyo_coro_clear_frames(c);
+    if (c->coroHandle) {
+        if (c->coroDestroyFn) c->coroDestroyFn(c->coroHandle);
+        c->coroHandle = nullptr;
+    }
+    c->coroFrame = nullptr;
+    c->coroFrameSize = 0;
+    Gc::get().removeRootProvider(c);
+}
+
 bool ir001SourceTraceEnabled() {
     // The IR-001 instrumentation flag is fixed per process. Keep default
     // Scratch Thread creation/retirement free of registry locks/allocations.
@@ -35,12 +51,7 @@ Thread::~Thread() {
     if (ir001SourceTraceEnabled())
         ir::NativeSourceEffectTimelineRegistry::get().erase(this);
     FiberPool::release(fiber);
-    if (jitCtx && jitCtx->coroHandle) {
-        if (jitCtx->coroDestroyFn)
-            jitCtx->coroDestroyFn(jitCtx->coroHandle);
-        jitCtx->coroHandle = nullptr;
-    }
-    if (jitCtx) Gc::get().removeRootProvider(jitCtx);
+    destroyCoroutineState(jitCtx);
     if (jitCtx && jitCtx->coroJoinRefs) {
         if (jitCtx->joinRefs == jitCtx->coroJoinRefs) jitCtx->joinRefs = nullptr;
         delete jitCtx->coroJoinRefs;
@@ -104,6 +115,11 @@ void Thread::releaseFinished() {
     wasmLoopIndex = 0;
     wasmLoopRemaining = 0.0;
     wasmRegionIndex = 0;
+    destroyCoroutineState(jitCtx);
+    coroParkBase = 0;
+    coroParkBaseValid = false;
+    coroParkedStack.clear();
+    coroParkedFrames.clear();
     nestedWasmEligible = false;
     nestedWasmBindings.reset();
     wasmSlotBits.clear();

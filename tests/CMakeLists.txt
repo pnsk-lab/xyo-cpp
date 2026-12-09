@@ -688,10 +688,10 @@ endif()
 # START-016: the real editor (software SDL renderer) must commit each
 # semantic field edit through Blocks::setBlockField, advancing the AOT
 # source revision before native code can be scheduled again.
-if(TARGET xyo-cli AND SDL2_FOUND AND NOT EMSCRIPTEN)
+if(TARGET xyo-cli AND SDL2_FOUND AND XYO_QT_GUI AND NOT EMSCRIPTEN)
   add_test(NAME xyo-start016-editor-source-revision
     COMMAND "${CMAKE_COMMAND}" -E env
-      SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy XYO_PEN_CPU=1
+      SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy QT_QPA_PLATFORM=offscreen XYO_PEN_CPU=1
       XYO_EDIT_TEST=1
       "$<TARGET_FILE:xyo-cli>" edit
       "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/basic.sb3")
@@ -2499,6 +2499,7 @@ if(XYO_JIT AND XYO_JIT_BACKEND STREQUAL "llvm" AND NOT EMSCRIPTEN)
       # Real ORC JITLink callback lifecycle (not manual leases):
       # PostFixup -> notifyEmitted -> notifyRemovingResources, including
       # transfer and generational reloads. GC is always prohibited.
+      if(LLVM_VERSION_MAJOR GREATER_EQUAL 19)
       add_executable(xyo-rt001-orc-fde-link-plugin-smoke
         platform/rt_orc_fde_link_plugin_smoke.cpp)
       target_include_directories(xyo-rt001-orc-fde-link-plugin-smoke
@@ -2512,6 +2513,7 @@ if(XYO_JIT AND XYO_JIT_BACKEND STREQUAL "llvm" AND NOT EMSCRIPTEN)
         PRIVATE -fno-exceptions -fno-rtti)
       add_test(NAME xyo-rt001-orc-fde-link-plugin-smoke
         COMMAND xyo-rt001-orc-fde-link-plugin-smoke)
+      endif()
     endif()
   endif()
   if(Python3_EXECUTABLE)

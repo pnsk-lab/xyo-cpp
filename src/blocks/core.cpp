@@ -12,6 +12,9 @@
 #include <cmath>
 #include <ctime>
 #include <limits>
+#ifdef __EMSCRIPTEN__
+#include <mutex>
+#endif
 
 // M_PI/M_LN10 não são padrão ISO — fora do POSIX podem não existir em <cmath>
 #ifndef M_PI
@@ -22,9 +25,13 @@
 #endif
 
 #include "../core/cast.hpp"
+#include "../core/gc.hpp"
 #include "../engine/block_utility.hpp"
 #include "../engine/runtime.hpp"
 #include "../engine/sequencer.hpp"
+#ifdef __EMSCRIPTEN__
+#include "../gpu/gpu_compile.hpp"
+#endif
 #include "../jit/jit.hpp"
 #include "../model/target.hpp"
 #include "../rt/runtime_helpers.hpp"
@@ -527,12 +534,57 @@ Value opMathop(const ArgValues& a, BlockUtility&) {
 
 // ============================================================= control ====
 
+#ifdef __EMSCRIPTEN__
+extern "C" int32_t xyo_gpu_repeat(JitCtx*, const void*, double);
+#endif
+
 Value ctlRepeat(const ArgValues& a, BlockUtility& u) {
     double times = jsnum::jsRound(num(a, "TIMES"));
     ExecContext& sf = u.stackFrame();
     if (!sf.hasLoopCounter) {
         sf.loopCounter = times;
         sf.hasLoopCounter = true;
+#ifdef __EMSCRIPTEN__
+        // The LLVM JIT emits the same delegation around counted warp loops.
+        // Browser WASM HotSpot modules cannot yet lower GPU bytecode themselves,
+        // so let the interpreter make the first iteration decision as well.
+        // Failure is side-effect free and falls through to the exact CPU loop.
+        StackFrame* frame = u.thread ? u.thread->peekStackFrame() : nullptr;
+        if (frame && frame->warpMode && u.op && u.target() && u.target()->blocks) {
+            if (const Block* source = u.target()->blocks->getBlock(u.op->id)) {
+                std::string gpuWhy;
+                // BlockCached publication is shared by clones and worker
+                // scheduler threads. Serialize the one-time compile/publish;
+                // subsequent GPU-admitted loops take the same short lock.
+                static std::mutex gpuParallelMutex;
+                const gpu::ParallelLoop* parallel = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(gpuParallelMutex);
+                    if (!u.op->gpuParallelChecked) {
+                        if (auto compiled = gpu::compileParallelLoop(
+                                u.target()->blocks, source, &gpuWhy)) {
+                            u.op->gpuParallelLoop =
+                                std::make_shared<gpu::ParallelLoop>(std::move(*compiled));
+                        }
+                        u.op->gpuParallelChecked = true;
+                    }
+                    parallel = static_cast<const gpu::ParallelLoop*>(
+                        u.op->gpuParallelLoop.get());
+                }
+                if (parallel) {
+                    JitCtx ctx{};
+                    ctx.runtime = u.runtime();
+                    ctx.target = u.target();
+                    ctx.thread = u.thread;
+                    ctx.isWarp = true;
+                    const int gpuDone = xyo_gpu_repeat(
+                        &ctx, &parallel->program, times);
+                    if (gpuDone)
+                        sf.loopCounter = 0;
+                }
+            }
+        }
+#endif
     }
     sf.loopCounter--;
     if (sf.loopCounter >= 0) u.startBranch(1, true);
@@ -1104,7 +1156,7 @@ Value motGlide(const ArgValues& a, BlockUtility& u) {
             t->setXY(sf.endX, sf.endY);
         }
     } else {
-        sf.timer = std::make_unique<Timer>();
+        sf.timer = std::make_unique<Timer>([rt = u.runtime()] { return rt->currentMSecs; });
         sf.timer->start();
         sf.duration = num(a, "SECS");
         sf.startX = t->x;
@@ -1222,9 +1274,9 @@ Value snsSetDragMode(const ArgValues& a, BlockUtility& u) {
 Value snsKeyPressed(const ArgValues& a, BlockUtility& u) {
     return V(u.keyboardIsDown(v(a, "KEY_OPTION")));
 }
-Value snsCurrent(const ArgValues& a, BlockUtility&) {
+Value snsCurrent(const ArgValues& a, BlockUtility& u) {
     std::u16string option = strLower(a, "CURRENTMENU");
-    std::time_t now = std::time(nullptr);
+    std::time_t now = rt::wallTimeForCurrent(u.runtime()->clockOverrideEnabled);
     std::tm tm;
 #ifdef _WIN32
     localtime_s(&tm, &now);      // ordem invertida da POSIX localtime_r
@@ -1515,6 +1567,163 @@ Value procArgBoolean(const ArgValues& a, BlockUtility& u) {
     return p;
 }
 
+namespace {
+
+void restoreParkedCoroFrames(Thread& thread) {
+    if (thread.coroParkedStack.empty()) return;
+    while (thread.stackFrames.size() < thread.stack.size())
+        thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    for (size_t i = thread.coroParkedStack.size(); i-- > 0;) {
+        thread.stack.push_back(std::move(thread.coroParkedStack[i]));
+        if (i < thread.coroParkedFrames.size() && thread.coroParkedFrames[i])
+            thread.stackFrames.push_back(std::move(thread.coroParkedFrames[i]));
+        else
+            thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    }
+    thread.coroParkedStack.clear();
+    thread.coroParkedFrames.clear();
+}
+
+void parkSuspendedCoroFrames(Thread& thread) {
+    if (!thread.coroParkBaseValid || thread.stack.size() <= thread.coroParkBase)
+        return;
+    while (thread.stackFrames.size() < thread.stack.size())
+        thread.stackFrames.emplace_back(std::make_unique<StackFrame>());
+    while (thread.stack.size() > thread.coroParkBase) {
+        thread.coroParkedStack.push_back(std::move(thread.stack.back()));
+        thread.stack.pop_back();
+        thread.coroParkedFrames.push_back(std::move(thread.stackFrames.back()));
+        thread.stackFrames.pop_back();
+    }
+}
+
+void discardParkedCoroFrames(Thread& thread) {
+    thread.coroParkedStack.clear();
+    thread.coroParkedFrames.clear();
+}
+
+} // namespace
+
+Value xyoCompiledScript(const ArgValues&, BlockUtility& u) {
+    if (!u.op || !u.thread || !u.runtime()) return Value::undefined();
+    const auto field = u.op->fields.find("XYO_KEY");
+    if (field == u.op->fields.end() || !field->second.value.isString())
+        return Value::undefined();
+    std::string key;
+    for (char16_t ch : field->second.value.asStrPtr()->view()) {
+        if (!ch || ch >= 128) return Value::undefined();
+        key.push_back(static_cast<char>(ch));
+    }
+    const auto entry = u.runtime()->externalScripts.find(key);
+    if (entry == u.runtime()->externalScripts.end() || !entry->second.entry) {
+        std::fprintf(stderr, "xyo compiled script missing: %s\n", key.c_str());
+        return Value::undefined();
+    }
+    const Runtime::ExternalScript& script = entry->second;
+    if (!script.coroResume || !script.coroDone || !script.coroDestroy) {
+        JitCtx ctx{};
+        ctx.thread = u.thread;
+        ctx.target = u.target();
+        ctx.runtime = u.runtime();
+        ctx.sequencer = u.sequencer;
+        ctx.fiber = u.thread->fiber;
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.entry(&ctx);
+        return Value::undefined();
+    }
+
+    // Browser wasm cannot create or switch native Fiber stacks. The compiler
+    // therefore emits the same switched-resume LLVM coroutine shape used by
+    // xyo's native scheduler. Keep the JitCtx on the Scratch Thread across
+    // scheduler yields; the coroutine frame itself owns suspended SSA state.
+    JitCtx* ctx = u.thread->jitCtx;
+    if (!ctx) {
+        ctx = new JitCtx{};
+        ctx->thread = u.thread;
+        ctx->runtime = u.runtime();
+        ctx->sequencer = u.sequencer;
+        ctx->compatEc = &u.thread->compatibilityStackFrame;
+        ctx->yieldQuantum = 64;
+        ctx->observedStopEpoch =
+            u.runtime()->stopEpoch.load(std::memory_order_relaxed);
+        ctx->quantumHintPtr = &u.runtime()->yieldQuantumHint;
+        ctx->stopEpochPtr = &u.runtime()->stopEpoch;
+        u.thread->jitCtx = ctx;
+    }
+    ctx->thread = u.thread;
+    ctx->target = u.target();
+    ctx->runtime = u.runtime();
+    ctx->sequencer = u.sequencer;
+    ctx->fiber = nullptr;
+    ctx->compatEc = &u.thread->compatibilityStackFrame;
+
+    const auto binding = u.target()->variableBindingStamp();
+    if (!ctx->coroHandle) {
+        ctx->coroBoundTarget = u.target();
+        ctx->coroBoundStage = binding.stage;
+        ctx->coroLocalGeneration = binding.localGeneration;
+        ctx->coroStageGeneration = binding.stageGeneration;
+        ctx->coroDestroyFn = script.coroDestroy;
+        Gc::get().removeRootProvider(ctx);
+        Gc::get().addRootProvider(ctx, [ctx](Gc& gc) {
+            if (ctx->coroFrame && ctx->coroFrameSize)
+                gc.scanRange(ctx->coroFrame,
+                             static_cast<const char*>(ctx->coroFrame) +
+                                 ctx->coroFrameSize);
+            xyo_coro_scan_frames(ctx, gc);
+        });
+        u.thread->coroParkBase = u.thread->stack.size();
+        u.thread->coroParkBaseValid = true;
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.entry(ctx);
+    } else {
+        if (ctx->coroBoundTarget != u.target() ||
+            ctx->coroBoundStage != binding.stage ||
+            ctx->coroLocalGeneration != binding.localGeneration ||
+            ctx->coroStageGeneration != binding.stageGeneration) {
+            script.coroDestroy(ctx->coroHandle);
+            ctx->coroHandle = nullptr;
+            ctx->coroFrame = nullptr;
+            ctx->coroFrameSize = 0;
+            discardParkedCoroFrames(*u.thread);
+            u.thread->coroParkBaseValid = false;
+            Gc::get().removeRootProvider(ctx);
+            u.stopThisScript();
+            return Value::undefined();
+        }
+        restoreParkedCoroFrames(*u.thread);
+        Gc::DeferCollect defer;
+        Gc::DeferExplicitCollect deferExplicit;
+        script.coroResume(ctx->coroHandle);
+    }
+
+    const bool done = !ctx->coroHandle || script.coroDone(ctx->coroHandle) ||
+        u.thread->isKilled || u.thread->status == STATUS_DONE;
+    if (done) {
+        if (ctx->coroHandle) script.coroDestroy(ctx->coroHandle);
+        ctx->coroHandle = nullptr;
+        ctx->coroFrame = nullptr;
+        ctx->coroFrameSize = 0;
+        discardParkedCoroFrames(*u.thread);
+        u.thread->coroParkBaseValid = false;
+        Gc::get().removeRootProvider(ctx);
+    } else {
+        parkSuspendedCoroFrames(*u.thread);
+        // Same interpreter primitive protocol as control_wait: re-enter this
+        // dispatch block on the next scheduler turn and resume the coroutine.
+        // Poll helpers such as broadcast-and-wait publish the more precise
+        // STATUS_YIELD_TICK before the coroutine suspends; do not degrade it
+        // to an ordinary same-tick yield.
+        if (u.thread->status != STATUS_YIELD_TICK &&
+            u.thread->status != STATUS_PROMISE_WAIT &&
+            u.thread->status != STATUS_DONE)
+            u.yield();
+    }
+    return Value::undefined();
+}
+
 } // namespace
 
 // ============================================================ 登録 ====
@@ -1545,6 +1754,7 @@ void registerCoreBlocks(Runtime& rt) {
     prim("operator_round", opRound);
     prim("operator_mathop", opMathop);
 
+    prim("xyo_compiled_script", xyoCompiledScript);
     prim("control_repeat", ctlRepeat);
     prim("control_repeat_until", ctlRepeatUntil);
     prim("control_while", ctlRepeatWhile);

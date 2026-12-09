@@ -1,9 +1,16 @@
 import { BrowserIrCompiler, type XyoBrowserIrModule } from './browser-ir-compiler';
+
+// llvm-assets のルート。既定は origin 直下（vite app の public/）。ライブラリ
+// 利用時は pack 済み dist 内のパスをホストページが worker 経由で注入する。
+let assetRoot = '/llvm-assets/';
+export function setAssetRoot(root: string) {
+  assetRoot = root.endsWith('/') ? root : root + '/';
+}
 import type { XyoUnifiedModule } from './unified-runtime';
 
-export async function loadEmscriptenModule<T>(stem: string): Promise<T> {
+export async function loadEmscriptenModule<T>(stem: string, extraOptions: Record<string, unknown> = {}): Promise<T> {
   if (!/^[a-z][a-z0-9_]*$/.test(stem)) throw Error('invalid Emscripten artifact name');
-  const root = '/llvm-assets/';
+  const root = assetRoot;
   const [javascript, binary] = await Promise.all([
     fetch(root + stem + '.mjs'), fetch(root + stem + '.wasm'),
   ]);
@@ -17,19 +24,46 @@ export async function loadEmscriptenModule<T>(stem: string): Promise<T> {
     default: (options: {
       wasmBinary: Uint8Array<ArrayBuffer>;
       locateFile: (path: string) => string;
+      wasmMemory?: WebAssembly.Memory;
     }) => Promise<T>
   };
   if (typeof imported.default !== 'function') throw Error('invalid Emscripten factory');
-  return imported.default({
+  const options: {
+    wasmBinary: Uint8Array<ArrayBuffer>;
+    locateFile: (path: string) => string;
+    wasmMemory?: WebAssembly.Memory;
+    [key: string]: unknown;
+  } = {
     wasmBinary: new Uint8Array(await binary.arrayBuffer()),
     locateFile: (path) => new URL(root + path, self.location.origin).href,
-  });
+    ...extraOptions,
+  };
+  if (stem === 'xyo_browser_unified') {
+    // xyo's WASM HotSpot modules import the runtime memory directly. Supplying
+    // the main memory here gives JS a stable object to pass to those instances.
+    options.wasmMemory = new WebAssembly.Memory({ initial: 2048, maximum: 32768 });
+  }
+  return imported.default(options);
 }
-export const loadRuntime = () => loadEmscriptenModule<XyoUnifiedModule>('xyo_browser_unified');
+export const loadRuntime = (extraOptions: Record<string, unknown> = {}) =>
+  loadEmscriptenModule<XyoUnifiedModule>('xyo_browser_unified', extraOptions);
 
 export async function loadCppCompiler(): Promise<BrowserIrCompiler | undefined> {
   try {
-    return new BrowserIrCompiler(await loadEmscriptenModule<XyoBrowserIrModule>('xyo_browser_ir'));
+    const binary = await fetch(assetRoot + 'xyo_browser_ir.wasm');
+    if (!binary.ok) throw Error('xyo_browser_ir artifacts are not installed');
+    const bytes = new Uint8Array(await binary.arrayBuffer());
+    // コンパイラの世代を cache key へ混ぜるための fingerprint。
+    // xyo 側の codegen/admission ロジックは全てこの wasm に入るので、
+    // 修正後にデプロイが変われば古い side module は自然に無効になる。
+    let fingerprint = 'unknown';
+    try {
+      if (crypto?.subtle) {
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        fingerprint = [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 32);
+      }
+    } catch { /* fingerprint stays unknown; cache still correct within a deployment */ }
+    return new BrowserIrCompiler(await loadEmscriptenModule<XyoBrowserIrModule>('xyo_browser_ir'), fingerprint);
   } catch (error) {
     console.warn('optional C++ frontend unavailable:', error);
     return undefined;

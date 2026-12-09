@@ -11,6 +11,7 @@
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
+#include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/Function.h>
 #include <llvm/Support/CodeGen.h>
@@ -58,6 +59,14 @@ inline llvm::Function* intrinsicDeclaration(
     return llvm::Intrinsic::getDeclaration(m, id, overloads);
 #endif
 }
+
+/// ORC のリンク層。LLVM 19 で ObjectLinkingLayer から
+/// LinkGraphLinkingLayer へ名前が分かれたためここで吸収する。
+#if LLVM_VERSION_MAJOR >= 20
+using OrcLinkingLayer = llvm::orc::LinkGraphLinkingLayer;
+#else
+using OrcLinkingLayer = llvm::orc::ObjectLinkingLayer;
+#endif
 
 /// ポインタが捕捉される可能性があるか。
 /// LLVM 18 の CaptureTracking.h は StoreCaptures を省略できないため、

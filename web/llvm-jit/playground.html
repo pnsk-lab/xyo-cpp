@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>xyo-cpp Playground</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; min-height: 100%; background: #1e1f22; color: #e6e6e6;
+               font: 14px/1.5 system-ui, "Helvetica Neue", Arial, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  .eyebrow { color: #8ab4f8; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; margin: 0; }
+  .description { color: #9aa0a6; }
+  .panel { background: #2b2d31; border: 1px solid #000; border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
+  button { background: #3a3d42; border: 1px solid #55585e; color: #eee; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+  button:hover:not(:disabled) { background: #4a4e55; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=file] { color: #9aa0a6; }
+  #stage-wrap { position: relative; width: 480px; max-width: 100%; margin: 10px 0; }
+  #stage { width: 100%; background: #fff; border-radius: 4px; touch-action: none; display: block; }
+  #stage-fallback { position: absolute; inset: 0; width: 100%; pointer-events: none; }
+  #player-vars { color: #9aa0a6; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  .footnote { color: #6d7177; font-size: 12px; }
+  #ask-form { display: flex; gap: 8px; margin: 8px 0; }
+  #ask-form[hidden] { display: none; }
+  #ask-answer { flex: 1; background: #1e1f22; border: 1px solid #55585e; color: #eee; border-radius: 6px; padding: 6px 10px; }
+  code { background: #1e1f22; padding: 1px 5px; border-radius: 4px; }
+  a { color: #8ab4f8; }
+  pre.usage { background: #1e1f22; border: 1px solid #33353a; border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-size: 12.5px; }
+</style></head>
+<body><main>
+  <p class="eyebrow">xyo-cpp / playground</p>
+  <h1>xyo-cpp Playground</h1>
+  <p class="description">このページ自体が <code>@xyo-cpp/browser-llvm-jit</code>（vp pack で出力されたライブラリ）を import して動いています。WASM 化した LLVM でブラウザ内コンパイルし、xyo 本体の SDL renderer / WebGPU stage で実行します。</p>
+  <section class="panel">
+    <input id="project" type="file" accept=".sb3,application/zip">
+    <button id="play" type="button">緑旗で実行</button>
+    <button id="stop" type="button" disabled>停止</button>
+    <p id="player-status" role="status">SB3を選択してください。</p>
+    <div id="stage-wrap"><canvas id="stage" width="480" height="360" aria-label="Scratch stage" tabindex="0"></canvas></div>
+    <form id="ask-form" hidden>
+      <label id="ask-question" for="ask-answer"></label>
+      <input id="ask-answer" maxlength="4096" autocomplete="off" placeholder="回答を入力">
+      <button type="submit">答える</button>
+    </form>
+    <p id="player-frame" class="footnote">フレーム 0</p>
+    <pre id="player-vars" aria-label="Scratch variables"></pre>
+  </section>
+  <section class="panel">
+    <h2>モジュールとしての使い方</h2>
+    <pre class="usage">import { createXyoPlayer } from '@xyo-cpp/browser-llvm-jit';
+
+const player = createXyoPlayer({ canvas: document.querySelector('canvas') });
+await player.load(sb3bytes);   // ユーザー操作のハンドラ内で呼ぶ（音声解禁）
+await player.greenFlag();
+player.startLoop();            // 30fps の step ループ</pre>
+    <p class="footnote">cross-origin isolation（COOP/COEP）が必要です。<a href="./">プレイヤーページへ戻る</a></p>
+  </section>
+</main><script type="module" src="/src/playground.ts"></script></body>
+</html>

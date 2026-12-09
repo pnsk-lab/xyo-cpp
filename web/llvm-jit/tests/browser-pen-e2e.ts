@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import { strict as assert } from 'node:assert';
+import { existsSync } from 'node:fs';
 import { zipSync, strToU8 } from 'fflate';
 
 const blocks = {
@@ -15,7 +16,23 @@ const sb3 = zipSync({ 'project.json': strToU8(JSON.stringify({
       x: -30, y: 0, direction: 90, size: 100, visible: false, layerOrder: 1, rotationStyle: 'all around' },
   ], monitors: [], extensions: ['pen'], meta: { semver: '3.0.0' },
 })) });
-const app = Bun.spawn(['bun', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '53990', '--strictPort'], {
+
+async function stagePixel(page: import('playwright-core').Page, x: number, y: number): Promise<number[]> {
+  const shot = await page.locator('#stage').screenshot();
+  const dataUrl = 'data:image/png;base64,' + shot.toString('base64');
+  return page.evaluate(async ([src, px, py]) => {
+    const image = new Image();
+    image.src = src as string;
+    await image.decode();
+    const probe = document.createElement('canvas');
+    probe.width = image.width; probe.height = image.height;
+    const context = probe.getContext('2d')!;
+    context.drawImage(image, 0, 0);
+    return [...context.getImageData(Number(px), Number(py), 1, 1).data];
+  }, [dataUrl, x, y]);
+}
+
+const app = Bun.spawn(['node_modules/.bin/vp', 'dev', '--host', '127.0.0.1', '--port', '53990', '--strictPort'], {
   cwd: new URL('..', import.meta.url).pathname, stdout: 'pipe', stderr: 'pipe',
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -26,7 +43,7 @@ try {
     if (i === 99) throw Error('Vite did not start');
   }
   browser = await chromium.launch({
-    executablePath: '/usr/bin/google-chrome-stable', headless: true,
+    executablePath: existsSync('/usr/bin/google-chrome-stable') ? '/usr/bin/google-chrome-stable' : '/home/ubuntu/.local/bin/google-chrome', headless: true,
     args: ['--no-sandbox','--disable-dev-shm-usage'],
   });
   const page = await browser.newPage();
@@ -38,8 +55,7 @@ try {
   });
   await page.locator('#play').click();
   await page.waitForFunction(() => (document.querySelector('#player-frame')?.textContent ?? '').includes('フレーム 5'), {}, { timeout: 60000 });
-  const pixel = await page.locator('#stage').evaluate((canvas: HTMLCanvasElement) =>
-    [...canvas.getContext('2d')!.getImageData(240, 180, 1, 1).data]);
+  const pixel = await stagePixel(page, 240, 180);
   console.log('pen center pixel:', pixel);
   assert.ok(pixel[2]! >= 180 && pixel[0]! < 150, 'pen stroke not rendered');
   assert.deepEqual(errors, []);

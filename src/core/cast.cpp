@@ -284,7 +284,7 @@ Value toStringValue(Value v) {
 // (state 3), so checking it avoids an O(length) rescan on *every* compare.
 // Keep this separate from toNumber: arithmetic deliberately treats states
 // 2/3 as zero, whereas comparisons must fall back to case-folded text.
-static bool numericCompareOperand(Value v, double& n) {
+bool numericCompareOperand(Value v, double& n) {
     if (v.isNumber()) {
         n = v.asNumberUnchecked();
         return !std::isnan(n);

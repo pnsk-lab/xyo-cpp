@@ -6,7 +6,8 @@ if [ "$#" -gt 0 ]; then bin="$1"; else bin="build/xyo"; fi
 test -x "$bin"
 mkdir -p build
 work="$(mktemp -d "$PWD/build/gui-flags-smoke.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# 失敗時に検証ログを残す（CI では無出力の exit 1 だと原因を追えない）。
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then for f in "$work"/*.log; do [ -f "$f" ] && { echo "== $f"; tail -40 "$f"; }; done; fi; rm -rf "$work"' EXIT
 
 # Qt6 の無いビルドではランチャーがスタブなので、
 # フラグ永続化の検証はスキップする。
@@ -23,8 +24,12 @@ export SDL_RENDER_DRIVER=software
 export QT_QPA_PLATFORM=offscreen
 mkdir -p "$XDG_STATE_HOME"
 
-XYO_GUI_ACTIONS='settings,click:810:228,click:691:290,click:605:350,click:605:410,click:786:471,click:340:539,click:487:539' \
-XYO_GUI_EXIT_FRAMES=22 "$bin" gui examples >"$work/gui.log" 2>&1
+# 座標クリックはプラットフォームのフォントメトリクス/DPI でレイアウトが
+# 変わると別の要素を叩いて静かに検証失敗する（macOS CI で実際に発生）。
+# フラグ設定はセマンティックアクションで決定論的に行い、クリック経路の
+# 検証は座標に依存しない他の smoke に委ねる。
+XYO_GUI_ACTIONS='scale:4,fps:60,jit:eager,lazy:on,gpu:path,turbo:1' \
+XYO_GUI_EXIT_FRAMES=10 "$bin" gui examples >"$work/gui.log" 2>&1
 
 settings="$XDG_STATE_HOME/xyo/gui-settings.txt"
 test -f "$settings"

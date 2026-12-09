@@ -21,6 +21,9 @@
 #include "engine/thread.hpp"
 #include "jit/jit.hpp"
 #include "jit/mega_partial.hpp"
+#if defined(XYO_JIT)
+#include "mlir/frontend.hpp"
+#endif
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Verifier.h>
 #include "load/sb3.hpp"
@@ -6950,6 +6953,15 @@ void testMegaPartialSchedulerProcedureFusion() {
         ",\"increment\":" + block("data_changevariableby", nullptr,
             R"({"VALUE":[1,[4,"1"]]})",
             R"({"VARIABLE":["s","s"]})") + "}";
+#if defined(XYO_JIT)
+    // This test is specifically the legacy goto/partial symbol contract.
+    // MLIR has its own procedure ownership/inlining path, so force the
+    // legacy frontend only for this fixture instead of weakening the check.
+    xyo::mlir::setForceEnabled(0);
+    struct MlirRestore {
+        ~MlirRestore() { xyo::mlir::setForceEnabled(-1); }
+    } mlirRestore;
+#endif
     Runtime runtime;
     const auto loaded = loadSb3(runtime,
         "{\"targets\":[" + target("Stage", blocks, true) +
@@ -6972,8 +6984,9 @@ void testMegaPartialSchedulerProcedureFusion() {
     // partial pass promises to keep them callable.
     const char* gotoFlag = std::getenv("XYO_JIT_MEGA_DISPATCH");
     const bool gotoFusion = gotoFlag && gotoFlag[0] == '1';
-    check(compiled && (gotoFusion ? compiled->procedures.empty()
-                                  : !compiled->procedures.empty()),
+    check(compiled &&
+          (gotoFusion ? compiled->procedures.empty()
+                      : !compiled->procedures.empty()),
           gotoFusion
               ? "mega-goto consumes procedure symbols when both fusions are on"
               : "mega-partial preserves external procedure symbols for fallback");

@@ -9,6 +9,8 @@
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 
+#include "llvm_compat.hpp"
+
 #define UNW_LOCAL_ONLY
 #include <libunwind.h>
 #include <dlfcn.h>
@@ -125,7 +127,7 @@ private:
 };
 
 class OrcJitFdeLifecyclePlugin final
-    : public llvm::orc::LinkGraphLinkingLayer::Plugin {
+    : public xyo::llvmc::OrcLinkingLayer::Plugin {
 public:
     static std::shared_ptr<OrcJitFdeLifecyclePlugin> create() {
         void* lib = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_LOCAL);

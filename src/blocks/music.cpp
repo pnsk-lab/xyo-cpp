@@ -1,6 +1,7 @@
 // Scratch 3 music extension: timing and MIDI-backed sound via AudioAPI.
 // Audio rendering is optional; all block semantics work in headless mode.
 #include "core.hpp"
+#include "music_shared.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,9 +43,11 @@ constexpr std::array<int, 18> kDrums = {
     60, 54, 56, 76, 77, 81, 80, 37, 35
 };
 
-double numeric(const ArgValues& args, const char* name) {
-    const double value = cast::toNumber(args.get(name));
+double numericValue(double value) {
     return std::isfinite(value) ? value : 0.0;
+}
+double numeric(const ArgValues& args, const char* name) {
+    return numericValue(cast::toNumber(args.get(name)));
 }
 int wrapIndex(double number, int count) {
     const int index = static_cast<int>(std::round(
@@ -54,80 +57,124 @@ int wrapIndex(double number, int count) {
 int selectedInstrument(const Target& t) {
     return std::clamp(t.musicInstrument, 0, int(kPrograms.size()) - 1);
 }
-double beatSeconds(const ArgValues& args, Runtime& rt) {
+double beatSeconds(double beats, const Runtime& rt) {
     const Target* stage = rt.getTargetForStage();
     const double bpm = stage ? std::clamp(stage->tempo, 20.0, 500.0) : 60.0;
-    return 60.0 / bpm * std::clamp(numeric(args, "BEATS"), 0.0, 100.0);
+    return 60.0 / bpm * std::clamp(numericValue(beats), 0.0, 100.0);
 }
-void waitSeconds(BlockUtility& util, double seconds) {
+void waitSeconds(Runtime& rt, Thread* thread, double seconds) {
     // Reuse the same one-shot asynchronous wait queue as say-for-seconds.
     // No note is replayed on a scheduler resume, unlike an eager yield.
-    Runtime* rt = util.runtime();
     Runtime::WaitEntry wait;
-    wait.thread = util.thread;
-    wait.deadlineMs = rt->currentMSecs + seconds * 1000.0;
-    rt->enqueueWait(wait);
-    util.runtime()->transitionThread(*util.thread, STATUS_PROMISE_WAIT);
+    wait.thread = thread;
+    wait.deadlineMs = rt.currentMSecs + seconds * 1000.0;
+    rt.enqueueWait(wait);
+    rt.transitionThread(*thread, STATUS_PROMISE_WAIT);
 }
-Value playNote(const ArgValues& args, BlockUtility& util) {
-    const double seconds = beatSeconds(args, *util.runtime());
-    if (seconds <= 0) return Value::undefined();
-    const int note = int(std::round(std::clamp(numeric(args, "NOTE"), 0.0, 130.0)));
-    if (auto* audio = util.runtime()->audioEngine)
-        audio->playMusicNote(kPrograms[selectedInstrument(*util.target())],
-                             std::clamp(note, 0, 127), seconds,
-                             std::clamp(util.target()->volume, 0.0, 100.0) / 100.0,
-                             false);
-    waitSeconds(util, seconds);
-    return Value::undefined();
+} // namespace
+
+bool musicPlayNoteBegin(Runtime& rt, Target& target, Thread* thread,
+                        double noteValue, double beats) {
+    const double seconds = beatSeconds(beats, rt);
+    if (seconds <= 0) return false;
+    const int note = int(std::round(std::clamp(numericValue(noteValue), 0.0, 130.0)));
+    if (rt.audioEngine)
+        rt.audioEngine->playMusicNote(kPrograms[selectedInstrument(target)],
+                                      std::clamp(note, 0, 127), seconds,
+                                      std::clamp(target.volume, 0.0, 100.0) / 100.0,
+                                      false);
+    waitSeconds(rt, thread, seconds);
+    return true;
 }
-Value playDrum(const ArgValues& args, BlockUtility& util, bool midi) {
-    const double seconds = beatSeconds(args, *util.runtime());
+
+bool musicPlayDrumBegin(Runtime& rt, Target& target, Thread* thread,
+                        double drumValue, double beats, bool midi) {
+    const double seconds = beatSeconds(beats, rt);
     const int drumIndex = midi
         ? kMidiDrumToScratch[std::clamp(
-            int(std::round(numeric(args, "DRUM"))), 35, 81) - 35]
-        : wrapIndex(numeric(args, "DRUM"), int(kDrums.size()));
+            int(std::round(numericValue(drumValue))), 35, 81) - 35]
+        : wrapIndex(numericValue(drumValue), int(kDrums.size()));
     const int key = kDrums[drumIndex];
-    if (auto* audio = util.runtime()->audioEngine)
-        audio->playMusicNote(0, key, std::max(seconds, 0.02),
-                             std::clamp(util.target()->volume, 0.0, 100.0) / 100.0,
-                             true);
-    waitSeconds(util, seconds);
-    return Value::undefined();
+    if (rt.audioEngine)
+        rt.audioEngine->playMusicNote(0, key, std::max(seconds, 0.02),
+                                      std::clamp(target.volume, 0.0, 100.0) / 100.0,
+                                      true);
+    waitSeconds(rt, thread, seconds);
+    return true;
 }
-Value drum(const ArgValues& a, BlockUtility& u) { return playDrum(a,u,false); }
-Value midiDrum(const ArgValues& a, BlockUtility& u) { return playDrum(a,u,true); }
-Value rest(const ArgValues& a, BlockUtility& u) {
-    waitSeconds(u, beatSeconds(a, *u.runtime()));
-    return Value::undefined();
+
+bool musicRestBegin(Runtime& rt, Thread* thread, double beats) {
+    waitSeconds(rt, thread, beatSeconds(beats, rt));
+    return true;
 }
-Value instrument(const ArgValues& a, BlockUtility& u) {
-    u.target()->musicInstrument = wrapIndex(numeric(a, "INSTRUMENT"),
-                                            int(kPrograms.size()));
-    return Value::undefined();
+
+void musicSetInstrument(Target& target, double instrument) {
+    target.musicInstrument = wrapIndex(numericValue(instrument),
+                                       int(kPrograms.size()));
 }
-Value midiInstrument(const ArgValues& a, BlockUtility& u) {
-    const int gm = std::clamp(int(std::round(numeric(a,"INSTRUMENT"))),
+
+void musicMidiSetInstrument(Target& target, double instrument) {
+    const int gm = std::clamp(int(std::round(numericValue(instrument))),
                               1, 128) - 1;
-    u.target()->musicInstrument = kMidiInstrumentToScratch[gm] - 1;
+    target.musicInstrument = kMidiInstrumentToScratch[gm] - 1;
+}
+
+void musicSetTempo(Runtime& rt, double tempo) {
+    if (Target* stage = rt.getTargetForStage())
+        stage->tempo = std::clamp(numericValue(tempo), 20.0, 500.0);
+}
+
+void musicChangeTempo(Runtime& rt, double delta) {
+    if (Target* stage = rt.getTargetForStage())
+        stage->tempo = std::clamp(stage->tempo + numericValue(delta), 20.0, 500.0);
+}
+
+double musicGetTempo(const Runtime& rt) {
+    const Target* stage = rt.getTargetForStage();
+    return stage ? stage->tempo : 60.0;
+}
+
+namespace {
+Value playNote(const ArgValues& args, BlockUtility& util) {
+    musicPlayNoteBegin(*util.runtime(), *util.target(), util.thread,
+                       numeric(args, "NOTE"), numeric(args, "BEATS"));
     return Value::undefined();
 }
-Value setTempo(const ArgValues& a, BlockUtility& u) {
-    if (Target* stage = u.runtime()->getTargetForStage())
-        stage->tempo = std::clamp(numeric(a,"TEMPO"), 20.0, 500.0);
+Value drum(const ArgValues& args, BlockUtility& util) {
+    musicPlayDrumBegin(*util.runtime(), *util.target(), util.thread,
+                       numeric(args, "DRUM"), numeric(args, "BEATS"), false);
     return Value::undefined();
 }
-Value changeTempo(const ArgValues& a, BlockUtility& u) {
-    if (Target* stage = u.runtime()->getTargetForStage())
-        stage->tempo = std::clamp(stage->tempo + numeric(a,"TEMPO"), 20.0, 500.0);
+Value midiDrum(const ArgValues& args, BlockUtility& util) {
+    musicPlayDrumBegin(*util.runtime(), *util.target(), util.thread,
+                       numeric(args, "DRUM"), numeric(args, "BEATS"), true);
     return Value::undefined();
 }
-Value getTempo(const ArgValues&, BlockUtility& u) {
-    const Target* stage = u.runtime()->getTargetForStage();
-    return Value::num(stage ? stage->tempo : 60.0);
+Value rest(const ArgValues& args, BlockUtility& util) {
+    musicRestBegin(*util.runtime(), util.thread, numeric(args, "BEATS"));
+    return Value::undefined();
 }
-Value menu(const ArgValues& a, BlockUtility&) {
-    return a.vals.empty() ? Value::undefined() : a.vals.begin()->second;
+Value instrument(const ArgValues& args, BlockUtility& util) {
+    musicSetInstrument(*util.target(), numeric(args, "INSTRUMENT"));
+    return Value::undefined();
+}
+Value midiInstrument(const ArgValues& args, BlockUtility& util) {
+    musicMidiSetInstrument(*util.target(), numeric(args, "INSTRUMENT"));
+    return Value::undefined();
+}
+Value setTempo(const ArgValues& args, BlockUtility& util) {
+    musicSetTempo(*util.runtime(), numeric(args, "TEMPO"));
+    return Value::undefined();
+}
+Value changeTempo(const ArgValues& args, BlockUtility& util) {
+    musicChangeTempo(*util.runtime(), numeric(args, "TEMPO"));
+    return Value::undefined();
+}
+Value getTempo(const ArgValues&, BlockUtility& util) {
+    return Value::num(musicGetTempo(*util.runtime()));
+}
+Value menu(const ArgValues& args, BlockUtility&) {
+    return args.vals.empty() ? Value::undefined() : args.vals.begin()->second;
 }
 } // namespace
 

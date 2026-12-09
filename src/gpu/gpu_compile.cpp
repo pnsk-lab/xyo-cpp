@@ -97,6 +97,12 @@ struct Compiler {
     // f32 丸めが起きたソースリテラル PUSH の instruction index —
     // analyzeRecurrence へ渡して厳密整数扱いを止める
     std::vector<uint32_t> roundedPushes;
+    // Scratch comparison operands may read these variables directly. They
+    // are admitted only when runtime induction/global guards prove exact
+    // small-integer values; arithmetic rounding can therefore not flip a
+    // conditional branch.
+    std::unordered_set<std::string> cmpVarIds;
+    std::unordered_set<std::string> exactIntVars;
 
     // レコード推定数（maxPerLane の算出用）
     uint32_t estRecords = 0;
@@ -270,6 +276,32 @@ struct Compiler {
         return true;
     }
 
+    // Comparisons decide Scratch control flow. Accept only operands whose
+    // f32 value is statically or dynamically proven to be the same exact
+    // small integer as the double value; compound arithmetic is not enough
+    // because intermediate rounding can flip the branch.
+    bool exactCompareInput(const Block* parent, const char* name) {
+        const BlockInput* in = parent->inputs.find(name);
+        if (!in) return true;   // Scratch treats a missing input as zero.
+        const Block* src = blockOf(in);
+        if (!src) src = shadowOf(in);
+        if (!src) return true;
+        if (literalOpcode(src->opcode) && src->opcode != "colour_picker" &&
+            src->fields.size() == 1) {
+            const double d = cast::toNumber(src->fields.begin()->second.value);
+            return std::isfinite(d) && d == std::floor(d) &&
+                   d >= -16777216.0 && d <= 16777216.0 &&
+                   double(float(d)) == d;
+        }
+        if (src->opcode == "data_variable") {
+            const BlockField* f = fieldOf(src, "VARIABLE");
+            if (!f || f->id.empty()) return false;
+            cmpVarIds.insert(f->id);
+            return true;
+        }
+        return false;
+    }
+
     bool compileExpr(const Block* b) {
         if (!b) { emitF(OP_PUSH, 0.0f); return true; }
         if (++depth > 256) { --depth; fail("expr depth limit"); return false; }
@@ -326,6 +358,10 @@ struct Compiler {
             if (op == e.name) {
                 const char* a = e.cmp ? "OPERAND1" : "NUM1";
                 const char* b2 = e.cmp ? "OPERAND2" : "NUM2";
+                if (e.cmp && (!exactCompareInput(b, a) || !exactCompareInput(b, b2))) {
+                    fail("comparison requires exact small-integer operands");
+                    return false;
+                }
                 if (!compileInput(b, a) || !compileInput(b, b2))
                     return false;
                 emit(e.op);
@@ -1010,6 +1046,25 @@ bool finalize(Compiler& c, std::string* why) {
         pre.insert(pre.end(), p.code.begin(), p.code.end());
         p.code.swap(pre);
     }
+    for (const std::string& id : c.cmpVarIds) {
+        if (c.exactIntVars.count(id)) continue;
+        if (!c.written.count(id)) {
+            if (!c.globals.count(id)) {
+                if (why) *why = "comparison variable not resolved";
+                return false;
+            }
+            continue;
+        }
+        auto sit = c.slots.find(id);
+        bool proven = false;
+        if (sit != c.slots.end())
+            for (const InductionVar& iv : p.induction)
+                if (iv.slot == sit->second) { proven = true; break; }
+        if (!proven) {
+            if (why) *why = "comparison variable lacks exact integer proof";
+            return false;
+        }
+    }
     p.endMustDown = false;   // lanes>0 は常に penUp 開始
     p.endAttrMask = 0;
     return true;
@@ -1103,6 +1158,7 @@ std::optional<ParallelLoop> compileParallelLoop(Blocks* blocks,
         c.emitF(OP_PUSH, 1.0f);
         c.emit(OP_ADD, 0);
         c.emitVarStore(f->id, f);
+        c.exactIntVars.insert(f->id);
     }
     if (!bodyHead.empty())
         c.compileChain(bodyHead);

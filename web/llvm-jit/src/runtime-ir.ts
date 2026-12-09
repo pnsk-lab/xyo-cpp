@@ -23,6 +23,16 @@ export interface RuntimeIR {
   slots: RuntimeSlot[];
   hat: string;
   target: number;
+  /** Exported entry function for C++ jitEmitScript output. */
+  entry?: string;
+  /** True when entry has xyo's switched-resume LLVM coroutine companions. */
+  coroutine?: boolean;
+  /** True when xyo's MLIR-style frontend generated the LLVM IR. */
+  mlirFrontend?: boolean;
+  /** True when Mega goto fusion consumed the script's procedure symbols. */
+  megaGotoFused?: boolean;
+  /** Number of call sites inlined by bounded Mega partial fusion. */
+  megaPartialInlined?: number;
   /** This is a limited compatibility lowering, not xyo's C++ jitEmitScript. */
   source: 'typescript-restricted' | 'cpp-jit-emit';
 }

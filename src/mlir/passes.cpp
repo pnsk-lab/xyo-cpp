@@ -5,7 +5,7 @@
 // でのみコンパイルする。
 #include "ir.hpp"
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +36,7 @@ int32_t xyo_gt(uint64_t, uint64_t);
 int32_t xyo_eq(uint64_t, uint64_t);
 int32_t xyo_truthy(uint64_t);
 double xyo_to_num(uint64_t);
+int32_t xyo_int_exact_ok(uint64_t, int32_t);
 uint64_t xyo_num(double);
 double xyo_round(double);
 uint64_t xyo_join(uint64_t, uint64_t);
@@ -178,23 +179,8 @@ struct Folder {
                 }
             }
             if (have) {
-                // lowerer と同じく to_num 基準: 数値化できる文字列
-                // ("0" 等) も正確な整数なら昇格対象になる。
-                const double d =
-                    xyo::Value{bits}.isNumber()
-                        ? xyo::Value{bits}.asNumberUnchecked()
-                        : xyo_to_num(bits);
-                uint64_t dbits = 0;
-                std::memcpy(&dbits, &d, sizeof(dbits));
-                static constexpr double kBound = 1048576.0;  // 2^20
                 const bool nonNeg = op->attrInt("nonneg", 0) != 0;
-                const bool notNegZero =
-                    dbits != 0x8000000000000000ULL;
-                const bool inRange =
-                    nonNeg ? (d >= 0.0 && d <= kBound)
-                           : (std::fabs(d) <= kBound);
-                const bool isInt = std::trunc(d) == d;
-                const bool ok = d == d && notNegZero && inRange && isInt;
+                const bool ok = xyo_int_exact_ok(bits, nonNeg ? 1 : 0) != 0;
                 // boolean 定数（raw 0/1）。int_exact_ok の結果は常に
                 // and/if の i1 経路に載るので !xyo.value ボックスには
                 // しない（lowerer の bool 正規化が i1 化する）。
@@ -682,9 +668,14 @@ struct Promoter {
         return it == kinds_.end() ? 'b' : it->second;
     }
     static bool dOnlyEnabled() {
+        // f64 影は演算結果が NaN になった時点で Scratch キャスト仕様の
+        // 0 へ heal するが、変数スロットには canonical NaN を残す必要が
+        // ある。したがって bits を持たない d-only 運搬は NaN 到達可能性を
+        // 別途証明しない限り表現を失う。整数ループは i 運搬が使えるため、
+        // 既定では正確な (bits,f64) ペアへ倒す（実験用だけ opt-in）。
         static const bool on = [] {
             const char* e = std::getenv("XYO_MLIR_DONLY");
-            return !(e && e[0] == '0');
+            return e && e[0] == '1';
         }();
         return on;
     }
@@ -1473,16 +1464,10 @@ struct Promoter {
         if (n == "xyo.const") {
             uint64_t bits = 0;
             if (!constBits(op, &bits)) return false;
-            if (isNumericBits(bits)) return true;
-            // 正準形の整数文字列（s:"1" 等）も可。Scratch の数値
-            // リテラル shadow は生文字列のまま const になるため、
-            // `change i by 1` の典型形がここで落ちていた。
-            // intLiteralBits が toString での往復を保証しているため、
-            // i32 経由で数値化して格納しても観測可能な表現は変わらない
-            // （格納側は const なら rawBits、読みは to_int で同一）。
-            // 非正準形（" 1"・"1.0"・""）は従来どおり不可。
-            int64_t dummy = 0;
-            return intLiteralBits(bits, &dummy);
+            // 整数輸送は store を数値 bits へ変える。正準形の整数文字列
+            // （s:"1"）は数値として読めても storage type が違うので、
+            // set/copy でそのまま残る限り数値 Value 確定とはみなせない。
+            return isNumericBits(bits);
         }
         if (n == "xyo.const.f64") return true;
         if (n == "xyo.getvar") {
@@ -1495,19 +1480,18 @@ struct Promoter {
             (n.size() > 2 && n.compare(n.size() - 2, 2, ".i") == 0 &&
              n != "xyo.list.item.i" && n != "xyo.list.itemnum.i"))
             return true;
-        // 四則・mod・round・from_num・from_bool は常に数値を返す。
+        // 四則・mod・round・from_num 等はオペランドの storage type に
+        // 関係なく必ず数値 Value を返す。整数性と範囲は直前の
+        // evalIntValue が証明済みなので、ここでオペランドへ raw bits の
+        // 数値性まで要求すると `change i by "1"` のような正しい形まで
+        // 落ちる。逆に boolval/num_ok は boolean Value なので数値とは
+        // みなさない。
         if (n == "xyo.add" || n == "xyo.sub" || n == "xyo.mul" ||
             n == "xyo.div" || n == "xyo.mod" || n == "xyo.round" ||
-            n == "xyo.from_num" || n == "xyo.boolval" ||
-            n == "xyo.mathop" || n == "xyo.list.len" ||
-            n == "xyo.list.itemnum" || n == "xyo.strlen" ||
-            n == "xyo.num_ok") {
-            for (const Value& u : op->operands)
-                if (u.type == Type::value() &&
-                    !exactIntOperand(u, iv, depth + 1))
-                    return false;
+            n == "xyo.from_num" || n == "xyo.mathop" ||
+            n == "xyo.list.len" || n == "xyo.list.itemnum" ||
+            n == "xyo.strlen")
             return true;
-        }
         // select/if の両分岐が数値確定なら数値。
         if (n == "xyo.select" && op->operands.size() == 3)
             return exactIntOperand(op->operands[1], iv, depth + 1) &&
@@ -1966,8 +1950,20 @@ struct Promoter {
             return false;
         }
         std::unordered_set<std::string> active;
-        for (auto& [id, c] : cands)
-            if (m.intEligibleVars.count(id)) active.insert(id);
+        for (auto& [id, c] : cands) {
+            // 整数値だけでなく storage type も数値と証明できる変数だけを
+            // i32/i64 輸送する。intEligibleVars は canonical integer string
+            // を整数値として許すが、そのままでは set/copy の文字列型を
+            // 数値へ変えてしまうため、numericVars との交差を使う。
+            // ボックス版（relaxClean）は入口ガード int_exact_ok・反復内
+            // inrange・0-trip での元 bits 書き戻しが型を実行時に守り、
+            // ループ内の書き込みが整数式かは後段の badWrite 検査が見る。
+            // ループ外に非数値書き込みがある変数こそ救う設計なので、
+            // プロジェクト全体の numericVars は要求しない。
+            if (!m.intEligibleVars.count(id)) continue;
+            if (!relaxClean && !m.numericVars.count(id)) continue;
+            active.insert(id);
+        }
         if (active.empty()) {
             intTrace("no eligible cands (%s)", std::string());
             return false;
@@ -2657,6 +2653,30 @@ struct Promoter {
                 if (badWrite) {
                     intTrace("box: non-literal write in body: %s", id);
                     active.erase(id);
+                    continue;
+                }
+                // 非整数になり得る書き込みが他スクリプト（他スレッド）に
+                // あると、反復末の yield の間に文字列や小数を書き込まれ得る。
+                // reload は to_int で丸めるだけなので、書かれた値が整数で
+                // ないと黙って切り捨てられる（interp では小数のまま
+                // 計算が進む）。同一スクリプトの書き込みは逐次なので
+                // ループと交錯せず、入口ガードと 0-trip 書き戻しが型を
+                // 守れる。そこで非整数書き込みがこのスクリプト以外に
+                // ある変数は整数化しない（module はスクリプト単位なので
+                // frontend がブロックレベルで集計したルート集合を見る）。
+                // 多重起動し得るハットでは同一スクリプトの書き込みも
+                // 交錯し得るため、単一起動のときだけ許す。
+                {
+                    auto wr = m.intNonLiteralWriteRoots.find(id);
+                    if (wr != m.intNonLiteralWriteRoots.end() &&
+                        !wr->second.empty()) {
+                        const bool onlyOwn = wr->second.size() == 1 &&
+                            wr->second.count(m.scriptRootId) != 0;
+                        if (!onlyOwn || !m.singleSpawn) {
+                            intTrace("box: cross-thread write: %s", id);
+                            active.erase(id);
+                        }
+                    }
                 }
                 continue;
             }
@@ -5568,9 +5588,10 @@ struct Promoter {
         const Value countOperand =
             loop->operands.empty() ? Value{} : loop->operands[0];
         const bool directInt = (resOp == loop);
-        if (loop->name == "xyo.repeat" && countOperand.op) {
-            // 反復回数が整数運搬の SSA（i32）になっていることがある。
-            // to_num は Value を取るので、その場合は先に box する。
+        if (loop->name == "xyo.repeat" && countOperand.valid()) {
+            // 反復回数が整数運搬の SSA（i32）や外側ループの block 引数に
+            // なっていることがある。block 引数でも書き戻しは必要なので、
+            // producer op がある場合だけでなく valid な値なら commit する。
             std::vector<Op*> commit;
             Value countBits = bitsOf(countOperand, parent, commit);
             Op* num = m.create("xyo.to_num", {countBits}, {Type::f64()});
@@ -7029,4 +7050,4 @@ void runStandardPipeline(Module& m, PassStats* stats) {
 
 } // namespace xyo::mlir
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

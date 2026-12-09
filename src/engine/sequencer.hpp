@@ -34,6 +34,10 @@ public:
 
     Runtime& runtime;
     Timer timer;
+    /// Opt-in deterministic replacement for the scheduler's wall-clock work
+    /// budget (XYO_SCHED_WORK_PASSES). Zero keeps production real-time mode.
+    uint32_t deterministicWorkPassLimit = 0;
+    double deterministicWorkNowMs = 0.0;
     // Incremented at every tick and after actual Scratch thread progress.
     // This avoids per-variable write barriers, and intentionally over-wakes
     // waiters when an unrelated script runs.

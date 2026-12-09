@@ -50,7 +50,7 @@ export class LLVMPipeline {
     const checkCurrent = () => {
       if (generation !== this.generation) throw new PipelineError('Compilation superseded or stopped', 'cancelled', diagnostics);
     };
-    if (typeof options.ir !== 'string' || !isDenseArray(options.exports) || !options.exports.every(name => typeof name === 'string' && name.length > 0 && !name.startsWith('-') && !name.includes('\0'))) {
+    if (typeof options.ir !== 'string' || !isDenseArray(options.exports) || !options.exports.every(name => typeof name === 'string' && name.length > 0 && !name.startsWith('-') && !/\s/.test(name))) {
       throw new PipelineError('Invalid IR or export names', 'llc', diagnostics);
     }
     const side = options.sideModule === true;
@@ -80,7 +80,11 @@ export class LLVMPipeline {
     const objectBytes = object.files.find(file => file.path === 'output.o')?.data;
     if (!(objectBytes instanceof Uint8Array)) throw new PipelineError('llc did not produce output.o', 'llc', diagnostics);
     checkCurrent();
-    const linked = await run('linker', { tool: 'wasm-ld', args: ['-flavor', 'wasm', ...(side ? ['--shared', '--allow-undefined'] : ['--no-entry', '--stack-first', '-z', 'stack-size=65536', '--initial-memory=131072']), ...(options.exportMemory ? ['--export-memory'] : []), ...exports.map(name => `--export=${name}`), 'input.o', '-o', 'output.wasm'], inputs: [{ path: 'input.o', data: objectBytes }], outputs: ['output.wasm'] });
+    // Large Scratch scripts can legitimately reference thousands of slot
+    // globals. Passing every --export as a separate wasm argv entry overflows
+    // the wasm32 lld process, so use lld's response-file expansion instead.
+    const linkerArgs = [...(side ? ['--shared', '--allow-undefined'] : ['--no-entry', '--stack-first', '-z', 'stack-size=65536', '--initial-memory=131072']), ...(options.exportMemory ? ['--export-memory'] : []), ...exports.map(name => `--export=${name}`), 'input.o', '-o', 'output.wasm'];
+    const linked = await run('linker', { tool: 'wasm-ld', args: ['-flavor', 'wasm', '@link.rsp'], inputs: [{ path: 'input.o', data: objectBytes }, { path: 'link.rsp', data: new TextEncoder().encode(linkerArgs.join('\n')) }], outputs: ['output.wasm'] });
     const linkedBytes = linked.files.find(file => file.path === 'output.wasm')?.data;
     // Copy into a fresh ArrayBuffer-backed view: some DOM lib typings only
     // accept ArrayBuffer-backed BufferSource for validate/compile.

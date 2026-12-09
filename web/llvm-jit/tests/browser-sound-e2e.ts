@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import { strict as assert } from 'node:assert';
+import { existsSync } from 'node:fs';
 import { zipSync, strToU8 } from 'fflate';
 
 function tone(): Uint8Array {
@@ -39,7 +40,7 @@ const sb3 = zipSync({
   })),
   'tone.wav': tone(),
 });
-const app = Bun.spawn(['bun', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '53989', '--strictPort'], {
+const app = Bun.spawn(['node_modules/.bin/vp', 'dev', '--host', '127.0.0.1', '--port', '53989', '--strictPort'], {
   cwd: new URL('..', import.meta.url).pathname, stdout: 'pipe', stderr: 'pipe',
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -50,7 +51,7 @@ try {
     if (i === 99) throw Error('Vite did not start');
   }
   browser = await chromium.launch({
-    executablePath: '/usr/bin/google-chrome-stable', headless: true,
+    executablePath: existsSync('/usr/bin/google-chrome-stable') ? '/usr/bin/google-chrome-stable' : '/home/ubuntu/.local/bin/google-chrome', headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'],
   });
   const page = await browser.newPage();

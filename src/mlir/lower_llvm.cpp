@@ -5,7 +5,7 @@
 // 既存コード生成と同一の関数に委譲される。
 #include "lower_llvm.hpp"
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <cmath>
 #include <cstdio>
@@ -24,6 +24,7 @@
 #include "../core/cast.hpp"
 #include "../core/sstr.hpp"
 #include "../core/value.hpp"
+#include "../jit/aot_emit.hpp"
 #include "../jit/jit.hpp"
 #include "../model/blocks.hpp"  // utf8ToU16
 #include "../model/variable.hpp"
@@ -68,6 +69,7 @@ struct Shared {
     const std::unordered_set<std::string>* numericVars = nullptr;
     /// xyo.call の呼び先効果解析用（lowerToLLVM が設定）。
     const Module* module = nullptr;
+    AotEmit* aot = nullptr;
     std::map<std::string, uint32_t> slotIndex;
     std::vector<Slot> slotDefs;
     std::map<std::string, llvm::Constant*> globals;
@@ -295,6 +297,48 @@ struct Lowerer {
         gv->setAlignment(llvm::Align(2));
         shared.globals[key] = gv;
         return gv;
+    }
+
+    /// ホストポインタ定数。AOT/browser side module では既存 codegen と
+    /// 同じくモジュール内 slot load に置き換える（生成オブジェクトを
+    /// 別インスタンスへロードしても compiler 側アドレスを参照しない）。
+    LValue* slotPtrAt(AotSlotKind kind, const std::string& key,
+                      const void* host, IRBuilder<>& bb) {
+        if (!shared.aot)
+            return llvm::ConstantExpr::getIntToPtr(
+                llvm::ConstantInt::get(i64(), reinterpret_cast<uintptr_t>(host)),
+                ptr());
+        if (shared.aot->packedSlots) {
+            const uint32_t index = shared.aot->slotIndex(kind, key);
+            auto* arrayTy = llvm::ArrayType::get(ptr(), 0);
+            auto* storage = mod.getNamedGlobal("xyo_aot_slots");
+            if (!storage)
+                storage = new llvm::GlobalVariable(
+                    mod, arrayTy, false, llvm::GlobalValue::ExternalLinkage,
+                    nullptr, "xyo_aot_slots");
+            LValue* location = bb.CreateConstGEP2_32(arrayTy, storage, 0, index);
+            return bb.CreateLoad(ptr(), location);
+        }
+        const std::string& gn = shared.aot->slot(kind, key);
+        llvm::GlobalVariable* g = mod.getGlobalVariable(gn);
+        if (!g)
+            g = new llvm::GlobalVariable(
+                mod, ptr(), false, llvm::GlobalValue::ExternalLinkage,
+                llvm::ConstantPointerNull::get(ptr()), gn);
+        return bb.CreateLoad(ptr(), g);
+    }
+    LValue* slotPtr(AotSlotKind kind, const std::string& key,
+                    const void* host) {
+        return slotPtrAt(kind, key, host, b);
+    }
+    std::string bcKey(const std::string& blockId) const {
+        std::string key = std::to_string(shared.aot ? shared.aot->targetIndex : 0);
+        key.push_back('');
+        key += blockId;
+        return key;
+    }
+    LValue* blockCachedPtr(const void* host, const std::string& blockId) {
+        return slotPtr(AotSlotKind::BlockCached, bcKey(blockId), host);
     }
 
     LValue* mapValue(const Value& v, LValue* lv) {
@@ -678,8 +722,11 @@ struct Lowerer {
             const int a0 = evalFacts(o.operands[0]);
             const int c0 = evalFacts(o.operands[1]);
             int r = 0;
-            if (((a0 & 1) && (c0 & 2)) || ((a0 & 2) && (c0 & 1)))
-                r = ((a0 & 2) && (c0 & 2)) ? 3 : 1;
+            // 片側が finite なら反対側は ±inf でも NaN にはならない。
+            // 両側 finite でも overflow で inf になり得るため finite は
+            // 伝播しない（non-NaN のみ）。両側が finite 不明なら
+            // inf + -inf で NaN になり得る。
+            if ((a0 & 2) || (c0 & 2)) r = 1;
             if (std::getenv("XYO_MLIR_NUMDBG"))
                 std::fprintf(stderr,
                              "[numfacts-eval] %s l=%s:%d r=%s:%d -> %d\n",
@@ -693,8 +740,11 @@ struct Lowerer {
             return r;
         }
         if (n == "xyo.mul.f") {
+            // finite 同士でも overflow で inf になり得る。NaN にはならない
+            // が finite は伝播しない。片側でも inf なら 0*inf で NaN が
+            // あり得るので non-NaN も保証しない。
             return (evalFacts(o.operands[0]) & 2) &&
-                   (evalFacts(o.operands[1]) & 2) ? 3 : 0;
+                   (evalFacts(o.operands[1]) & 2) ? 1 : 0;
         }
         if (n == "xyo.div.f" || n == "xyo.mod.f") {
             const int a0 = evalFacts(o.operands[0]);
@@ -702,12 +752,18 @@ struct Lowerer {
             if ((a0 & 2) && (c0 & 2)) {
                 double cc = 0.0;
                 if (constF64Of(o.operands[1], &cc) && cc != 0.0)
-                    return n == "xyo.div.f" ? 3 : 1;
+                    // finite/zero以外の finite 除算でも overflow で inf に
+                    // なり得る。div は non-NaN まで。mod は finite 結果。
+                    return n == "xyo.div.f" ? 1 : 3;
             }
             return 0;
         }
-        if (n == "xyo.round.f" || n == "xyo.mathop.f")
+        if (n == "xyo.round.f")
             return evalFacts(o.operands[0]);
+        // mathop は関数種別ごとに定義域が違う（sqrt/log 等）。ここでは
+        // 属性を見ていないので NaN/finite を伝播しない。
+        if (n == "xyo.mathop.f")
+            return 0;
         if (n == "xyo.select" && o.operands.size() >= 3)
             return evalFacts(o.operands[1]) & evalFacts(o.operands[2]);
         if (n == "xyo.if") {
@@ -1248,12 +1304,9 @@ static bool guaranteedNumericBits(const Value& v) {
                    static_cast<uint64_t>(kNumBitsLimit);
         return false;
     }
-    // 数値証明済みリストの読みは必ず素の double ビット。
-    if ((n == "xyo.list.item" || n == "xyo.list.item.i") &&
-        !v.op->operands.empty() && v.op->operands[0].op &&
-        v.op->operands[0].op->name == "xyo.list.ptr" &&
-        v.op->operands[0].op->attrInt("numeric") != 0)
-        return true;
+    // A static numeric-list inference is not a runtime type proof. The
+    // host or another execution path can install nonnumeric Values through
+    // SList's public API, so list reads never guarantee numeric bits here.
     return false;
 }
 
@@ -1739,28 +1792,11 @@ LValue* Lowerer::numberShadow(const Value& v) {
             return d;
         }
     }
-    // 数値リスト（numeric=1 — 全書き込みが数値と証明済み）の
-    // list.item/.i 読みは要素が必ず素の double。タグ検査の分岐を出さず
-    // bitcast + NaN 治療だけにする（bubble/quicksort 系で比較ごとの
-    // fast/slow 分岐 1 個を消す）。item.num 相当の意味論 — 要素が
-    // 文字列などの場合は numeric 証明が成立していないため起きない。
-    // （書き込み証明をすり抜けた文字列は bitcast でゴミ double を読む
-    // が、item.num 自体が同じ挙動なので差分は無い。）
-    if (v.op && (v.op->name == "xyo.list.item" ||
-                 v.op->name == "xyo.list.item.i") &&
-        !v.op->operands.empty() && v.op->operands[0].op &&
-        v.op->operands[0].op->name == "xyo.list.ptr" &&
-        v.op->operands[0].op->attrInt("numeric") != 0) {
-        LValue* bits = value(v);
-        if (bits && bits->getType() == i64()) {
-            LValue* f = b.CreateBitCast(bits, f64());
-            LValue* nonNan = b.CreateSelect(
-                b.CreateFCmpUNO(f, f),
-                llvm::ConstantFP::get(f64(), 0.0), f);
-            numShadow_[key] = NumShadowEntry{nonNan, b.GetInsertBlock()};
-            return nonNan;
-        }
-    }
+    // Static numeric-list inference is only a hint for choosing the
+    // item.num lowering. It is not proof of the runtime element type:
+    // hosts, monitors, editor code and uncompiled/interpreter actors may
+    // install strings or NaN through the ordinary SList API. Always keep
+    // the dynamic numeric conversion below.
     // 常に数値と証明できた変数でもタグ検査は省けない。numericVars の
     // 証明は「プロジェクト内の全書き込みが数値を生成する」だけで、
     // 実行の合間にホスト（テスト/モニタ/未コンパイル経路）から直接
@@ -2126,8 +2162,14 @@ void Lowerer::emitMatPowTry(Op& op) {
         error = "matpow: bad post/writ size";
         return;
     }
-    llvm::AllocaInst* postArr = entryAlloca(i32(), "mp.post", uint32_t(kv));
-    llvm::AllocaInst* writArr = entryAlloca(i8(), "mp.writ", uint32_t(kv));
+    // post/writ/diff は mat と同じくコンパイル時定数。隣接する小さな
+    // 定数 store のマージに生成コードの正しさを依存させないよう、
+    // 定数グローバルとして emit する。
+    llvm::ArrayType* postTy = llvm::ArrayType::get(i32(), uint64_t(kv));
+    llvm::ArrayType* writTy = llvm::ArrayType::get(i8(), uint64_t(kv));
+    std::vector<llvm::Constant*> postVals, writVals;
+    postVals.reserve(size_t(kv));
+    writVals.reserve(size_t(kv));
     for (int64_t i = 0; i < kv; ++i) {
         uint32_t pv = 0;
         for (int h = 0; h < 8; ++h) {
@@ -2135,39 +2177,45 @@ void Lowerer::emitMatPowTry(Op& op) {
             if (dg < 0) { error = "matpow: bad post hex"; return; }
             pv = (pv << 4) | uint32_t(dg);
         }
-        b.CreateStore(llvm::ConstantInt::get(i32(), pv),
-                      b.CreateGEP(i32(), postArr,
-                                  llvm::ConstantInt::get(i64(), uint64_t(i))));
-        b.CreateStore(
-            llvm::ConstantInt::get(b.getInt8Ty(),
-                                   writRaw[size_t(i)] == '1' ? 1 : 0),
-            b.CreateGEP(i8(), writArr,
-                        llvm::ConstantInt::get(i64(), uint64_t(i))));
+        postVals.push_back(llvm::ConstantInt::get(i32(), pv));
+        writVals.push_back(llvm::ConstantInt::get(
+            b.getInt8Ty(), writRaw[size_t(i)] == '1' ? 1 : 0));
     }
+    auto* postArr = new llvm::GlobalVariable(
+        mod, postTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(postTy, postVals), ".xyo.matpowpost");
+    auto* writArr = new llvm::GlobalVariable(
+        mod, writTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(writTy, writVals), ".xyo.matpowwrit");
 
     // 条件付きループ（repeat until / while）の差分行 L-R（int64 x dim）
-    llvm::AllocaInst* diffArr = nullptr;
+    llvm::Value* diffPtr = llvm::ConstantPointerNull::get(
+        llvm::cast<llvm::PointerType>(ptr()));
     if (condKind != 0) {
         const std::string diffHex(op.attrStr("diff"));
         if (int64_t(diffHex.size()) != dim * 16) {
             error = "matpow: bad diff attr";
             return;
         }
-        diffArr = entryAlloca(i64(), "mp.diff", uint32_t(dim));
+        llvm::ArrayType* diffTy = llvm::ArrayType::get(i64(), uint64_t(dim));
+        std::vector<llvm::Constant*> diffVals;
+        diffVals.reserve(size_t(dim));
         for (int64_t i = 0; i < dim; ++i) {
             uint64_t dv = 0;
             if (!parseHex64(diffHex, size_t(i), &dv)) {
                 error = "matpow: bad diff hex";
                 return;
             }
-            b.CreateStore(llvm::ConstantInt::get(i64(), dv),
-                          b.CreateGEP(i64(), diffArr,
-                                      llvm::ConstantInt::get(i64(),
-                                                             uint64_t(i))));
+            diffVals.push_back(llvm::ConstantInt::get(i64(), dv));
         }
+        auto* diffGlobal = new llvm::GlobalVariable(
+            mod, diffTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantArray::get(diffTy, diffVals), ".xyo.matpowdiff");
+        diffPtr = b.CreatePointerCast(diffGlobal, ptr());
     }
 
     llvm::AllocaInst* varsArr = entryAlloca(ptr(), "mp.vars", uint32_t(kv));
+    llvm::AllocaInst* valuesArr = entryAlloca(i64(), "mp.values", uint32_t(kv));
     llvm::AllocaInst* outArr = entryAlloca(f64(), "mp.out", uint32_t(kv));
     std::vector<LValue*> varPtrs;
     varPtrs.reserve(size_t(kv));
@@ -2178,7 +2226,14 @@ void Lowerer::emitMatPowTry(Op& op) {
         LValue* vp = b.CreateConstGEP1_32(
             i8(), var, uint32_t(offsetof(Variable, value)));
         varPtrs.push_back(vp);
-        b.CreateStore(vp, b.CreateGEP(
+        // xyo_matpow is read-only on failure, but LLVM cannot know that
+        // contract when the real Variable::value address escapes into the
+        // helper. Pass function-local copies instead; otherwise the fallback
+        // loop may lose the original string type after inlining/raising.
+        LValue* copy = b.CreateGEP(
+            i64(), valuesArr, llvm::ConstantInt::get(i64(), uint64_t(i)));
+        b.CreateStore(b.CreateLoad(i64(), vp), copy);
+        b.CreateStore(copy, b.CreateGEP(
             ptr(), varsArr, llvm::ConstantInt::get(i64(), uint64_t(i))));
     }
 
@@ -2197,16 +2252,14 @@ void Lowerer::emitMatPowTry(Op& op) {
         {ctx, n, varsArr, llvm::ConstantInt::get(i64(), uint64_t(kv)),
          b.CreatePointerCast(matGlobal, ptr()),
          llvm::ConstantInt::get(i64(), uint64_t(dim)),
-         llvm::ConstantInt::get(i64(), uint64_t(bound)), outArr, postArr,
-         writArr,
+         llvm::ConstantInt::get(i64(), uint64_t(bound)), outArr,
+         b.CreatePointerCast(postArr, ptr()),
+         b.CreatePointerCast(writArr, ptr()),
          llvm::ConstantInt::get(i32(),
                                 uint32_t(op.attrInt("flags", 0) & 1)),
          llvm::ConstantInt::get(i32(), uint32_t(condKind)),
          llvm::ConstantInt::get(i32(), uint32_t(cmpKind)),
-         diffArr
-             ? static_cast<LValue*>(diffArr)
-             : static_cast<LValue*>(llvm::ConstantPointerNull::get(
-                   llvm::cast<llvm::PointerType>(ptr())))});
+         diffPtr});
     BasicBlock* applyBB = BasicBlock::Create(lc, "mp.apply", fn);
     BasicBlock* doneBB = BasicBlock::Create(lc, "mp.done", fn);
     auto* sw = b.CreateSwitch(ret, fb, 2);
@@ -2225,6 +2278,11 @@ void Lowerer::emitMatPowTry(Op& op) {
     BasicBlock* applyEnd = b.GetInsertBlock();
     b.CreateBr(doneBB);
     b.SetInsertPoint(fb);
+    for (int64_t i = 0; i < kv; ++i) {
+        LValue* copy = b.CreateGEP(
+            i64(), valuesArr, llvm::ConstantInt::get(i64(), uint64_t(i)));
+        b.CreateStore(b.CreateLoad(i64(), copy), varPtrs[size_t(i)]);
+    }
     b.CreateBr(doneBB);
     b.SetInsertPoint(doneBB);
     auto* phi = b.CreatePHI(b.getInt1Ty(), 3);
@@ -2432,6 +2490,37 @@ bool Lowerer::emitCoroBlockingDirect(std::string_view sym, Op& op) {
     if (sym == "xyo_snd_playwait") {
         callVoid("xyo_snd_playbegin", {ptr(), i64()}, {ctx, arg(0)});
         emitCoroYield();
+        return true;
+    }
+    // music の timed block も wait queue + PROMISE_WAIT なので begin 後に
+    // 1 回 suspension すれば scheduler が deadline で同じ continuation へ戻す。
+    // playNote は 0 拍では待機を開始しないため、begin の戻り値で guard する。
+    if (sym == "xyo_music_playnote" || sym == "xyo_music_playdrum" ||
+        sym == "xyo_music_mididrum" || sym == "xyo_music_rest") {
+        const bool rest = sym == "xyo_music_rest";
+        const char* begin = sym == "xyo_music_playnote"
+                                ? "xyo_music_playnote_begin"
+                            : sym == "xyo_music_playdrum"
+                                ? "xyo_music_playdrum_begin"
+                            : sym == "xyo_music_mididrum"
+                                ? "xyo_music_mididrum_begin"
+                                : "xyo_music_rest_begin";
+        std::vector<llvm::Type*> sig{ptr(), i64()};
+        std::vector<LValue*> args{ctx, arg(0)};
+        if (!rest) {
+            sig.push_back(i64());
+            args.push_back(arg(1));
+        }
+        LValue* r = b.CreateCall(callee(begin, sig, i32()), args);
+        BasicBlock* yieldBB = BasicBlock::Create(lc, "music.yield", fn);
+        BasicBlock* cont = BasicBlock::Create(lc, "music.cont", fn);
+        b.CreateCondBr(
+            b.CreateICmpNE(r, llvm::ConstantInt::get(i32(), 0)),
+            yieldBB, cont);
+        b.SetInsertPoint(yieldBB);
+        emitCoroYield();
+        b.CreateBr(cont);
+        b.SetInsertPoint(cont);
         return true;
     }
     // sound の effect/volume: legacy は *_begin の戻り値が非 0 のときだけ
@@ -3615,30 +3704,15 @@ void Lowerer::emitStop(Op& op) {
 /// legacy codegen は helperMayYield に "xyo_rt_compat" を含めて常に
 /// mayYield 扱いしているが、ここでは opcode ごとに絞る。
 bool compatPrimitiveMayYield(const BlockCached* bc) {
-    if (!bc) return true;
-    // 自作拡張（primitiveContext を持つ）は任意の待機をし得るため
-    // 保守的に yield 点として数える。
-    if (bc->primitiveContext) return true;
-    static const std::unordered_set<std::string> k = {
-        // sb3_rewrite.cpp の isYieldOp と同じ判定 + 防御的な追加。
-        "control_wait", "control_wait_until",
-        "event_broadcastandwait",
-        "looks_sayforsecs", "looks_thinkforsecs",
-        "looks_switchbackdroptoandwait",
-        "sound_playuntildone",
-        "sound_seteffectto", "sound_changeeffectby",
-        "sound_setvolumeto", "sound_changevolumeby",
-        "sensing_askandwait",
-        "motion_glideto", "motion_glidesecstoxy",
-        "control_delete_this_clone",
-        // music 拡張の拍系は PROMESE_WAIT の待機（waitSeconds）。
-        "music_playNoteForBeats", "music_playDrumForBeats",
-        "music_midiPlayDrumForBeats", "music_restForBeats",
-        // stop は PROMISE_WAIT/DONE にするため後続を走らせない
-        // （compat 経由でも legacy と同じく yield 点として数える）。
-        "control_stop",
-    };
-    return k.count(bc->opcode) != 0;
+    (void)bc;
+    // Match legacy codegen: xyo_rt_compat is always a potential suspension
+    // point. Registered test/extension primitives often have no
+    // primitiveContext even though they can yield through BlockUtility, and
+    // an unrecognised opcode cannot be proved synchronous from its name.
+    // Treating such a helper as non-yielding lets a script enter fiberless
+    // synchronous execution, where xyo_yield is a no-op and the compat
+    // primitive is re-entered in the same turn.
+    return true;
 }
 
 void Lowerer::emitCompat(Op& op, bool asValue) {
@@ -3662,20 +3736,14 @@ void Lowerer::emitCompat(Op& op, bool asValue) {
     }
     llvm::FunctionCallee setarg = callee("xyo_rt_setarg", {ptr(), ptr(), i64()},
                                          b.getVoidTy());
+    LValue* bcv = blockCachedPtr(bc, std::string(op.attrStr("block")));
     for (size_t i = 0; i < op.operands.size() && i < parts.size(); ++i) {
         LValue* a = value(op.operands[i]);
-        b.CreateCall(setarg, {llvm::ConstantExpr::getIntToPtr(
-                                  llvm::ConstantInt::get(i64(),
-                                                         reinterpret_cast<uintptr_t>(bc)),
-                                  ptr()),
-                              idPtr(parts[i]), a});
+        b.CreateCall(setarg, {bcv, idPtr(parts[i]), a});
     }
     LValue* r = b.CreateCall(
         callee("xyo_rt_compat", {ptr(), ptr()}, i64()),
-        {ctx, llvm::ConstantExpr::getIntToPtr(
-                  llvm::ConstantInt::get(i64(),
-                                         reinterpret_cast<uintptr_t>(bc)),
-                  ptr())});
+        {ctx, bcv});
     if (asValue) vals[k0] = r;
 }
 
@@ -3685,7 +3753,8 @@ void Lowerer::emitOp(Op& op) {
     // （setvar 自身はキー単位で消す。call は callee が任意の変数を書く、
     // yield 系は他スクリプトが走って書き得る、for_each はループ変数を
     // helper 経由で書く）。
-    if (n == "xyo.call" || n == "xyo.warp_yield" ||
+    if (n == "xyo.call" || n == "xyo.compat.call" ||
+        n == "xyo.compat.get" || n == "xyo.warp_yield" ||
         n == "xyo.loop_yield" || n == "xyo.for_each" ||
         n == "xyo.matpow.try" || n == "xyo.wait" ||
         n == "xyo.parfor.try" ||
@@ -3698,6 +3767,19 @@ void Lowerer::emitOp(Op& op) {
     };
     if (n == "xyo.const") {
         uint64_t bits = static_cast<uint64_t>(op.attrInt("bits"));
+        xyo::Value constant{bits};
+        if (shared.aot && constant.isString()) {
+            if (SStr* host = constant.asStrPtr()) {
+                const std::u16string u(host->view());
+                const std::string key(reinterpret_cast<const char*>(u.data()),
+                                      u.size() * 2);
+                LValue* p = slotPtr(AotSlotKind::StrLit, key, host);
+                vals[k0] = b.CreateOr(
+                    b.CreatePtrToInt(p, i64()),
+                    llvm::ConstantInt::get(i64(), val::kTagStr));
+                return;
+            }
+        }
         vals[k0] = llvm::ConstantInt::get(i64(), bits);
         return;
     }
@@ -3803,9 +3885,10 @@ void Lowerer::emitOp(Op& op) {
         return;
     }
     if (n == "xyo.int_exact_ok") {
-        // 入口ガード: Value が正確な整数か（i1）。
-        // nonneg 属性時は 0 <= v <= 2^30、そうでなければ |v| <= 2^30。
-        // 成功時は xyo.to_int が正確に i32 を返す。
+        // 入口ガード: cast::compare で数値比較へ参加する正確な整数か。
+        // 算術 coercion だけなら invalid string は 0 になるが、整数化した
+        // ループでは比較にも使われ得る。数値文字列は比較規則を保つもの
+        // （numState 1/4）だけを許し、lexical string は fallback へ残す。
         if (op.operands.empty()) {
             error = "xyo.int_exact_ok needs 1 operand";
             return;
@@ -3815,45 +3898,10 @@ void Lowerer::emitOp(Op& op) {
             error = "xyo.int_exact_ok operand not lowered";
             return;
         }
-        static constexpr double kBound = 1073741824.0;  // 2^30
-        const bool nonNeg = op.attrInt("nonneg", 0) != 0;
-        LValue* isNum = b.CreateICmpSLT(
-            bits, llvm::ConstantInt::get(i64(), kNumBitsLimit));
-        // 非数値（数値化できる文字列 "0" 等）も to_num が正確な整数を
-        // 返すなら昇格可 — legacy の induction 輸送と同じ判定。
-        // repeat/change ループの初期値が文字列リテラルでも int 化する。
-        LValue* numF = b.CreateCall(callee("xyo_to_num", {i64()}, f64()),
-                                    {bits});
-        LValue* f = b.CreateSelect(
-            isNum, b.CreateBitCast(bits, f64()), numF);
-        LValue* ordered = b.CreateFCmpORD(f, f);
-        // -0.0 は整数だが i32 輸送で +0 になるため除外する
-        // （1/-0 == -Infinity と 1/+0 == +Infinity の区別のため）。
-        // fcmp ではなくビット判定: +0.0 を除くと k_i=0 始まりのループが
-        // 入口ガードで全滅し int 昇格が死ぬ。
-        LValue* nonZero = b.CreateICmpNE(
-            b.CreateBitCast(f, i64()),
-            llvm::ConstantInt::get(
-                i64(), std::numeric_limits<int64_t>::min()));
-        LValue* inRange;
-        if (nonNeg) {
-            inRange = b.CreateAnd(
-                b.CreateFCmpOGE(f, llvm::ConstantFP::get(f64(), 0.0)),
-                b.CreateFCmpOLE(f, llvm::ConstantFP::get(f64(), kBound)));
-        } else {
-            LValue* absv = b.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, f);
-            inRange = b.CreateFCmpOLE(
-                absv, llvm::ConstantFP::get(f64(), kBound));
-        }
-        LValue* trunc = b.CreateUnaryIntrinsic(llvm::Intrinsic::trunc, f);
-        LValue* isInt = b.CreateFCmpOEQ(trunc, f);
-        // isNum はここでは問わない（f は数値化済み）。素の double で
-        // ない正確な整数（正準形の整数文字列 "0" 等）も通す。isNum を
-        // 掛けると文字列 entry が全滅し、guard/box が常に else/float 側へ
-        // 落ちる（found: suite list_read）。
-        vals[k0] = b.CreateAnd(ordered,
-                               b.CreateAnd(b.CreateAnd(inRange, isInt),
-                                           nonZero));
+        LValue* ok32 = b.CreateCall(
+            callee("xyo_int_exact_ok", {i64(), i32()}, i32()),
+            {bits, llvm::ConstantInt::get(i32(), op.attrInt("nonneg", 0))});
+        vals[k0] = b.CreateICmpNE(ok32, llvm::ConstantInt::get(i32(), 0));
         return;
     }
     if (n == "xyo.box.f") {
@@ -4106,16 +4154,6 @@ void Lowerer::emitOp(Op& op) {
             const std::string& n = v.op->name;
             if (n == "xyo.from_int" || n == "xyo.to_int") return true;
             if (n == "xyo.box.f") return true;
-            // numeric/intvalued リストからの読みは素の double が確定
-            // （frontend が全書き込みを数値と証明）。タグ検査不要。
-            if ((n == "xyo.list.item" || n == "xyo.list.item.i") &&
-                !v.op->operands.empty() && v.op->operands[0].op &&
-                v.op->operands[0].op->name == "xyo.list.ptr") {
-                Op* ptr = v.op->operands[0].op;
-                if (ptr->attrInt("numeric", 0) != 0 ||
-                    ptr->attrInt("intvalued", 0) != 0)
-                    return true;
-            }
             if (n == "xyo.const") {
                 const Attr* a = v.op->attr("bits");
                 if (!a || !a->isInt()) return false;
@@ -5023,11 +5061,10 @@ void Lowerer::emitOp(Op& op) {
             const char* e = std::getenv("XYO_MLIR_NOINTVAL");
             return e && e[0] == '1';
         }();
+        // Static intvalued inference does not cover host/runtime mutation;
+        // NaN healing is part of Scratch numeric coercion and must remain.
         bool skipNan = false;
-        if (!noIntVal && !op.operands.empty() && op.operands[0].op &&
-            op.operands[0].op->name == "xyo.list.ptr") {
-            skipNan = (op.operands[0].op->attrInt("intvalued", 0) != 0);
-        }
+        (void)noIntVal;
         LValue* fd = skipNan ? fv
                              : b.CreateSelect(b.CreateFCmpUNO(fv, fv),
                                               llvm::ConstantFP::get(f64(), 0.0),
@@ -5098,9 +5135,20 @@ void Lowerer::emitOp(Op& op) {
         // 正の有限値で floor==trunc、負/範囲外/NaN/タグ値は cvtt の結果が
         // unsigned で len を超えて必ず oob へ落ちるため等価。
         // f64 の 3 比較 + floor + AND 列が cvtt+sub+ult の 3 命令になる。
-        LValue* i0 = b.CreateSub(b.CreateFPToSI(f, i64()),
+        // fptosi(NaN/Inf) は LLVM では poison で、unsigned trick だけでは
+        // 範囲外へ落ちることを保証できない。ordered な数値範囲を先に
+        // 証明し、変換入力を finite へ clamp してから trunc する。
+        LValue* lenF = b.CreateUIToFP(len, f64());
+        LValue* inNumericRange = b.CreateAnd(
+            b.CreateFCmpOGE(f, llvm::ConstantFP::get(f64(), 1.0)),
+            b.CreateFCmpOLT(f, b.CreateFAdd(lenF, llvm::ConstantFP::get(f64(), 1.0))));
+        LValue* safeF = b.CreateSelect(
+            inNumericRange, f, llvm::ConstantFP::get(f64(), 0.0));
+        LValue* i0 = b.CreateSub(b.CreateFPToSI(safeF, i64()),
                                  llvm::ConstantInt::get(i64(), 1));
-        LValue* ok = b.CreateICmpULT(i0, b.CreateZExt(len, i64()));
+        LValue* ok = b.CreateAnd(
+            inNumericRange,
+            b.CreateICmpULT(i0, b.CreateZExt(len, i64())));
         // 範囲外は helper 経由。0.0 を直接返すとタグ付き索引（文字列
         // "3"、bool 等）を 0 と誤読する — bitcast→cvttsd2si が非数値
         // ビットを巨大値/0 にするため fast path の範囲判定を通らず、
@@ -5155,11 +5203,10 @@ void Lowerer::emitOp(Op& op) {
             const char* e = std::getenv("XYO_MLIR_NOINTVAL");
             return e && e[0] == '1';
         }();
+        // Static intvalued inference does not cover host/runtime mutation;
+        // NaN healing is part of Scratch numeric coercion and must remain.
         bool skipNan2 = false;
-        if (!noIntVal2 && !op.operands.empty() && op.operands[0].op &&
-            op.operands[0].op->name == "xyo.list.ptr") {
-            skipNan2 = (op.operands[0].op->attrInt("intvalued", 0) != 0);
-        }
+        (void)noIntVal2;
         LValue* fd = skipNan2
                          ? fv
                          : b.CreateSelect(b.CreateFCmpUNO(fv, fv),
@@ -5421,9 +5468,20 @@ void Lowerer::emitOp(Op& op) {
             i32(), b.CreateConstGEP1_32(
                        i8(), list, uint32_t(offsetof(SList, len))));
         // 索引の判定: item と同じく off = cvttsd2si(f)-1 < len の整数化。
-        LValue* i0 = b.CreateSub(b.CreateFPToSI(f, i64()),
+        // fptosi(NaN/Inf) は LLVM では poison で、unsigned trick だけでは
+        // 範囲外へ落ちることを保証できない。ordered な数値範囲を先に
+        // 証明し、変換入力を finite へ clamp してから trunc する。
+        LValue* lenF = b.CreateUIToFP(len, f64());
+        LValue* inNumericRange = b.CreateAnd(
+            b.CreateFCmpOGE(f, llvm::ConstantFP::get(f64(), 1.0)),
+            b.CreateFCmpOLT(f, b.CreateFAdd(lenF, llvm::ConstantFP::get(f64(), 1.0))));
+        LValue* safeF = b.CreateSelect(
+            inNumericRange, f, llvm::ConstantFP::get(f64(), 0.0));
+        LValue* i0 = b.CreateSub(b.CreateFPToSI(safeF, i64()),
                                  llvm::ConstantInt::get(i64(), 1));
-        LValue* ok = b.CreateICmpULT(i0, b.CreateZExt(len, i64()));
+        LValue* ok = b.CreateAnd(
+            inNumericRange,
+            b.CreateICmpULT(i0, b.CreateZExt(len, i64())));
         b.CreateCondBr(ok, fast, slow, llvm::MDNode::get(lc, {
             llvm::MDString::get(lc, "branch_weights"),
             llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64(), 63)),
@@ -5514,10 +5572,7 @@ void Lowerer::emitOp(Op& op) {
                         i32()},
                        i32()),
                 {ctx, idPtr(std::string(op.attrStr("bid"))),
-                 llvm::ConstantExpr::getIntToPtr(
-                     llvm::ConstantInt::get(
-                         i64(), reinterpret_cast<uintptr_t>(bc)),
-                     ptr()),
+                 blockCachedPtr(bc, std::string(op.attrStr("bid"))),
                  llvm::ConstantInt::get(i32(), op.attrInt("defwarp")),
                  idPtr(std::string(op.attrStr("code"))),
                  llvm::ConstantInt::get(i32(), op.attrInt("depth")),
@@ -5669,16 +5724,24 @@ void Lowerer::emitOp(Op& op) {
                      {ctx, f64Operand(op.operands[0])});
         BasicBlock* head = BasicBlock::Create(lc, "wait.head", fn);
         BasicBlock* yieldBB = BasicBlock::Create(lc, "wait.yield", fn);
+        BasicBlock* busyBB = BasicBlock::Create(lc, "wait.busy", fn);
+        BasicBlock* notDoneBB = BasicBlock::Create(lc, "wait.notdone", fn);
         BasicBlock* doneBB = BasicBlock::Create(lc, "wait.done", fn);
         b.CreateBr(head);
         b.SetInsertPoint(head);
         LValue* more = b.CreateCall(
             callee("xyo_wait_poll", {ptr()}, i32()), {ctx});
         b.CreateCondBr(
-            b.CreateICmpNE(more, llvm::ConstantInt::get(i32(), 0)),
-            yieldBB, doneBB);
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 0)),
+            doneBB, notDoneBB);
+        b.SetInsertPoint(notDoneBB);
+        b.CreateCondBr(
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 1)),
+            yieldBB, busyBB);
         b.SetInsertPoint(yieldBB);
         b.CreateCall(callee("xyo_yield", {ptr()}, b.getVoidTy()), {ctx});
+        b.CreateBr(head);
+        b.SetInsertPoint(busyBB);
         b.CreateBr(head);
         b.SetInsertPoint(doneBB);
         return;
@@ -5796,9 +5859,20 @@ void Lowerer::emitOp(Op& op) {
                                            uint32_t(offsetof(SList, len))));
         // 索引の判定: item.num と同じく off = cvttsd2si(f)-1 < len の
         // 整数化（等価性は同じ）。3 比較 + floor が cvtt+sub+ult になる。
-        LValue* i0 = b.CreateSub(b.CreateFPToSI(f, i64()),
+        // fptosi(NaN/Inf) は LLVM では poison で、unsigned trick だけでは
+        // 範囲外へ落ちることを保証できない。ordered な数値範囲を先に
+        // 証明し、変換入力を finite へ clamp してから trunc する。
+        LValue* lenF = b.CreateUIToFP(len, f64());
+        LValue* inNumericRange = b.CreateAnd(
+            b.CreateFCmpOGE(f, llvm::ConstantFP::get(f64(), 1.0)),
+            b.CreateFCmpOLT(f, b.CreateFAdd(lenF, llvm::ConstantFP::get(f64(), 1.0))));
+        LValue* safeF = b.CreateSelect(
+            inNumericRange, f, llvm::ConstantFP::get(f64(), 0.0));
+        LValue* i0 = b.CreateSub(b.CreateFPToSI(safeF, i64()),
                                  llvm::ConstantInt::get(i64(), 1));
-        LValue* ok = b.CreateICmpULT(i0, b.CreateZExt(len, i64()));
+        LValue* ok = b.CreateAnd(
+            inNumericRange,
+            b.CreateICmpULT(i0, b.CreateZExt(len, i64())));
         b.CreateCondBr(ok, fast, slow, llvm::MDNode::get(lc, {
             llvm::MDString::get(lc, "branch_weights"),
             llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64(), 63)),
@@ -5928,9 +6002,10 @@ void Lowerer::lowerBlock(Block& blk, BasicBlock* bb) {
 
 LoweredFunction lowerToLLVM(Module& source, llvm::Module& dest,
                             llvm::LLVMContext& lc,
-                            const std::string& entryName, bool coroMode) {
+                            const std::string& entryName, bool coroMode, AotEmit* aot) {
     LoweredFunction out;
     Shared shared;
+    shared.aot = aot;
     shared.numericVars = &source.numericVars;
     llvm::Function* entryFn = nullptr;
     bool anyYield = false;
@@ -6096,4 +6171,4 @@ LoweredFunction lowerToLLVM(Module& source, llvm::Module& dest,
 
 } // namespace xyo::mlir
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

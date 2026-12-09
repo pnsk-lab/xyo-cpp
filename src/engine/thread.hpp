@@ -339,6 +339,14 @@ public:
     // Index of the next compiled/interpreted region in the hybrid script.
     // It survives scheduler yields but resets with recycled Scratch threads.
     uint32_t wasmRegionIndex = 0;
+    // Browser fiber-less coroutine bridge: procedure frames pushed by
+    // generated code are parked here while the coroutine is suspended so
+    // the interpreter cannot resume them independently. They are restored
+    // immediately before the matching coroutine resume.
+    size_t coroParkBase = 0;
+    bool coroParkBaseValid = false;
+    std::vector<std::string> coroParkedStack;
+    std::vector<std::unique_ptr<StackFrame>> coroParkedFrames;
     // Scratch-value staging area reused across WASM loop invocations to
     // avoid two heap allocations per scheduler checkpoint.
     std::vector<uint64_t> wasmSlotBits;

@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "../core/cast.hpp"
@@ -67,7 +69,9 @@ extern "C" {
 ///   vars[i] : 状態変数の Value*（読み取りのみ）
 ///   mat     : (dim x dim) row-major の拡大行列（int64、dim = k+1）
 ///   stmtBound : コンパイル時の文ノルム積
-///   out[i]  : 結果（ret==1 のときだけ有効、全て有限の整数 f64）
+///   out[i]  : 結果（ret==1 のときだけ有効）。数値結果は有限の整数 f64、
+///     型保持が必要な初期文字列コピーは元の Value bits を倍精度領域の
+///     object representation として入れる（呼出し側は bitcast で書き戻す）。
 int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
                int64_t k, const int64_t* mat, int64_t dim,
                int64_t stmtBound, double* out, const int32_t* postSrc,
@@ -88,6 +92,10 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
                              (long long)mat[r * dim + c]);
             std::fprintf(stderr, "\n");
         }
+        std::fprintf(stderr, "xyo-matpow: post/writ:");
+        for (int64_t i = 0; i < k; ++i)
+            std::fprintf(stderr, " %d/%u", postSrc[i], unsigned(writ[i]));
+        std::fprintf(stderr, "\n");
     }
     // trip の決定:
     //  * repeat       → floor(n + 0.5)（逐次ループの i >= 0.5 判定と同値）。
@@ -125,7 +133,12 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
             val = v->asNumberUnchecked();
         } else if (v->isString()) {
             if (!v->asStrPtr()) return 0;  // 空文字列は型が観測される
-            val = xyo::cast::toNumber(*v);
+            // Scratch comparisons treat unparsable and whitespace-only
+            // strings lexically. Matrix exponentiation is an arithmetic
+            // recurrence, so those inputs must take the exact generic-loop
+            // fallback rather than silently becoming numeric zero.
+            if (xyo::cast::isWhiteSpace(*v)) return 0;
+            val = xyo::cast::toNumberOrNaN(*v);
             stringInit[size_t(i)] = 1;
         } else {
             return 0;
@@ -254,31 +267,90 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
     // postSrc は 1 反復の型写像 T: T[v] = -1（算術で数値確定）または
     // 「v の新しい型は反復開始時の u の型」（u = T[v]）。T を trip 回
     // 合成した cur が、書き込み対象 v について初期値 cur[v] の型になる。
-    // その初期値が文字列なら、その v は最後の反復で文字列を代入される
-    // （例: fib の trip==1 で a が "1" のまま）ので数値書き戻しと食い違う。
-    // T は単調（数値は数値へしか写らない）なので k+1 回で不動点に達する。
+    // T の状態は k+1 個（数値確定 -1 または k 個の初期値）だけなので、
+    // k+1 回で打ち切らず写像の冪乗でちょうど trip 回合成する。入れ替え
+    // ループでは型も値と同じ周期で動くため、早期打切りは別反復の型を
+    // 選び得る。条件付き型（負のエンコード）は反復開始時点の参照先を
+    // たどって合成する。確定した最終型が初期文字列なら、値も同じコピー鎖を
+    // 辿ってその初期値そのものなので、行列累乗しながら元の bits を書き戻す
+    // （数値へ変換すると fib trip==1 の a="1" などで型が変わる）。
+    std::vector<int32_t> finalCopySrc(static_cast<size_t>(k), int32_t(-1));
     {
-        std::vector<int32_t> cur(static_cast<size_t>(k), int32_t(0));
-        for (int64_t i = 0; i < k; ++i) cur[size_t(i)] = int32_t(i);
-        const int64_t steps = trip < k + 1 ? trip : k + 1;
-        for (int64_t st = 0; st < steps; ++st) {
-            std::vector<int32_t> next(static_cast<size_t>(k), int32_t(-1));
+        auto applyTypeMap = [&](const std::vector<int32_t>& map,
+                                const std::vector<int32_t>& state,
+                                std::vector<int32_t>& next) {
             for (int64_t i = 0; i < k; ++i) {
-                const int32_t t2 = postSrc[i];
-                next[size_t(i)] =
-                    t2 < 0 ? int32_t(-1) : cur[size_t(t2)];
+                const int32_t src = map[size_t(i)];
+                if (src == -1) {
+                    next[size_t(i)] = -1;
+                } else if (src < -1) {
+                    // `-2 - v` は「その反復の開始時点の v の型か数値」の
+                    // 条件付き型。合成するときは初期値ではなく、その時点の
+                    // state[v] を解決する。state[v] が数値確定なら条件を
+                    // 畳んで数値、初期コピーならその初期変数へ依存を写し、
+                    // 条件付きなら依存をそのまま引き継ぐ。初期コピーへ
+                    // 固定したまま合成すると、途中でコピー元が数値から
+                    // 文字列へ変わるループ（"000" を経由する代入など）の
+                    // 型を誤って数値確定とみなす。
+                    const int32_t condSrc = -2 - src;
+                    if (condSrc < 0 || condSrc >= k) {
+                        next[size_t(i)] = src;
+                    } else {
+                        const int32_t inputType = state[size_t(condSrc)];
+                        if (inputType == -1)
+                            next[size_t(i)] = -1;
+                        else if (inputType >= 0)
+                            next[size_t(i)] = -2 - inputType;
+                        else
+                            next[size_t(i)] = inputType;
+                    }
+                } else {
+                    next[size_t(i)] = state[size_t(src)];
+                }
             }
-            cur.swap(next);
+        };
+        std::vector<int32_t> cur(static_cast<size_t>(k), int32_t(0));
+        std::vector<int32_t> base(postSrc, postSrc + k), tmp(static_cast<size_t>(k));
+        for (int64_t i = 0; i < k; ++i) cur[size_t(i)] = int32_t(i);
+        int64_t remaining = trip;
+        while (remaining > 0) {
+            if (remaining & 1) {
+                applyTypeMap(base, cur, tmp);
+                cur.swap(tmp);
+            }
+            remaining >>= 1;
+            if (!remaining) break;
+            std::vector<int32_t> squared(static_cast<size_t>(k));
+            applyTypeMap(base, base, squared);
+            base.swap(squared);
+        }
+        if (dbg) {
+            std::fprintf(stderr, "xyo-matpow: typecur:");
+            for (int64_t i = 0; i < k; ++i)
+                std::fprintf(stderr, " %d%s", cur[size_t(i)],
+                             writ[i] ? "/w" : "");
+            std::fprintf(stderr, "\n");
         }
         for (int64_t i = 0; i < k; ++i) {
             if (!writ[i]) continue;
             const int32_t src = cur[size_t(i)];
-            if (src >= 0 && stringInit[size_t(src)]) {
-                if (dbg)
-                    std::fprintf(stderr,
-                                 "xyo-matpow: type parity fail v=%lld\n",
-                                 (long long)i);
-                return 0;
+            if (src >= k) return 0;
+            // `-2 - source` は「0 回なら初期 source の型、1 回以上なら数値」
+            // になり得る動的内側ループ由来の条件付き型。source が実際に
+            // 数値なら 0 回でも数値なので適用できる。source が文字列なら
+            // 実行時の内側 trip 次第で型が変わるため逐次 fallback が必要。
+            if (src < -1) {
+                const int32_t condSrc = -2 - src;
+                if (condSrc < 0 || condSrc >= k) return 0;
+                if (stringInit[size_t(condSrc)]) {
+                    if (dbg)
+                        std::fprintf(stderr,
+                                     "xyo-matpow: type parity conditional v=%lld\n",
+                                     (long long)i);
+                    return 0;
+                }
+            } else if (src >= 0 && stringInit[size_t(src)]) {
+                finalCopySrc[size_t(i)] = src;
             }
         }
     }
@@ -400,7 +472,16 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
             if (r[size_t(i)] < -i128(int64_t(kVarLim)) ||
                 r[size_t(i)] > i128(int64_t(kVarLim)))
                 return rejectBound();
-            out[size_t(i)] = double(int64_t(r[size_t(i)]));
+            const int32_t copySrc = finalCopySrc[size_t(i)];
+            if (copySrc >= 0) {
+                // LLVM 側は out[i] の 8 バイトを load→bitcast して書き戻す。
+                // 文字列コピーは double として意味を持たない bit pattern を
+                // 通す必要があるため、f64 へ変換せず表現だけを置く。
+                const uint64_t bits = vars[copySrc]->bits;
+                std::memcpy(out + size_t(i), &bits, sizeof(bits));
+            } else {
+                out[size_t(i)] = double(int64_t(r[size_t(i)]));
+            }
         }
     }
     ++xyo_matpow_runs;

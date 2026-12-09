@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { zipSync, strToU8 } from 'fflate';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { LLVMPipeline, type PipelineToolClient } from '../src/pipeline';
 import type { RunRequest, RunResult } from '../src/protocol';
 import { admitSb3, decodeSb3, executeSb3 } from '../src/sb3';
+import { runTool } from '../src/runtime';
 
 function project(blocks: Record<string, unknown>, value: string | number = 7) {
   return {
@@ -22,21 +23,15 @@ function pack(value: unknown): Uint8Array {
 }
 
 class NativeLLVM implements PipelineToolClient {
-  run(request: RunRequest): Promise<RunResult> {
-    const dir = mkdtempSync(join(import.meta.dir, '.xyo-sb3-llvm-'));
-    try {
-      for (const file of request.inputs) {
-        if (file.path.includes('/')) throw Error('unexpected path');
-        writeFileSync(join(dir, file.path), file.data);
-      }
-      const command = request.tool === 'llc' ? 'llc' : 'wasm-ld';
-      const proc = Bun.spawnSync([command, ...request.args], { cwd: dir, stdout: 'pipe', stderr: 'pipe' });
-      const stdout = proc.stdout.toString(), stderr = proc.stderr.toString();
-      if (proc.exitCode !== 0) throw Object.assign(Error(command + ' failed: ' + stderr), { stdout, stderr });
-      return Promise.resolve({ files: request.outputs.map(path => ({ path, data: new Uint8Array(readFileSync(join(dir, path))) })), stdout, stderr });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  private async factory(name: 'llc' | 'wasm-ld') {
+    const file = name === 'llc' ? 'llc-browser.mjs' : 'lld-browser.mjs';
+    const imported = await import(pathToFileURL(join(import.meta.dir, '../public/llvm-assets', file)).href);
+    return imported.default;
+  }
+  async run(request: RunRequest): Promise<RunResult> {
+    const llcFactory = await this.factory('llc');
+    const lldFactory = await this.factory('wasm-ld');
+    return runTool({ llc: llcFactory, 'wasm-ld': lldFactory }, request);
   }
   stop() {}
   restart() {}

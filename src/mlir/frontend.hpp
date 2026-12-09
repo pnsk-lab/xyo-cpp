@@ -1,7 +1,7 @@
 // xyo-cpp: MLIR 風 IR フロントエンドの入口（LLVM 前段への接続）。
 #pragma once
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <cstdint>
 #include <map>
@@ -20,6 +20,7 @@ struct Target;
 struct Blocks;
 struct CompiledScript;
 struct JitPinned;
+struct AotEmit;
 
 namespace mlir {
 
@@ -44,7 +45,8 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
                    const std::string& entryName, CompiledScript& out,
                    JitPinned& pinned,
                    std::vector<std::string>& pendingFnNames,
-                   std::map<std::string, std::string>& procNameMap);
+                   std::map<std::string, std::string>& procNameMap,
+                   AotEmit* aot = nullptr);
 
 /// テスト用: 直近に生成した MLIR テキストを返す。
 std::string lastDump();
@@ -52,4 +54,4 @@ std::string lastDump();
 } // namespace mlir
 } // namespace xyo
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

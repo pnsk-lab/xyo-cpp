@@ -36,17 +36,32 @@ constexpr int64_t kBoundCap = int64_t(1) << 60;    // stmtBound の蓄積上限
 constexpr int kMaxDepth = 4;                       // 内側 repeat の畳み込み深さ
 constexpr int kMaxStmts = 512;                     // 展開後の文数上限
 
+bool literalShadowOpcode(const std::string& op) {
+    return op == "math_number" || op == "math_integer" ||
+           op == "math_whole_number" || op == "math_positive_number" ||
+           op == "math_angle" || op == "text";
+}
+
 bool capCheck(i128 v) { return v >= -i128(kCap) && v <= i128(kCap); }
 
 struct Aff {
     std::vector<i128> c;  // 状態変数係数（k 個、変数登録後に resize する）
     i128 k = 0;           // 定数項
+    // 式木の任意の部分式が取り得る L1 係数ノルムの最大。最終式が
+    // 代数的に恒等へ畳めても、途中の乗算ではもっと大きな値を評価する。
+    // その中間値が 2^53 を超えると逐次実行は丸められるので、範囲証明へ
+    // 最終形だけでなくこの peak を渡す必要がある。
+    i128 peak = 0;
 };
 
 struct Analyzer {
     Blocks& blocks;
     MatPowPlan plan;
     std::unordered_map<std::string, int> index;
+    // pass 0 で見付けた「ループ本体のどこかで書かれる」変数。
+    // pass 1 の written は処理位置までの union なので、動的内側 repeat の
+    // 回数変数が後続文で書かれる場合を判定するには使えない。
+    std::vector<char> anyWritten;
     i128 stmtBound = 1;
     std::string why;
     int depth = 0;
@@ -76,6 +91,7 @@ struct Analyzer {
         index.emplace(f.id, i);
         plan.vars.push_back(&f);
         plan.written.push_back(0);
+        anyWritten.push_back(0);
         plan.postSrc.push_back(int32_t(i));  // 初期値の型を引き継ぐ
         return i;
     }
@@ -115,7 +131,10 @@ struct Analyzer {
             if (op == "data_setvariableto" ||
                 op == "data_changevariableby") {
                 auto it = s->fields.find("VARIABLE");
-                if (it != s->fields.end()) (void)varIndex(it->second);
+                if (it != s->fields.end()) {
+                    const int vi = varIndex(it->second);
+                    if (vi >= 0) anyWritten[size_t(vi)] = 1;
+                }
             }
             collectInputs(s);
             // control_* の SUBSTACK も一応潜る（repeat 以外は pass 1 で
@@ -131,6 +150,20 @@ struct Analyzer {
     }
 
     // --- pass 1: affine 式の走査 -----------------------------------------
+
+    /// 式の係数絶対和 + |定数|（文中間値の増大率として使う）
+    static i128 l1(const Aff& a) {
+        i128 s = a.k < 0 ? -a.k : a.k;
+        for (i128 x : a.c) s += x < 0 ? -x : x;
+        return s;
+    }
+    static void notePeak(Aff& a) {
+        const i128 v = l1(a);
+        if (v > a.peak) a.peak = v;
+    }
+    static i128 maxPeak(const Aff& a, const Aff& b) {
+        return a.peak > b.peak ? a.peak : b.peak;
+    }
 
     /// reporter 式を affine 形へ。整数係数・整数定数のみ受理。
     bool affine(const BlockInput& in, Aff& out) {
@@ -164,6 +197,7 @@ struct Analyzer {
                 return bad("non-integer literal");
             out.c.assign(size_t(k()), i128(0));
             out.k = i128(int64_t(d));
+            notePeak(out);
             return true;
         }
         if (op == "data_variable") {
@@ -174,6 +208,7 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             out.c[size_t(i)] = 1;
             out.k = 0;
+            notePeak(out);
             return true;
         }
         if (op == "operator_add" || op == "operator_subtract") {
@@ -185,6 +220,8 @@ struct Analyzer {
             for (int i = 0; i < k(); ++i)
                 out.c[size_t(i)] = a.c[size_t(i)] + sgn * e.c[size_t(i)];
             out.k = a.k + sgn * e.k;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return checkAll(out) ? true : bad("coefficient overflow");
         }
         if (op == "operator_multiply") {
@@ -195,6 +232,8 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             if (aConst && eConst) {
                 out.k = a.k * e.k;
+                out.peak = maxPeak(a, e);
+                notePeak(out);
                 return checkAll(out) ? true : bad("coefficient overflow");
             }
             if (!aConst && !eConst)
@@ -204,6 +243,8 @@ struct Analyzer {
             for (int i = 0; i < k(); ++i)
                 out.c[size_t(i)] = src.c[size_t(i)] * f;
             out.k = src.k * f;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return checkAll(out) ? true : bad("coefficient overflow");
         }
         if (op == "operator_divide") {
@@ -222,6 +263,8 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             for (int i = 0; i < k(); ++i) out.c[size_t(i)] = a.c[size_t(i)] / d;
             out.k = a.k / d;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return true;
         }
         if (op == "operator_mathop") {
@@ -250,12 +293,6 @@ struct Analyzer {
         if (!capCheck(a.k)) return false;
         for (i128 x : a.c) if (!capCheck(x)) return false;
         return true;
-    }
-    /// 式の係数絶対和 + |定数|（文中間値の増大率として使う）
-    static i128 l1(const Aff& a) {
-        i128 s = a.k < 0 ? -a.k : a.k;
-        for (i128 x : a.c) s += x < 0 ? -x : x;
-        return s;
     }
 
     // --- (M,b): v_cur = M·v0 + b の合成（行列は k x k）-------------------
@@ -352,29 +389,46 @@ struct Analyzer {
                 if (!affine(*vin, aff)) return false;
                 if (op == "data_changevariableby") {
                     aff.c[size_t(j)] += 1;
+                    notePeak(aff);
                     if (!capCheck(aff.c[size_t(j)]))
                         return bad("coefficient overflow");
                 }
-                // 型の出所: 裸のコピー `set v to w` は w の型を引き継ぎ、
-                // それ以外（算術・change）は数値に確定する。
+                // 型の出所: 構文上の裸のコピー `set v to w` だけが w の
+                // 型を引き継ぐ。`x + 0` のような式は affine 値としては
+                // コピーと同じでも、Scratch では算術結果なので数値に確定する。
                 plan.written[size_t(j)] = 1;
                 if (op == "data_setvariableto") {
                     int32_t src = -1;
-                    int copyOf = -1, nonzero = 0;
-                    for (int r = 0; r < kv; ++r) {
-                        const i128 c = aff.c[size_t(r)];
-                        if (c == 0) continue;
-                        ++nonzero;
-                        if (c == 1) copyOf = r;
+                    const Block* valueBlock = inputBlock(*vin);
+                    if (valueBlock && literalShadowOpcode(valueBlock->opcode)) {
+                        // 数値 shadow の直接代入は算術結果ではなく raw bits
+                        // （通常は文字列）を保存する。affine 上は定数でも型が
+                        // 数値にならないので、定数 bits の書き戻しを持たない
+                        // matpow では扱わず逐次へ任せる。
+                        return bad("set stores a raw literal shadow");
                     }
-                    if (nonzero == 1 && copyOf >= 0 && aff.k == 0)
-                        src = plan.postSrc[size_t(copyOf)];
+                    if (valueBlock && valueBlock->opcode == "data_variable") {
+                        // 内側ループでは postSrc が外側開始時点の写像なので、
+                        // コピー型を内側反復数だけ正確に合成できない。算術だけ
+                        // の内側ループは 1 回以上で数値確定と保守的に扱えるが、
+                        // コピーは型を残すため最適化対象から外す。
+                        if (depth > 0) return bad("nested repeat copies a variable type");
+                        auto vit = valueBlock->fields.find("VARIABLE");
+                        if (vit != valueBlock->fields.end()) {
+                            const int copyOf = varIndex(vit->second);
+                            if (copyOf >= 0)
+                                src = plan.postSrc[size_t(copyOf)];
+                        }
+                    }
                     plan.postSrc[size_t(j)] = src;
                 } else {
                     plan.postSrc[size_t(j)] = -1;
                 }
                 if (!applyAssign(j, aff, M, bv)) return false;
-                if (!growBound(l1(aff)))
+                // 最終 affine 形が恒等へ畳めても、部分式（例: x*3）は
+                // もっと大きな中間値を取り得る。逐次の丸めを排除する範囲
+                // 証明には式木全体の peak を使う。
+                if (!growBound(aff.peak))
                     return bad("statement bound overflow");
             } else if (op == "control_repeat" && depth < kMaxDepth) {
                 // 内側 repeat:
@@ -411,6 +465,14 @@ struct Analyzer {
                     for (i128 c : countAff.c)
                         if (c < 0)
                             return bad("inner repeat count may be negative");
+                    // 初期値が非負でも、ループ本体で減らされる変数を回数に
+                    // 使うと途中で負になり得る。Scratch の repeat は負を
+                    // 0 回としてスキップするが、A^t = I + t(A-I) の畳込みは
+                    // 負の t をそのまま加算してしまう。回数変数が本体で
+                    // 書き換わる場合は exact に証明できないので畳まない。
+                    for (int i = 0; i < kv; ++i)
+                        if (countAff.c[size_t(i)] != 0 && anyWritten[size_t(i)])
+                            return bad("inner repeat count is mutable");
                 }
                 const int64_t t = constTimes
                     ? (n < 0.0 ? 0 : int64_t(std::floor(n + 0.5)))
@@ -423,12 +485,16 @@ struct Analyzer {
                 stmtBound = 1;
                 const std::vector<char> savedWritten = plan.written;
                 const std::vector<int32_t> savedPost = plan.postSrc;
+                // 内側ループだけで書かれた変数を識別するため、written は
+                // 内側用に空へ戻す。最終的には外側と union する。
+                plan.written.assign(size_t(kv), 0);
                 std::vector<i128> Mi(size_t(kv) * kv, i128(0)),
                     bi(size_t(kv), i128(0));
                 for (int i = 0; i < kv; ++i) Mi[size_t(i) * kv + i] = 1;
                 int innerStmts = 0;
                 const bool ok =
                     !shead || analyzeChain(shead, Mi, bi, innerStmts);
+                const std::vector<char> innerWritten = plan.written;
                 const i128 innerBound = stmtBound;
                 stmtBound = savedBound;
                 --depth;
@@ -472,12 +538,21 @@ struct Analyzer {
                     }
                     M.swap(M2);
                     bv.swap(b2);
-                    // t == 0 なら内側は走らない → 型は変化しないとみなす
-                    // （保守側: 文字列初期値は最終チェックで拒否される）。
+                    // t == 0 なら内側は走らないので、型は「0 回なら以前の型、
+                    // 1 回以上なら算術で数値」の union になる。以前の型が初期
+                    // 文字列コピーなら実行時の trip 次第で型が変わるため、
+                    // 単純なコピー元では表せず `-2 - source`（条件付き型）と
+                    // して実行時に初期 source の実型で判定する。内側で書かれない
+                    // 変数は以前の型のまま。
                     plan.postSrc = savedPost;
+                    for (size_t i = 0; i < plan.postSrc.size(); ++i) {
+                        if (!innerWritten[i]) continue;
+                        if (savedPost[i] >= 0)
+                            plan.postSrc[i] = -2 - savedPost[i];
+                    }
                     for (size_t i = 0; i < plan.written.size(); ++i)
                         plan.written[i] =
-                            char(savedWritten[i] || plan.written[i]);
+                            char(savedWritten[i] || innerWritten[i]);
                     plan.needsNonnegState = true;
                     if (!growBound(innerBound < 1 ? 1 : innerBound))
                         return bad("statement bound overflow");
@@ -504,6 +579,9 @@ struct Analyzer {
                         return bad("inner compose overflow");
                     M.swap(M2);
                     bv.swap(b2);
+                    for (size_t i = 0; i < plan.written.size(); ++i)
+                        plan.written[i] =
+                            char(savedWritten[i] || innerWritten[i]);
                     // 文ノルム積: 内側ループ分は innerBound の t 乗
                     i128 f = 1;
                     for (int64_t i = 0; i < t; ++i) {
@@ -544,7 +622,7 @@ std::optional<MatPowPlan> analyzeMatPow(Blocks& blocks, const Block* loop,
     const Block* head = blocks.getBlock(sub->block);
     if (!head) return reject("body head missing");
 
-    Analyzer an{blocks, {}, {}, 1, {}, 0, true};
+    Analyzer an{blocks, {}, {}, {}, 1, {}, 0, true};
 
     // pass 0: 全変数を登録して k を固定
     an.collectChain(head);

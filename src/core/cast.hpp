@@ -25,6 +25,9 @@ SStr*  toString(Value v);        // 常に非 null。空文字列は len=0 SStr
 Value  toStringValue(Value v);   // 空文字列は kEmptyStr シングルトン
 SStr*  smallIntString(double d); // cached common integer range, else nullptr
 double compare(Value v1, Value v2);
+/// cast::compare と同じ「このオペランドが数値比較へ参加するか」。
+/// 文字列パースキャッシュを必要に応じて一度だけ初期化する。
+bool numericCompareOperand(Value v, double& n);
 bool   isInt(Value v);
 bool   isWhiteSpace(Value v);
 

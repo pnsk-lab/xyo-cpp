@@ -149,6 +149,8 @@ inline bool knownPotentiallyYieldingHelper(llvm::StringRef name) {
         "xyo_ctl_deleteclone", "xyo_snd_playwait",
         "xyo_snd_seteffect", "xyo_snd_changeeffect",
         "xyo_snd_setvolume", "xyo_snd_changevolume",
+        "xyo_music_playnote", "xyo_music_playdrum",
+        "xyo_music_mididrum", "xyo_music_rest",
         "xyo_rt_async_reporter_rooted",
     };
     for (const char* helper : helpers)

@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
     if (!in) { std::cerr << "cannot open " << argv[1] << '\n'; return 2; }
     const std::vector<unsigned char> bytes(
         (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    auto* result = xyo_browser_ir_compile(bytes.data(), bytes.size());
+    auto* result = xyo_browser_ir_compile(bytes.data(), bytes.size(), -1, nullptr);
     if (!xyo_browser_ir_ok(result)) {
         std::cerr << xyo_browser_ir_error(result) << '\n';
         xyo_browser_ir_destroy(result);
