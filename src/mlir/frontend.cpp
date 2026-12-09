@@ -180,11 +180,11 @@ bool blockNumericExpr(const Blocks& tb, const xyo::Block* b,
         op == "math_angle") {
         auto it = b->fields.find("NUM");
         if (it == b->fields.end()) return false;
-        // project.json では NUM も文字列。フロントは数値に変換して const に
-        // するので、数値として読めるものは数値式として扱う。
-        if (it->second.value.isNumber()) return true;
-        return it->second.value.isString() &&
-               !std::isnan(xyo::cast::toNumberOrNaN(it->second.value));
+        // data_setvariableto は shadow の生の Value を保存する。project.json
+        // 由来の NUM="1" は数値に読めても文字列 "1" なので、set の結果を
+        // 数値専用変数の証明には使えない（算術 op 側は常に数値を返すため
+        // ここで文字列 literal を数値式へ扱う必要はない）。
+        return it->second.value.isNumber();
     }
     if (op == "data_variable") {
         auto it = b->fields.find("VARIABLE");
@@ -256,6 +256,9 @@ void computeNumericTypes(Runtime& runtime, Target* target, Blocks* blocks,
                     if (it == blk.fields.end() || it->second.id.empty())
                         continue;
                     if (!vars.count(it->second.id)) continue;
+                    // change-by は入力の storage type に関係なく結果を
+                    // 数値へ coercion して書く。set だけは生の入力型を残す。
+                    if (op == "data_changevariableby") continue;
                     const xyo::Block* vin =
                         resolveInputBlock(tb, blk, "VALUE");
                     if (!blockNumericExpr(tb, vin, vars, lists)) badVars.insert(it->second.id);

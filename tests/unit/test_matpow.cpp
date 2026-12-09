@@ -880,8 +880,10 @@ void testRunRoundIdentity() {
 
 void testRunDynamicInner() {
     // repeat n { repeat k { change x by 1 } } with k = 3 → x = 3n
-    std::string init = initSet("init0", "x", "vx", "0", "init1") +
-                       initSet("init1", "k", "vk", "3", "last") +
+    // x/k はプロジェクト変数の素の数値初期値を使う。set の数値 shadow は
+    // 文字列を保存するため、それで初期化すると動的内側ループの 0 回/正回数で
+    // 型が分岐し、matpow は正しく逐次 fallback を選ぶ（後述の別テスト）。
+    std::string init = initSet("init0", "t", "vt", "0", "last") +
                        initSet("last", "a", "va", "0", "loop");
     std::string body = std::string(R"JSON("body0": {
         "opcode": "control_repeat", "next": null, "parent": "loop",
@@ -892,7 +894,7 @@ void testRunDynamicInner() {
               "inputs": {}, "fields": {"VARIABLE": ["k", "vk"]},
               "topLevel": false, "shadow": false},)JSON") +
         changeStmt("inner0", "x", "vx", numInput("1"), "");
-    RunResult r = runProject(init, body, "1000");
+    RunResult r = runProject(init, body, "1000", {{"vx", "0"}, {"vk", "3"}});
     CHECK(r.ok);
     CHECK_EQ(r.x, 3000.0);
 #ifndef XYO_JIT_DISABLED
