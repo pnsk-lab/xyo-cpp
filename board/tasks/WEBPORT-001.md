@@ -30,6 +30,10 @@ updated: 2026-12-09
 - [x] browser LLVM に MLIR frontend・intra-script Mega goto/partial fusion・LLVM optimization・AOT side-module cache を統合
 - [x] WebGPU stage compositor（SDL authoritative pixels→WGSL full-stage pipeline）と full-frame readback validation
 - [x] reload 時の SDL canvas/runtime lifecycle 修正と AOT cache-hit E2E
+- [x] music extension の timed block begin+yield 展開で browser LLVM compile 可能化
+- [x] macOS/LLVM23: matpow 隣接定数ストアの ORC 誤マージ回避（constant global 化）、両アーキテクチャ xyo-tests pass
+- [x] 型正確性: matpow 条件付き型合成・文字列型保持、MLIR box 入口ガードの正準整数文字列限定、他スレッド非整数書き込みの box 昇格拒否（Devin Review 14 finding 全 triage）
+- [x] CI 全 7 ジョブ pass（Linux ×3・macOS 両 arch・Windows・nested continuation）
 
 ## Files / dependencies
 
