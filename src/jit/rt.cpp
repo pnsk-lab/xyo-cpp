@@ -412,6 +412,32 @@ double xyo_to_num_uncached(SStr* str) {
 int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg) {
     double number = 0.0;
     if (!cast::numericCompareOperand(toV(bits), number)) return 0;
+    // 整数輸送は storage type を数値へ変える。正準形の整数文字列は数値と
+    // 観測的に区別がつかない（全ての読みは数値 parse か正準文字列化を
+    // 通る）が、非正準形（"01"・" 4"・"4.0" 等）は join やリスト内容で
+    // 文字列型が観測できるため、ガードで弾き float ループへ落とす。
+    // boolean も数値 1/0 として扱われるが、join 等では "true"/"false"
+    // と観測できるので数値への暗黙変換はできない。数値か正準整数文字列
+    // だけを受け入れる。
+    if (!toV(bits).isNumber() && !toV(bits).isString()) return 0;
+    if (toV(bits).isString()) {
+        SStr* s = toV(bits).asStrPtr();
+        if (!s || s->len == 0 || s->len > 12) return 0;
+        size_t i = 0;
+        const char16_t u0 = s->unitAt(0);
+        if (u0 == u'-') {
+            if (s->len == 1) return 0;
+            i = 1;
+        }
+        // 先行ゼロは非正準（"0" 自体だけは正準）。"-0" は数値側の
+        // -0.0 検査で既に弾かれるが、文字列形式としても正準でない。
+        if (s->unitAt(i) == u'0' && (i + 1 != s->len || u0 == u'-'))
+            return 0;
+        for (; i < s->len; ++i) {
+            const char16_t ch = s->unitAt(i);
+            if (ch < u'0' || ch > u'9') return 0;
+        }
+    }
     if (!std::isfinite(number) || number != std::trunc(number)) return 0;
     if (std::bit_cast<uint64_t>(number) == 0x8000000000000000ULL) return 0;
     constexpr double kBound = 1073741824.0; // 2^30
