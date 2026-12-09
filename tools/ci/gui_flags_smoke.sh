@@ -6,7 +6,8 @@ if [ "$#" -gt 0 ]; then bin="$1"; else bin="build/xyo"; fi
 test -x "$bin"
 mkdir -p build
 work="$(mktemp -d "$PWD/build/gui-flags-smoke.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# 失敗時に検証ログを残す（CI では無出力の exit 1 だと原因を追えない）。
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then for f in "$work"/*.log; do [ -f "$f" ] && { echo "== $f"; tail -40 "$f"; }; done; fi; rm -rf "$work"' EXIT
 
 # Qt6 の無いビルドではランチャーがスタブなので、
 # フラグ永続化の検証はスキップする。
