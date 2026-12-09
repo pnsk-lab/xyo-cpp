@@ -1459,16 +1459,10 @@ struct Promoter {
         if (n == "xyo.const") {
             uint64_t bits = 0;
             if (!constBits(op, &bits)) return false;
-            if (isNumericBits(bits)) return true;
-            // 正準形の整数文字列（s:"1" 等）も可。Scratch の数値
-            // リテラル shadow は生文字列のまま const になるため、
-            // `change i by 1` の典型形がここで落ちていた。
-            // intLiteralBits が toString での往復を保証しているため、
-            // i32 経由で数値化して格納しても観測可能な表現は変わらない
-            // （格納側は const なら rawBits、読みは to_int で同一）。
-            // 非正準形（" 1"・"1.0"・""）は従来どおり不可。
-            int64_t dummy = 0;
-            return intLiteralBits(bits, &dummy);
+            // 整数輸送は store を数値 bits へ変える。正準形の整数文字列
+            // （s:"1"）は数値として読めても storage type が違うので、
+            // set/copy でそのまま残る限り数値 Value 確定とはみなせない。
+            return isNumericBits(bits);
         }
         if (n == "xyo.const.f64") return true;
         if (n == "xyo.getvar") {
@@ -1481,19 +1475,18 @@ struct Promoter {
             (n.size() > 2 && n.compare(n.size() - 2, 2, ".i") == 0 &&
              n != "xyo.list.item.i" && n != "xyo.list.itemnum.i"))
             return true;
-        // 四則・mod・round・from_num・from_bool は常に数値を返す。
+        // 四則・mod・round・from_num 等はオペランドの storage type に
+        // 関係なく必ず数値 Value を返す。整数性と範囲は直前の
+        // evalIntValue が証明済みなので、ここでオペランドへ raw bits の
+        // 数値性まで要求すると `change i by "1"` のような正しい形まで
+        // 落ちる。逆に boolval/num_ok は boolean Value なので数値とは
+        // みなさない。
         if (n == "xyo.add" || n == "xyo.sub" || n == "xyo.mul" ||
             n == "xyo.div" || n == "xyo.mod" || n == "xyo.round" ||
-            n == "xyo.from_num" || n == "xyo.boolval" ||
-            n == "xyo.mathop" || n == "xyo.list.len" ||
-            n == "xyo.list.itemnum" || n == "xyo.strlen" ||
-            n == "xyo.num_ok") {
-            for (const Value& u : op->operands)
-                if (u.type == Type::value() &&
-                    !exactIntOperand(u, iv, depth + 1))
-                    return false;
+            n == "xyo.from_num" || n == "xyo.mathop" ||
+            n == "xyo.list.len" || n == "xyo.list.itemnum" ||
+            n == "xyo.strlen")
             return true;
-        }
         // select/if の両分岐が数値確定なら数値。
         if (n == "xyo.select" && op->operands.size() == 3)
             return exactIntOperand(op->operands[1], iv, depth + 1) &&
@@ -1953,7 +1946,12 @@ struct Promoter {
         }
         std::unordered_set<std::string> active;
         for (auto& [id, c] : cands)
-            if (m.intEligibleVars.count(id)) active.insert(id);
+            // 整数値だけでなく storage type も数値と証明できる変数だけを
+            // i32/i64 輸送する。intEligibleVars は canonical integer string
+            // を整数値として許すが、そのままでは set/copy の文字列型を
+            // 数値へ変えてしまうため、numericVars との交差を使う。
+            if (m.intEligibleVars.count(id) && m.numericVars.count(id))
+                active.insert(id);
         if (active.empty()) {
             intTrace("no eligible cands (%s)", std::string());
             return false;
