@@ -230,7 +230,20 @@ void computeNumericTypes(Runtime& runtime, Target* target, Blocks* blocks,
     for (const auto& [vid, var] : target->variables) {
         if (var.isCloud || sliders.count(vid)) continue;
         if (var.type == Variable::kListType) {
-            lists.insert(vid);
+            // set/add は生の Value を保存するので、初期要素に文字列や
+            // boolean が混ざるリストは数値専用と証明できない。空リストは
+            // この時点では vacuous に数値専用だが、後続の全ストアも
+            // 不動点で検査する。
+            bool numericInit = true;
+            if (var.list) {
+                for (uint32_t i = 0; i < var.list->len; ++i) {
+                    if (!var.list->items[i].isNumber()) {
+                        numericInit = false;
+                        break;
+                    }
+                }
+            }
+            if (numericInit) lists.insert(vid);
         } else {
             // 初期値が素の数値であること（数値文字列・bool・空文字は不可）。
             if (var.value.isNumber()) vars.insert(vid);
@@ -262,6 +275,16 @@ void computeNumericTypes(Runtime& runtime, Target* target, Blocks* blocks,
                     const xyo::Block* vin =
                         resolveInputBlock(tb, blk, "VALUE");
                     if (!blockNumericExpr(tb, vin, vars, lists)) badVars.insert(it->second.id);
+                    continue;
+                }
+                if (op == "control_for_each") {
+                    // for-each は反復開始時に VARIABLE へ要素を暗黙代入する。
+                    // 要素型を証明できないばかりか、0 回反復では入口型が
+                    // 残るため、単一の storage type 証明には使えない。
+                    auto it = blk.fields.find("VARIABLE");
+                    if (it != blk.fields.end() && !it->second.id.empty() &&
+                        vars.count(it->second.id))
+                        badVars.insert(it->second.id);
                     continue;
                 }
                 if (op == "data_addtolist" || op == "data_insertatlist" ||
