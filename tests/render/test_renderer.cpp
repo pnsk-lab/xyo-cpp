@@ -1247,6 +1247,89 @@ int test_stamp_ghost_and_hidden() {
     return g_fail;
 }
 
+int test_stamp_effects_gpu_parity() {
+    Runtime rt;
+    CHECK(loadProject(rt, R"JSON([{"assetId":"fx","name":"fx",
+        "dataFormat":"svg","md5ext":"fx.svg","bitmapResolution":1,
+        "rotationCenterX":4,"rotationCenterY":4}])JSON"));
+    Target* sp = spriteOf(rt);
+    CHECK(sp != nullptr);
+    if (!sp) return g_fail;
+    const char* kPattern =
+        R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect width="8" height="8" fill="#808080"/><rect x="0" y="0" width="4" height="4" fill="#ff0000"/><rect x="4" y="0" width="4" height="4" fill="#00ff00" fill-opacity="0.75"/><rect x="0" y="4" width="4" height="4" fill="#0000ff" fill-opacity="0.5"/><rect x="4" y="4" width="4" height="4" fill="#ffff00" fill-opacity="0.25"/></svg>)SVG";
+    setCostumeData(sp, 0, kPattern, std::strlen(kPattern));
+    SdlRenderer ren;
+    CHECK(ren.init(rt, 1));
+    rt.renderer = &ren;
+    const int penSkin = ren.createPenSkin();
+    const int id = sp->drawableID;
+    sp->direction = 90.0;
+
+    struct Case {
+        double color, fisheye, whirl, pixelate, mosaic, brightness, ghost;
+    };
+    const Case cases[] = {
+        {40, 0, 0, 0, 0, 20, 25},
+        {-60, 0, 0, 0, 0, -20, 0},
+        {120, 80, 0, 0, 0, -30, 50},
+        {200, -30, 0, 0, 0, 0, 0},
+        {0, 60, 35, 20, 20, 10, 10},
+    };
+    const size_t bytes = size_t(TA::penW(ren)) * TA::penH(ren) * 4;
+    std::vector<uint8_t> cpu(bytes), gpu(bytes);
+    for (const Case& c : cases) {
+        sp->effects["color"] = c.color;
+        sp->effects["fisheye"] = c.fisheye;
+        sp->effects["whirl"] = c.whirl;
+        sp->effects["pixelate"] = c.pixelate;
+        sp->effects["mosaic"] = c.mosaic;
+        sp->effects["brightness"] = c.brightness;
+        sp->effects["ghost"] = c.ghost;
+
+        setenv("XYO_PEN_STAMP_CPU", "1", 1);
+        ren.penClear(penSkin);
+        ren.penStamp(penSkin, id);
+        std::memcpy(cpu.data(), TA::penPx(ren), bytes);
+        unsetenv("XYO_PEN_STAMP_CPU");
+        ren.penClear(penSkin);
+        ren.penStamp(penSkin, id);
+        std::memcpy(gpu.data(), TA::penPx(ren), bytes);
+
+        int maxDiff = 0, diffBytes = 0, first = -1;
+        for (size_t i = 0; i < bytes; ++i) {
+            const int d = std::abs(int(cpu[i]) - int(gpu[i]));
+            if (d) {
+                ++diffBytes;
+                if (first < 0) first = int(i);
+            }
+            maxDiff = std::max(maxDiff, d);
+        }
+        if (maxDiff > 2) {
+            std::printf("stamp-fx-parity case=(%g,%g,%g,%g,%g,%g,%g) max=%d bytes=%d first=%d\n",
+                        c.color, c.fisheye, c.whirl, c.pixelate, c.mosaic,
+                        c.brightness, c.ghost, maxDiff, diffBytes, first);
+            int shown = 0;
+            for (size_t i = 0; i < bytes && shown < 8; i += 4) {
+                bool different = false;
+                for (int ch = 0; ch < 4; ++ch)
+                    if (cpu[i + ch] != gpu[i + ch]) different = true;
+                if (!different) continue;
+                const int pw = TA::penW(ren);
+                const int x = int((i / 4) % size_t(pw));
+                const int y = int((i / 4) / size_t(pw));
+                std::printf("  xy=(%d,%d) cpu=(%d,%d,%d,%d) gpu=(%d,%d,%d,%d)\n",
+                            x, y, cpu[i], cpu[i+1], cpu[i+2], cpu[i+3],
+                            gpu[i], gpu[i+1], gpu[i+2], gpu[i+3]);
+                ++shown;
+            }
+        }
+        CHECK(maxDiff <= 2);
+    }
+    unsetenv("XYO_PEN_STAMP_CPU");
+    std::printf("stamp-fx-parity: %d checks, %d failures\n", g_checks, g_fail);
+    return g_fail;
+}
+
 int test_svg_text_usage() {
     Runtime rt;
     CHECK(loadProject(rt, R"JSON([{"assetId":"u","name":"u",
@@ -1892,6 +1975,7 @@ int main() {
     }
     if (std::getenv("XYO_TEST_STAMP_ONLY")) {
         test_stamp_ghost_and_hidden();
+        test_stamp_effects_gpu_parity();
         test_svg_text_usage();
         std::printf("stamp-only: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
@@ -1917,6 +2001,7 @@ int main() {
     test_svg_bad_decode();
     test_svg_text_usage();
     test_stamp_ghost_and_hidden();
+    test_stamp_effects_gpu_parity();
     test_fence_empty_point();
     test_fence_aabb();
     test_pen_border_fenced();

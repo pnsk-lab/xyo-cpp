@@ -222,6 +222,7 @@ private:
             void* tex = nullptr;   // SDL_Texture*
         };
         std::unordered_map<std::string, FxVariant> fx;
+        SDL_Texture* gpuStampFxTex = nullptr;
     };
     struct Drawable {
         int id = -1;

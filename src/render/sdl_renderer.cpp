@@ -320,6 +320,7 @@ struct SdlRenderer::GlPen {
     GLint stampCanvas = -1, stampCenter = -1, stampPivot = -1;
     GLint stampSize = -1, stampRotation = -1, stampScale = -1;
     GLint stampFlip = -1, stampSampler = -1;
+    GLint stampFxA = -1, stampFxB = -1;
     float* rec = nullptr;
     size_t recLen = 0, recCap = 0;   // recLen は float 数
     size_t recStrokes = 0;
@@ -820,6 +821,8 @@ const SdlRenderer::Drawable* SdlRenderer::drawableFor(int id) const {
 void SdlRenderer::freeSkin(Skin& s) {
     if (s.tex) SDL_DestroyTexture(s.tex);
     s.tex = nullptr;
+    if (s.gpuStampFxTex) SDL_DestroyTexture(s.gpuStampFxTex);
+    s.gpuStampFxTex = nullptr;
     for (auto& [k, v] : s.fx)
         if (v.tex) SDL_DestroyTexture(static_cast<SDL_Texture*>(v.tex));
     s.fx.clear();
@@ -2317,11 +2320,73 @@ void main() {
 
 const char* kStampFsCore = R"GLSL(#version 330 core
 uniform sampler2D uSource;
+uniform vec2 uSize;
+uniform vec4 uFxA;
+uniform vec4 uFxB;
 in vec2 vUV;
 out vec4 outColor;
+
+vec3 stampRgbToHsv(vec3 rgb) {
+    float t1x, t1y, t1z, w;
+    if (rgb.b > rgb.g) {
+        t1x = rgb.b; t1y = rgb.g; t1z = -1.0 / 3.0; w = 2.0 / 3.0;
+    } else {
+        t1x = rgb.g; t1y = rgb.b; t1z = 0.0; w = -1.0;
+    }
+    float M, y, z, other;
+    if (rgb.r > t1x) {
+        M = rgb.r; y = t1y; z = t1z; other = t1x;
+    } else {
+        M = t1x; y = t1y; z = w; other = rgb.r;
+    }
+    float C = M - min(y, other);
+    return vec3(abs(z + (other - y) / (6.0 * C + 0.001)),
+                C / (M + 0.001), M);
+}
+
+vec3 stampHsvToRgb(vec3 hsv) {
+    vec3 rgb = clamp(vec3(abs(hsv.x * 6.0 - 3.0) - 1.0,
+                          2.0 - abs(hsv.x * 6.0 - 2.0),
+                          2.0 - abs(hsv.x * 6.0 - 4.0)), 0.0, 1.0);
+    float c = hsv.z * hsv.y;
+    return rgb * c + hsv.z - c;
+}
+
 void main() {
-    vec4 color = texture(uSource, vUV);
+    vec2 uv = vUV;
+    if (uFxB.x > 1.0 || uFxA.w > 0.001 || uFxA.z != 0.0 || uFxA.y != 1.0)
+        uv = (floor(uv * uSize) + 0.5) / uSize;
+    if (uFxB.x > 1.0) uv = fract(uv * uFxB.x);
+    if (uFxA.w > 0.001) {
+        vec2 cells = uSize / uFxA.w;
+        uv = (floor(uv * cells) + 0.5) / cells;
+    }
+    if (uFxA.z != 0.0) {
+        vec2 offset = uv - 0.5;
+        float factor = max(1.0 - length(offset) / 0.5, 0.0);
+        float angle = uFxA.z * factor * factor;
+        float cs = cos(angle), sn = sin(angle);
+        uv = vec2(cs * offset.x + sn * offset.y,
+                  -sn * offset.x + cs * offset.y) + 0.5;
+    }
+    if (uFxA.y != 1.0) {
+        vec2 v = (uv - 0.5) * 2.0;
+        float lengthV = length(v) + 1e-9;
+        float radius = pow(min(lengthV, 1.0), uFxA.y) * max(1.0, lengthV);
+        uv = 0.5 + 0.5 * radius * v / lengthV;
+    }
+    vec4 color = texture(uSource, clamp(uv, 0.0, 1.0));
+    color.a = floor(clamp(color.a * uFxB.z, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     if (color.a < (10.0 / 255.0)) discard;
+    if (uFxB.w != 0.0) {
+        vec3 hsv = stampRgbToHsv(color.rgb);
+        if (hsv.z < 0.055) hsv = vec3(0.0, 1.0, 0.055);
+        else if (hsv.y < 0.09) hsv = vec3(0.0, 0.09, hsv.z);
+        hsv.x = mod(hsv.x + uFxA.x, 1.0);
+        color.rgb = stampHsvToRgb(hsv);
+    }
+    if (uFxB.y != 0.0) color.rgb = clamp(color.rgb + uFxB.y, 0.0, 1.0);
+    color.rgb = floor(clamp(color.rgb, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     outColor = vec4(color.rgb * color.a, color.a);
 }
 )GLSL";
@@ -2902,73 +2967,114 @@ bool SdlRenderer::initGlPen() {
 
 // Fast stamping for a shared OpenGL pen FBO. This writes the same
 // premultiplied composited pixels as penBlendPx without transferring the
-// pen layer back to CPU. All texture effects are already applied to source.
+// pen layer back to CPU.
 bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     if (!penGpu() || !glPen_->shared || !sdlGlCtx_ ||
         std::getenv("XYO_PEN_STAMP_CPU")) return false;
     GlPen& g = *glPen_;
-    if (SDL_GL_MakeCurrent(window_, g.ctx) != 0) return false;
-    GLint version = 0, minor = 0;
-    glGetIntegerv(GL_MAJOR_VERSION, &version);
-    glGetIntegerv(GL_MINOR_VERSION, &minor);
-    if (version < 3 || (version == 3 && minor < 3)) {
-        SDL_GL_MakeCurrent(window_, sdlGlCtx_);
-        return false;
-    }
-    if (!g.stampProg) {
-        GLuint vs = penCompileShader(GL_VERTEX_SHADER, kStampVsCore);
-        GLuint fs = penCompileShader(GL_FRAGMENT_SHADER, kStampFsCore);
-        if (vs && fs) {
-            GLuint prog = glCreateProgram();
-            glAttachShader(prog, vs);
-            glAttachShader(prog, fs);
-            glLinkProgram(prog);
-            GLint linked = 0;
-            glGetProgramiv(prog, GL_LINK_STATUS, &linked);
-            if (linked) {
-                g.stampProg = prog;
-                glGenVertexArrays(1, &g.stampVao);
-                g.stampCanvas = glGetUniformLocation(prog, "uCanvas");
-                g.stampCenter = glGetUniformLocation(prog, "uCenter");
-                g.stampPivot = glGetUniformLocation(prog, "uPivot");
-                g.stampSize = glGetUniformLocation(prog, "uSize");
-                g.stampRotation = glGetUniformLocation(prog, "uRot");
-                g.stampScale = glGetUniformLocation(prog, "uScale");
-                g.stampFlip = glGetUniformLocation(prog, "uFlip");
-                g.stampSampler = glGetUniformLocation(prog, "uSource");
-            } else {
-                if (std::getenv("XYO_DEBUG")) {
-                    char log[1024]{};
-                    glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-                    std::fprintf(stderr, "GL stamp shader link: %s\n", log);
-                }
-                glDeleteProgram(prog);
-            }
+    if (!g.stampProg || !g.stampVao) {
+        if (SDL_GL_MakeCurrent(window_, g.ctx) != 0) return false;
+        GLint version = 0, minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &version);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (version < 3 || (version == 3 && minor < 3)) {
+            SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+            return false;
         }
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
+        if (!g.stampProg) {
+            GLuint vs = penCompileShader(GL_VERTEX_SHADER, kStampVsCore);
+            GLuint fs = penCompileShader(GL_FRAGMENT_SHADER, kStampFsCore);
+            if (vs && fs) {
+                GLuint prog = glCreateProgram();
+                glAttachShader(prog, vs);
+                glAttachShader(prog, fs);
+                glLinkProgram(prog);
+                GLint linked = 0;
+                glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+                if (linked) {
+                    g.stampProg = prog;
+                    glGenVertexArrays(1, &g.stampVao);
+                    g.stampCanvas = glGetUniformLocation(prog, "uCanvas");
+                    g.stampCenter = glGetUniformLocation(prog, "uCenter");
+                    g.stampPivot = glGetUniformLocation(prog, "uPivot");
+                    g.stampSize = glGetUniformLocation(prog, "uSize");
+                    g.stampRotation = glGetUniformLocation(prog, "uRot");
+                    g.stampScale = glGetUniformLocation(prog, "uScale");
+                    g.stampFlip = glGetUniformLocation(prog, "uFlip");
+                    g.stampSampler = glGetUniformLocation(prog, "uSource");
+                    g.stampFxA = glGetUniformLocation(prog, "uFxA");
+                    g.stampFxB = glGetUniformLocation(prog, "uFxB");
+                } else {
+                    if (std::getenv("XYO_DEBUG")) {
+                        char log[1024]{};
+                        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+                        std::fprintf(stderr, "GL stamp shader link: %s\n", log);
+                    }
+                    glDeleteProgram(prog);
+                }
+            }
+            if (vs) glDeleteShader(vs);
+            if (fs) glDeleteShader(fs);
+        }
     }
     if (!g.stampProg || !g.stampVao) {
         SDL_GL_MakeCurrent(window_, sdlGlCtx_);
         return false;
     }
-    // Preserve sprite effects for stamp parity. The GL path only replaces
-    // the final pixel-by-pixel sampling/compositing work.
-    Rendered rendered;
-    const Rendered* image = renderedFor(d.target, &skin, &rendered);
     DrawXform f;
-    if (!image || !image->tex || !xformFor(d, skin, f)) {
+    if (!skin.tex || !xformFor(d, skin, f)) {
         SDL_GL_MakeCurrent(window_, sdlGlCtx_);
         return false;
+    }
+    const GraphicEffects& effects = d.target->effects;
+    const double rawColor = effects.get("color");
+    const float fxColor = static_cast<float>(std::fmod(rawColor / 200.0, 1.0));
+    const float fxFisheye = static_cast<float>(
+        std::max(0.0, (effects.get("fisheye") + 100.0) / 100.0));
+    const float fxWhirl = static_cast<float>(
+        -effects.get("whirl") * 3.14159265358979323846 / 180.0);
+    const float fxPixelate = static_cast<float>(
+        std::abs(effects.get("pixelate")) / 10.0);
+    const float fxMosaic = static_cast<float>(std::clamp(
+        std::round((std::abs(effects.get("mosaic")) + 10.0) / 10.0),
+        1.0, 512.0));
+    const float fxBrightness = static_cast<float>(
+        std::clamp(effects.get("brightness"), -100.0, 100.0) / 100.0);
+    const float fxGhostAlpha = static_cast<float>(
+        1.0 - std::clamp(effects.get("ghost"), 0.0, 100.0) / 100.0);
+    const bool spatialFx = fxMosaic > 1.0f || fxPixelate > 0.001f ||
+                           fxWhirl != 0.0f || fxFisheye != 1.0f;
+    if (effects.anyActive() && highQualityPen_ && penScale_ > 1.0) {
+        SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+        return false;
+    }
+    bool materializeFx = rawColor != 0.0 || fxBrightness != 0.0f || spatialFx;
+    SDL_Texture* sourceTex = skin.tex;
+    if (materializeFx) {
+        if (SDL_GL_MakeCurrent(window_, sdlGlCtx_) != 0) return false;
+        if (!gpuEffects_) gpuEffects_ = std::make_unique<GlEffects>();
+        Skin* mutSkin = const_cast<Skin*>(&skin);
+        if (!mutSkin->gpuStampFxTex) {
+            mutSkin->gpuStampFxTex = SDL_CreateTexture(
+                renderer_, SDL_PIXELFORMAT_RGBA32,
+                SDL_TEXTUREACCESS_TARGET, skin.w, skin.h);
+        }
+        if (mutSkin->gpuStampFxTex && gpuEffects_->available(renderer_) &&
+            gpuEffects_->apply(renderer_, skin.tex, mutSkin->gpuStampFxTex,
+                               skin.w, skin.h, effects)) {
+            sourceTex = mutSkin->gpuStampFxTex;
+        } else {
+            materializeFx = false;
+        }
     }
     // Before querying SDL's GL handle, finish its queued drawing commands.
     SDL_RenderFlush(renderer_);
     if (SDL_GL_MakeCurrent(window_, sdlGlCtx_) != 0) return false;
     GLfloat uvX = 1.0f, uvY = 1.0f;
-    if (SDL_GL_BindTexture(image->tex, &uvX, &uvY) != 0) return false;
+    if (SDL_GL_BindTexture(sourceTex, &uvX, &uvY) != 0) return false;
     GLint input = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &input);
-    SDL_GL_UnbindTexture(image->tex);
+    SDL_GL_UnbindTexture(sourceTex);
     if (input <= 0 || uvX != 1.0f || uvY != 1.0f) return false;
 
     // A point/line may have been queued before the stamp.
@@ -2999,10 +3105,12 @@ bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &oldFilterMag);
     // In HQ mode a low-resolution costume should interpolate when stamped
     // to the higher resolution pen buffer, instead of becoming blocky.
+    const bool sampleLinear = (highQualityPen_ && penScale_ > 1.0) ||
+                              (!materializeFx && spatialFx);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    highQualityPen_ ? GL_LINEAR : GL_NEAREST);
+                    sampleLinear ? GL_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    highQualityPen_ ? GL_LINEAR : GL_NEAREST);
+                    sampleLinear ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     glViewport(0, 0, penW_, penH_);
     glEnable(GL_BLEND);
@@ -3016,10 +3124,20 @@ bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     glUniform2f(g.stampCenter, float(f.cx), float(f.cy));
     glUniform2f(g.stampPivot, float(skin.rcx * skin.scale),
                 float(skin.rcy * skin.scale));
-    glUniform2f(g.stampSize, float(image->w), float(image->h));
+    glUniform2f(g.stampSize, float(skin.w), float(skin.h));
     glUniform2f(g.stampRotation, float(f.cos), float(f.sin));
     glUniform1f(g.stampScale, float(f.k));
     glUniform1f(g.stampFlip, float(f.dirScaleX));
+    glUniform4f(g.stampFxA,
+                materializeFx ? 0.0f : fxColor,
+                materializeFx ? 1.0f : fxFisheye,
+                materializeFx ? 0.0f : fxWhirl,
+                materializeFx ? 0.0f : fxPixelate);
+    glUniform4f(g.stampFxB,
+                materializeFx ? 1.0f : fxMosaic,
+                materializeFx ? 0.0f : fxBrightness,
+                materializeFx ? 1.0f : fxGhostAlpha,
+                (!materializeFx && rawColor != 0.0) ? 1.0f : 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     g.fboDirty = true;
     g.sdlTexDirty = true;
