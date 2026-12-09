@@ -92,7 +92,7 @@ jobs:
         with:
           llvm: ${{ env.LLVM_LATEST }}
           llvm_apt: "true"
-          extra: libsdl2-dev librsvg2-dev libgl-dev glslc qt6-base-dev qt6-declarative-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtqml-workerscript qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml qml6-module-qtquick-shapes
+          extra: libsdl2-dev librsvg2-dev libgl-dev glslc libcurl4-openssl-dev qt6-base-dev qt6-declarative-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtqml-workerscript qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml qml6-module-qtquick-shapes
 
       - name: Configure
         run: |
@@ -159,7 +159,7 @@ jobs:
         with:
           llvm: ${{ env.LLVM_LATEST }}
           llvm_apt: "true"
-          extra: libsdl2-dev libgl-dev glslc
+          extra: libsdl2-dev libgl-dev glslc libcurl4-openssl-dev
 
       # A clean checkout must contain all 38 CTest fixtures and 9 native
       # harness sources, not just their CMake registration.
