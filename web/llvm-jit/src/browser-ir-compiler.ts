@@ -27,7 +27,8 @@ function readString(module: XyoBrowserIrModule, ptr: number, limit: number): str
  * No C++ compiler artifact is bundled; a missing build is not substituted for one.
  */
 export class BrowserIrCompiler {
-  constructor(private readonly module: XyoBrowserIrModule) {}
+  constructor(private readonly module: XyoBrowserIrModule,
+              readonly fingerprint = 'unknown') {}
 
   compile(sb3: Uint8Array, hostDescriptor: string, expectedTarget = -1, hat?: string, entryName?: string): RuntimeIR {
     if (!sb3.length || sb3.length > 16 * 1024 * 1024) throw Error('SB3 exceeds C++ compiler input limit');

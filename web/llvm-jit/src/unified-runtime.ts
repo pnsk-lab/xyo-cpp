@@ -298,7 +298,7 @@ export class UnifiedSB3Executor {
       }
       for (const script of hats) {
         try {
-          const cacheKey = await sharedSideModuleCache.key(sb3, descriptor, script.target, script.hat);
+          const cacheKey = await sharedSideModuleCache.key(sb3, descriptor + '\0irgen:' + (this.cppCompiler?.fingerprint ?? 'none'), script.target, script.hat);
           const entryName = 'xyo_browser_script_' +
             (cacheKey ? cacheKey.slice(0, 16) : script.target + '_' + compiled.length);
           let scriptIr: RuntimeIR;
