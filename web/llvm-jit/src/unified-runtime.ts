@@ -159,6 +159,7 @@ export class UnifiedSB3Executor {
   private entry = 0;
   private compiledSides: CompiledSide[] = [];
   private disposed = false;
+  private legacySideCounter = 0;
   private compiled = false;
   private frontend: RuntimeIR['source'] | undefined;
   private fallbackDiagnostic: string | undefined;
@@ -341,7 +342,11 @@ export class UnifiedSB3Executor {
           const item = compiled[index]!;
           if (!this.withCString(item.hat, p => this.m._xyo_llvm_prepare(this.handle, p))) throw this.error();
           if (!this.m._xyo_llvm_expect_slots(this.handle, item.ir.slots.length)) throw Error('expected slots rejected');
-          const path = '/xyo-compiled-side-' + index + '.wasm';
+          // MEMFS paths are Emscripten's dlopen cache keys. Use the content-
+          // addressed export name rather than the script ordinal: reloading a
+          // different project at the same ordinal must never resolve to the
+          // previous project's side module.
+          const path = '/xyo-compiled-side-' + item.exportName + '.wasm';
           this.m.FS.writeFile(path, item.side);
           const opened = this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
           if (!opened) throw this.error();
@@ -432,8 +437,11 @@ export class UnifiedSB3Executor {
     try {
       if (!this.withCString(ir.hat, p => this.m._xyo_llvm_prepare(this.handle, p))) throw this.error();
       if (!this.m._xyo_llvm_expect_slots(this.handle, ir.slots.length)) throw Error('expected slots rejected');
-      this.m.FS.writeFile('/xyo-compiled-side.wasm', side);
-      const opened = this.withCString('/xyo-compiled-side.wasm', p => this.m._xyo_llvm_dlopen(this.handle, p));
+      const descriptor = this.readCString(this.m._xyo_browser_abi_descriptor());
+      const moduleKey = await sharedSideModuleCache.key(sb3, descriptor, -1, 'legacy');
+      const path = '/xyo-compiled-side-' + (moduleKey ?? 'uncached-' + (++this.legacySideCounter)) + '.wasm';
+      this.m.FS.writeFile(path, side);
+      const opened = this.withCString(path, p => this.m._xyo_llvm_dlopen(this.handle, p));
       if (!opened) throw this.error();
       const sym = (name: string): number => this.withCString(name, p => this.m._xyo_llvm_dlsym(opened, p));
       for (const slot of ir.slots) {

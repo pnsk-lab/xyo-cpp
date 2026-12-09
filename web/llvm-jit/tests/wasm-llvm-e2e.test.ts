@@ -42,6 +42,19 @@ const input = zipSync({ 'project.json': strToU8(JSON.stringify({
   monitors: [], extensions: [], meta: { semver: '3.0.0' },
 })) });
 
+const inputOther = zipSync({ 'project.json': strToU8(JSON.stringify({
+  targets: [{
+    isStage: true, name: 'Stage', variables: { score: ['score', 0] }, lists: {}, broadcasts: {},
+    blocks: {
+      hat: { opcode: 'event_whenflagclicked', next: 'set', parent: null, inputs: {}, fields: {},
+        topLevel: true, x: 0, y: 0 },
+      set: { opcode: 'data_setvariableto', next: null, parent: 'hat',
+        inputs: { VALUE: [1, [4, '99']] }, fields: { VARIABLE: ['score', 'score'] } },
+    }, costumes: [], sounds: [], currentCostume: 0, volume: 100, layerOrder: 0,
+  }],
+  monitors: [], extensions: [], meta: { semver: '3.0.0' },
+})) });
+
 const procedureInput = zipSync({ 'project.json': strToU8(JSON.stringify({
   targets: [{
     isStage: true, name: 'Stage', variables: { vi: ['i', 0] }, lists: {}, broadcasts: {},
@@ -91,6 +104,32 @@ test.skipIf(!ready)('all-wasm: real C++ jitEmitScript -> wasm32 llc -> wasm32 LL
   }
 });
 
+
+test.skipIf(!ready)('browser LLVM reload of a different project does not reuse a stale dlopen module', async () => {
+  const [{ default: runtimeFactory }, { default: compilerFactory }] = await Promise.all([
+    import(pathToFileURL(join(assets, 'xyo_browser_unified.mjs')).href),
+    import(pathToFileURL(join(assets, 'xyo_browser_ir.mjs')).href),
+  ]);
+  const tools = new WasmLLVM();
+  await tools.start();
+  const [host, cpp] = await Promise.all([runtimeFactory(), compilerFactory()]);
+  const pipeline = new LLVMPipeline(tools);
+  const runner = new UnifiedSB3Executor(host, pipeline, new BrowserIrCompiler(cpp));
+  try {
+    await runner.load(input);
+    runner.greenFlag();
+    runner.step();
+    expect((runner.snapshot() as any).targets[0].variables.score).toBe('42');
+    await runner.load(inputOther);
+    expect(runner.mode).toBe('llvm');
+    runner.greenFlag();
+    runner.step();
+    expect((runner.snapshot() as any).targets[0].variables.score).toBe('99');
+  } finally {
+    runner.dispose();
+    pipeline.stop();
+  }
+});
 
 test.skipIf(!ready)('browser AOT metadata records MLIR and intra-script Mega procedure fusion', async () => {
   const [{ default: runtimeFactory }, { default: compilerFactory }] = await Promise.all([
