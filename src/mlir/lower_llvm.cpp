@@ -722,8 +722,11 @@ struct Lowerer {
             const int a0 = evalFacts(o.operands[0]);
             const int c0 = evalFacts(o.operands[1]);
             int r = 0;
-            if (((a0 & 1) && (c0 & 2)) || ((a0 & 2) && (c0 & 1)))
-                r = ((a0 & 2) && (c0 & 2)) ? 3 : 1;
+            // 片側が finite なら反対側は ±inf でも NaN にはならない。
+            // 両側 finite でも overflow で inf になり得るため finite は
+            // 伝播しない（non-NaN のみ）。両側が finite 不明なら
+            // inf + -inf で NaN になり得る。
+            if ((a0 & 2) || (c0 & 2)) r = 1;
             if (std::getenv("XYO_MLIR_NUMDBG"))
                 std::fprintf(stderr,
                              "[numfacts-eval] %s l=%s:%d r=%s:%d -> %d\n",
@@ -737,8 +740,11 @@ struct Lowerer {
             return r;
         }
         if (n == "xyo.mul.f") {
+            // finite 同士でも overflow で inf になり得る。NaN にはならない
+            // が finite は伝播しない。片側でも inf なら 0*inf で NaN が
+            // あり得るので non-NaN も保証しない。
             return (evalFacts(o.operands[0]) & 2) &&
-                   (evalFacts(o.operands[1]) & 2) ? 3 : 0;
+                   (evalFacts(o.operands[1]) & 2) ? 1 : 0;
         }
         if (n == "xyo.div.f" || n == "xyo.mod.f") {
             const int a0 = evalFacts(o.operands[0]);
@@ -746,12 +752,18 @@ struct Lowerer {
             if ((a0 & 2) && (c0 & 2)) {
                 double cc = 0.0;
                 if (constF64Of(o.operands[1], &cc) && cc != 0.0)
-                    return n == "xyo.div.f" ? 3 : 1;
+                    // finite/zero以外の finite 除算でも overflow で inf に
+                    // なり得る。div は non-NaN まで。mod は finite 結果。
+                    return n == "xyo.div.f" ? 1 : 3;
             }
             return 0;
         }
-        if (n == "xyo.round.f" || n == "xyo.mathop.f")
+        if (n == "xyo.round.f")
             return evalFacts(o.operands[0]);
+        // mathop は関数種別ごとに定義域が違う（sqrt/log 等）。ここでは
+        // 属性を見ていないので NaN/finite を伝播しない。
+        if (n == "xyo.mathop.f")
+            return 0;
         if (n == "xyo.select" && o.operands.size() >= 3)
             return evalFacts(o.operands[1]) & evalFacts(o.operands[2]);
         if (n == "xyo.if") {
