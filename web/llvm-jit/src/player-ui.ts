@@ -374,16 +374,19 @@ canvas.addEventListener('wheel', event => {
   input({ type: 'wheel', dx: event.deltaX, dy: event.deltaY });
 }, { passive: false });
 const browserKey = (key: string) => key === 'Space' ? ' ' : key;
-const typingTarget = (target: EventTarget | null) =>
+const interactiveTarget = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
-  (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+  (target.closest('button,input,textarea,select') !== null || target.isContentEditable);
 window.addEventListener('keydown', event => {
-  if (typingTarget(event.target)) return;
+  // Native button activation also uses Space/Enter. Leaving preventDefault()
+  // active for those controls makes the player chrome itself inaccessible
+  // from the keyboard, so only the stage/canvas path is captured here.
+  if (interactiveTarget(event.target)) return;
   if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
   input({ type: 'key', key: browserKey(event.key), down: true });
 });
 window.addEventListener('keyup', event => {
-  if (!typingTarget(event.target)) input({ type: 'key', key: browserKey(event.key), down: false });
+  if (!interactiveTarget(event.target)) input({ type: 'key', key: browserKey(event.key), down: false });
 });
 window.addEventListener('blur', () => {
   for (const key of ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ']) input({ type: 'key', key, down: false });
