@@ -19,6 +19,7 @@ export default defineConfig({
     social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/pnsk-lab/xyo-cpp' }],
     sidebar: [
       { label: 'はじめに', items: ['getting-started', 'installation', 'benchmarks'] },
+      { label: 'Playground', link: '/playground/' },
       { label: 'ユーザーガイド', items: ['guide/cli', 'guide/execution', 'guide/aot', 'guide/optimizations', 'guide/optimization', 'guide/scratch-blocks', 'reference/running'] },
       { label: '内部構造', items: ['architecture/overview', 'architecture/wasm', 'reference/design'] },
       { label: '開発者向け', items: ['development/testing', 'reference/scratch-bench', 'reference/scratch-divergences', 'reference/wasm'] },

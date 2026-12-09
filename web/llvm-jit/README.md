@@ -57,8 +57,25 @@ The worker entry points and `llvm-assets/` resolve relative to the packed
 module itself, so no manual asset wiring is needed when the whole `dist-lib`
 output is served. If the assets are hosted elsewhere (for example the site
 already serves them at `/llvm-assets/`), pass `assetBase`; `workerUrl` and
-`toolWorkerUrl` can also be overridden. Cross-origin isolation
-(COOP/COEP) is required, as with the app.
+`toolWorkerUrl` can also be overridden. The runtime memory is non-shared,
+so cross-origin isolation (COOP/COEP) is NOT required: the player works on a
+plain static host such as GitHub Pages (verified by
+`tests/browser-astro-playground-e2e.ts`).
+
+## Documentation site integration
+
+The Astro docs site (`site/`, deployed to GitHub Pages) embeds the playground
+at `/xyo-cpp/playground/` via `site/src/pages/playground.astro`, which imports
+the packed library like any consumer would. The wasm assets are not in git;
+they are published as the `web-assets-v1` release asset (`llvm-assets.tar.gz`)
+and the docs workflow downloads them before building. Locally:
+
+```bash
+# one time: extract llvm-assets.tar.gz into web/llvm-jit/public/
+cd web/llvm-jit && bun run pack
+cd ../../site && bun install && bun run build   # copies assets into dist/
+cd ../web/llvm-jit && bun tests/browser-astro-playground-e2e.ts
+```
 
 ## Playground
 

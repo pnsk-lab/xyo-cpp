@@ -32,13 +32,18 @@ const sb3 = zipSync({
   'red.svg': strToU8(svg),
 });
 
-const app = Bun.spawn(['node_modules/.bin/vp', process.env.XYO_PREVIEW ? 'preview' : 'dev', '--host', '127.0.0.1', '--port', '53989', '--strictPort'], {
+// XYO_NO_SERVER=1 なら外部に立てたサーバを使う（astro サイト検証など）。
+// XYO_PLAYGROUND_URL でページ URL を上書きできる。
+const app: { kill: () => void; exited: Promise<unknown> } = process.env.XYO_NO_SERVER
+  ? { kill() {}, exited: Promise.resolve(0) }
+  : Bun.spawn(['node_modules/.bin/vp', process.env.XYO_PREVIEW ? 'preview' : 'dev', '--host', '127.0.0.1', '--port', '53989', '--strictPort'], {
   cwd: new URL('..', import.meta.url).pathname, stdout: 'pipe', stderr: 'pipe',
 });
+const pageUrl = process.env.XYO_PLAYGROUND_URL ?? 'http://127.0.0.1:53989/playground.html';
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 try {
   for (let i = 0; i < 100; ++i) {
-    try { if ((await fetch('http://127.0.0.1:53989/playground.html')).ok) break; } catch {}
+    try { if ((await fetch(pageUrl)).ok) break; } catch {}
     await Bun.sleep(100);
     if (i === 99) throw Error('Vite did not start');
   }
@@ -51,7 +56,7 @@ try {
   const consoleMessages: string[] = [];
   page.on('pageerror', e => diagnostics.push(e.message));
   page.on('console', e => consoleMessages.push(e.type() + ': ' + e.text()));
-  await page.goto('http://127.0.0.1:53989/playground.html?validateWebgpu=1');
+  await page.goto(pageUrl + (pageUrl.includes('?') ? '&' : '?') + 'validateWebgpu=1');
   await page.locator('#project').setInputFiles({
     name: 'playground-e2e.sb3', mimeType: 'application/zip', buffer: Buffer.from(sb3),
   });
