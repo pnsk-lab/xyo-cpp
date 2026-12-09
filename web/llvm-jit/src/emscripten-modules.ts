@@ -1,9 +1,16 @@
 import { BrowserIrCompiler, type XyoBrowserIrModule } from './browser-ir-compiler';
+
+// llvm-assets のルート。既定は origin 直下（vite app の public/）。ライブラリ
+// 利用時は pack 済み dist 内のパスをホストページが worker 経由で注入する。
+let assetRoot = '/llvm-assets/';
+export function setAssetRoot(root: string) {
+  assetRoot = root.endsWith('/') ? root : root + '/';
+}
 import type { XyoUnifiedModule } from './unified-runtime';
 
 export async function loadEmscriptenModule<T>(stem: string, extraOptions: Record<string, unknown> = {}): Promise<T> {
   if (!/^[a-z][a-z0-9_]*$/.test(stem)) throw Error('invalid Emscripten artifact name');
-  const root = '/llvm-assets/';
+  const root = assetRoot;
   const [javascript, binary] = await Promise.all([
     fetch(root + stem + '.mjs'), fetch(root + stem + '.wasm'),
   ]);

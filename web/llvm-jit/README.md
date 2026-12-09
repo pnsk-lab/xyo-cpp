@@ -30,6 +30,46 @@ The Node/browser test suite currently covers:
 - Browser MLIR frontend and intra-script Mega procedure fusion metadata/execution through the all-WASM llc/lld pipeline; repeated player loads reuse linked AOT side-module objects.
 - WebGPU stage composition validation: the composed WGSL output is read back and every RGB pixel is compared with xyo's authoritative SDL frame, with opaque output alpha.
 
+## Library usage (vp pack)
+
+This project builds with [Vite+](https://viteplus.dev) (`vp`). The player is
+packaged as an importable library with `vp pack`:
+
+```bash
+cd web/llvm-jit
+bun run pack   # vp pack + copies public/llvm-assets into dist-lib/
+```
+
+The output in `dist-lib/` is self-contained: `index.js` (typed via
+`index.d.ts`), the player/tool workers, and the wasm toolchain/runtime assets.
+Consumers import it as a normal module:
+
+```ts
+import { createXyoPlayer } from '@xyo-cpp/browser-llvm-jit';
+
+const player = createXyoPlayer({ canvas: document.querySelector('canvas')! });
+await player.load(sb3bytes);   // call from a user gesture (audio unlock)
+await player.greenFlag();
+player.startLoop();            // 30 fps step loop
+```
+
+The worker entry points and `llvm-assets/` resolve relative to the packed
+module itself, so no manual asset wiring is needed when the whole `dist-lib`
+output is served. If the assets are hosted elsewhere (for example the site
+already serves them at `/llvm-assets/`), pass `assetBase`; `workerUrl` and
+`toolWorkerUrl` can also be overridden. Cross-origin isolation
+(COOP/COEP) is required, as with the app.
+
+## Playground
+
+`playground.html` is a dogfooding page: it imports the packed library through
+the package self-reference (`@xyo-cpp/browser-llvm-jit` → `dist-lib/`), exactly
+like an external consumer. Run `bun run pack` first, then `bun run dev` and open
+`/playground.html`. The production build (`vp build`) emits it as a second page
+next to the index player. `tests/browser-playground-e2e.ts` verifies the whole
+packed path (LLVM JIT compile through the library import, MLIR frontend,
+WebGPU stage composition) in headless Chrome.
+
 ## Build
 
 To regenerate all browser artifacts from a clean tree, with Emscripten SDK, Ninja, CMake, curl and a native C++ compiler:
@@ -47,7 +87,7 @@ When the outputs already exist:
 cd web/llvm-jit
 bun install
 bun run copy:toolchain
-bun run dev
+bun run dev   # vp dev
 ```
 
 The CMake browser-runtime targets also copy freshly built `xyo_browser_*` artifacts into `public/llvm-assets`; `copy:host` remains useful when reusing an existing build directory.

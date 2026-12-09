@@ -1,13 +1,12 @@
 import { createLLVMWorkerClient } from './client';
 import { LLVMPipeline } from './pipeline';
-import { loadRuntime, loadCppCompiler } from './emscripten-modules';
+import { loadRuntime, loadCppCompiler, setAssetRoot } from './emscripten-modules';
 import { UnifiedSB3Executor } from './unified-runtime';
-import toolWorkerUrl from './worker.ts?worker&url';
 import { installSdlWorkerShim } from './sdl-worker-shim';
 import { WebGPUStageCompositor } from './webgpu-stage';
 
 type Request =
-  | { id: number; type: 'load'; bytes: Uint8Array; origin: string; canvas?: OffscreenCanvas; gpuTrace?: boolean; validateWebgpu?: boolean }
+  | { id: number; type: 'load'; bytes: Uint8Array; origin: string; canvas?: OffscreenCanvas; gpuTrace?: boolean; validateWebgpu?: boolean; toolWorkerUrl?: string; assetBase?: string }
   | { id: number; type: 'greenFlag' | 'step' | 'stop' | 'snapshot' }
   | { id: number; type: 'pixel'; x: number; y: number }
   | { id: number; type: 'frame' }
@@ -61,10 +60,17 @@ async function dispatch(request: Request): Promise<void> {
       // SDL canvas context correctly; destroying it would leave the transferred
       // canvas unusable by the next instance.
       if (!compiler) {
+        // asset のルートはホストページが注入する（ライブラリ利用時は pack 済み
+        // dist 内の llvm-assets を指す）。指定がなければ origin 直下の既定パス。
+        const assetBase = request.assetBase ?? '/llvm-assets/';
+        if (request.assetBase) setAssetRoot(request.assetBase);
+        const toolWorker = request.toolWorkerUrl ?? '/assets/tool-worker.js';
+        const assetUrl = (name: string) => new URL(
+          assetBase.endsWith('/') ? assetBase + name : assetBase + '/' + name, request.origin);
         const client = createLLVMWorkerClient(
-          new URL(toolWorkerUrl, request.origin),
-          new URL('/llvm-assets/llc-browser.mjs', request.origin),
-          new URL('/llvm-assets/lld-browser.mjs', request.origin),
+          new URL(toolWorker, request.origin),
+          assetUrl('llc-browser.mjs'),
+          assetUrl('lld-browser.mjs'),
         );
         compiler = new LLVMPipeline(client);
       }

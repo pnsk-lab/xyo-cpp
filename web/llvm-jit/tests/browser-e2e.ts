@@ -17,7 +17,7 @@ const sb3 = zipSync({ 'project.json': strToU8(JSON.stringify({
 })) });
 
 const server = Bun.spawn([
-  'bun', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1',
+  'node_modules/.bin/vp', 'dev', '--host', '127.0.0.1',
   '--port', '53987', '--strictPort',
 ], { cwd: new URL('..', import.meta.url).pathname, stdout: 'pipe', stderr: 'pipe' });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;

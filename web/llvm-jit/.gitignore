@@ -6,3 +6,5 @@ tests/.xyo-sb3-llvm-*/
 native/build/
 native/.llvm-work/
 tests/.unified-tool-*/
+dist-lib/
+package-lock.json

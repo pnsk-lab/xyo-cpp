@@ -15,7 +15,7 @@ const sb3 = zipSync({ 'project.json': strToU8(JSON.stringify({
     costumes: [], sounds: [], currentCostume: 0, volume: 100, layerOrder: 0 }],
   monitors: [], extensions: [], meta: { semver: '3.0.0' },
 })) });
-const app = Bun.spawn(['bun', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '53992', '--strictPort'], {
+const app = Bun.spawn(['node_modules/.bin/vp', 'dev', '--host', '127.0.0.1', '--port', '53992', '--strictPort'], {
   cwd: new URL('..', import.meta.url).pathname, stdout: 'pipe', stderr: 'pipe',
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
