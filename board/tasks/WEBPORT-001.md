@@ -25,7 +25,7 @@ updated: 2026-12-09
 - [x] SDL renderer worker + OffscreenCanvas + keyboard/mouse/audio/ask bridge
 - [x] 51 coroutine fixtures deterministic parity、`calculator_tests.sb3` exact、scratch-parity 163/163 compile + 100 deterministic steps exact
 - [x] 14 differential probe + 19 differential regression fixtures deterministic parity
-- [x] 最終 validation posted（web unit 42/42, typecheck, Vite build, Chrome basic/player/pen/sound/ask/WebGPU/fallback E2E, native xyo-tests）
+- [x] 最終 validation posted（web unit 44/44, typecheck, Vite build, Chrome basic/player/pen/sound/ask/WebGPU/fallback/composition/reload/keyboard E2E, native xyo-tests + mega-preset）
 - [x] native experimental Mega/MLIR exactness regressions修正（xyo-mega-preset pass）
 - [x] browser LLVM に MLIR frontend・intra-script Mega goto/partial fusion・LLVM optimization・AOT side-module cache を統合
 - [x] WebGPU stage compositor（SDL authoritative pixels→WGSL full-stage pipeline）と full-frame readback validation
