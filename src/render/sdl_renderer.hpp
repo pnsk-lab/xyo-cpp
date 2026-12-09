@@ -145,6 +145,8 @@ public:
     }
     /// 1 イベント分の処理（pollEvents の本体。テスト注入にも使用）
     bool handleEvent(const SDL_Event& ev);
+    /// 現在のレンダーターゲットを RGBA bytes として読み戻す（検証/browser compositor 用）。
+    bool captureRGBA(std::vector<uint8_t>& out, int& width, int& height);
     /// 現在のレンダーターゲットを PPM として保存（検証用）。
     bool savePPM(const char* path);
     /// Opt-in deferred GL PBO readback + background PPM writer.

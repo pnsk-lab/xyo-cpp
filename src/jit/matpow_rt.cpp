@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "../core/cast.hpp"
@@ -33,6 +34,24 @@ extern "C" {
 // テスト用カウンタ
 int64_t xyo_matpow_runs = 0;    // 適用（書き込みあり）した回数
 int64_t xyo_matpow_rejects = 0; // 範囲証明が通らず逐次へ戻した回数
+
+namespace {
+// scratch-vm の number->string は、この証明が必要な整数範囲では符号付き
+// 十進整数そのものになる。文字列 "0" を数値 0 で書き戻しても観測可能な
+// 文字列表現が変わらない場合だけ、型保持チェックを緩めてよい。
+bool canonicalIntegerString(const std::string& text, double value) {
+    if (text.empty() || !std::isfinite(value) || value != std::floor(value) ||
+        value < -4503599627370496.0 || value > 4503599627370496.0)
+        return false;
+    size_t pos = text[0] == '-' ? 1 : 0;
+    if (pos == text.size()) return false;
+    if (text[pos] == '0' && text.size() != pos + 1) return false;
+    for (size_t i = pos; i < text.size(); ++i)
+        if (text[i] < '0' || text[i] > '9') return false;
+    const int64_t integer = static_cast<int64_t>(value);
+    return std::to_string(integer) == text;
+}
+}
 
 }
 
@@ -99,6 +118,7 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
     const int d = int(dim);
     std::vector<i128> x0(size_t(d), 0);
     std::vector<char> stringInit(size_t(d), 0);
+    std::vector<char> stringCanonical(size_t(d), 0);
     x0[size_t(d) - 1] = 1;
     i128 maxv = 1;
     for (int64_t i = 0; i < k; ++i) {
@@ -125,8 +145,15 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
             val = v->asNumberUnchecked();
         } else if (v->isString()) {
             if (!v->asStrPtr()) return 0;  // 空文字列は型が観測される
-            val = xyo::cast::toNumber(*v);
+            // Scratch comparisons treat unparsable and whitespace-only
+            // strings lexically. Matrix exponentiation is an arithmetic
+            // recurrence, so those inputs must take the exact generic-loop
+            // fallback rather than silently becoming numeric zero.
+            if (xyo::cast::isWhiteSpace(*v)) return 0;
+            val = xyo::cast::toNumberOrNaN(*v);
             stringInit[size_t(i)] = 1;
+            stringCanonical[size_t(i)] = canonicalIntegerString(
+                xyo::SStr::toUtf8(v->asStrPtr()->view()), val);
         } else {
             return 0;
         }
@@ -273,7 +300,8 @@ int xyo_matpow(void* /*ctx*/, double n, const xyo::Value* const* vars,
         for (int64_t i = 0; i < k; ++i) {
             if (!writ[i]) continue;
             const int32_t src = cur[size_t(i)];
-            if (src >= 0 && stringInit[size_t(src)]) {
+            if (src >= 0 && stringInit[size_t(src)] &&
+                !stringCanonical[size_t(src)]) {
                 if (dbg)
                     std::fprintf(stderr,
                                  "xyo-matpow: type parity fail v=%lld\n",

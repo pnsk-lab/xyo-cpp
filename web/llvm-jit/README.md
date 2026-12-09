@@ -6,7 +6,7 @@ This directory contains the browser port of xyo-cpp. It is built around the real
 - Browser `llc` and `lld` are also WebAssembly programs and produce wasm32 PIC side modules.
 - `xyo_browser_unified.mjs/.wasm` is the real xyo runtime, interpreter, WASM HotSpot JIT, SDL renderer, audio bridge, and dynamic side-module host in one Emscripten `MAIN_MODULE=1` instance.
 - GPU-admissible warp `repeat` loops use the xyo GPU loop analyzer and a WGSL/WebGPU compute VM when WebGPU and cross-origin isolation are available. Otherwise they use the exact CPU path.
-- The player transfers the visible canvas to the runtime worker as an `OffscreenCanvas`; xyo's SDL renderer draws costumes, pen, text bubbles, monitors and stage UI there instead of approximating them in JavaScript.
+- The player transfers the visible canvas to the runtime worker as an `OffscreenCanvas`; xyo's SDL renderer draws costumes, pen, text bubbles, monitors and stage UI there instead of approximating them in JavaScript. When WebGPU is available, the captured authoritative SDL frame is uploaded and the visible stage is composed/presented through a WGSL full-stage pipeline.
 
 LLVM compilation is admitted only when xyo-cpp's real compiler can preserve the script's control flow. In addition to straight-line and cooperative warp scripts, the browser compiler uses xyo's stackless LLVM coroutine lowering for scripts with semantic yields (non-warp loop yields, waits, blocking sound/broadcast continuations, procedures and recursive calls). Rejected bodies remain in the same `xyo::Runtime` and use the interpreter/WASM HotSpot path. Compiled entries are inserted behind an internal scheduler block, so mixed compiled/interpreted projects retain Scratch green-flag, event, target ordering, stop and clone-target semantics instead of running all compiled code out of order.
 
@@ -27,6 +27,8 @@ The Node/browser test suite currently covers:
 - Chrome WebAudio `sound_playuntildone` completion and continuation.
 - Chrome ask-and-wait form continuation.
 - Chrome WebGPU warp-repeat dispatch, variable writeback, and default blue pen stroke replay.
+- Browser MLIR frontend and intra-script Mega procedure fusion metadata/execution through the all-WASM llc/lld pipeline; repeated player loads reuse linked AOT side-module objects.
+- WebGPU stage composition validation: the composed WGSL output is read back and every RGB pixel is compared with xyo's authoritative SDL frame, with opaque output alpha.
 
 ## Build
 
@@ -79,17 +81,18 @@ The browser tests launch Vite plus headless Chrome. They use `/usr/bin/google-ch
 ## Execution model
 
 1. The player loads an SB3 in a dedicated runtime worker and transfers the stage canvas once as an `OffscreenCanvas`.
-2. The C++ compiler instance scans every compilable top-level event hat. `jitEmitScript` emits wasm32 LLVM IR and slot metadata for each admitted script; yielding bodies use the switched-resume coroutine shape rather than being flattened into one atomic call.
+2. The C++ compiler instance scans every compilable top-level event hat. `jitEmitScript` emits wasm32 LLVM IR and slot metadata for each admitted script; the MLIR-style frontend is used whenever its verifier accepts the script, with native Mega procedure-graph fusion or bounded partial fusion applied before wasm `llc`. Yielding bodies use the switched-resume coroutine shape rather than being flattened into one atomic call.
 3. The host verifies pointer size, `JitCtx` layout, NaN tagging, target triple and slot identity metadata.
-4. Nested LLVM workers run wasm32 `llc` and `lld`; the resulting PIC side module is validated and dynamically linked into the runtime memory.
+4. Nested LLVM workers run wasm32 `llc` and `lld`; the resulting PIC side module is validated and dynamically linked into the runtime memory. Linked modules and their ABI metadata are reused through the browser AOT side-module cache, keyed by SB3 bytes, compiler schema, runtime ABI, target and hat.
 5. Slots are bound expect-then-seal. Script bodies are replaced only in the loaded project copy by an internal `xyo_compiled_script` block keyed to the sealed entry; original blocks remain unreachable orphans.
 6. Scratch starts the real hats normally. When the scheduler reaches the bridge block, the primitive invokes or resumes the side-module coroutine with that real thread/target/runtime context. Suspended generated procedure frames are parked with their owning Scratch thread so the ordinary interpreter does not advance them independently. Rejected scripts are untouched and execute through interpreter/WASM HotSpot in the same runtime.
 7. GPU-admissible counted warp loops are deliberately kept on the interpreter path in WebGPU-capable browsers. `control_repeat` compiles the xyo GPU bytecode once per source block and delegates the loop to the WGSL compute VM; lane results and pen records are committed back in Scratch order. Without WebGPU the same loop uses the exact CPU path and may be LLVM-compiled when admissible.
 
 ## Current boundaries
 
-- LLVM compilation is per atomic top-level script body. The browser compiler uses the legacy `jitEmitScript` lowering path; native ORC fibers, nested OSR, Mega scheduling, MLIR and AOT object reuse are native-only subsystems and are not claimed to be browser-complete.
-- WebGPU compute is used for GPU-admissible counted warp loops. The final pen records are replayed through xyo's renderer; there is not yet a direct WebGPU stage compositor. WebGL is useful to SDL for rendering but has no compute shaders, so non-WebGPU browsers use the exact CPU loop rather than a separate approximate GPU implementation.
+- Native ORC fibers cannot execute inside browser wasm: ORC emits host machine code and native fibers switch host stacks, neither of which exists inside a wasm linear-memory sandbox. Their browser equivalents are ahead-of-time wasm32 side modules plus xyo's exported switched-resume LLVM coroutines. Because admissible scripts are compiled before execution rather than tiered from the interpreter, native nested OSR is not needed on this path; scripts rejected by the compiler remain exact interpreter/WASM HotSpot code.
+- Native cross-script Mega dispatch is host machine code installed through ORC, so that object cannot execute inside browser wasm. The browser does not need it to cross a host/native boundary: the Scratch scheduler and all compiled script entries already execute inside the same wasm runtime instance. The portable parts of the mechanism are implemented ahead-of-time — the MLIR frontend, intra-script Mega goto/partial procedure fusion, LLVM optimization and AOT side-module reuse — while cross-script ordering stays in the exact xyo scheduler so mixed compiled/interpreted behavior is preserved.
+- WebGPU compute is used for GPU-admissible counted warp loops. The final pen records are replayed through xyo's renderer. The visible stage compositor is WebGPU/WGSL, but the authoritative raster pixels are still produced by xyo's SDL renderer; validation mode reads the composed WebGPU output back and compares every RGB pixel with that SDL frame. WebGL is useful to SDL for rendering but has no compute shaders, so non-WebGPU browsers use the exact CPU loop rather than a separate approximate GPU implementation.
 - Browser worker timeout recovery is limited after canvas transfer because an `OffscreenCanvas` cannot be transferred twice.
 - Side modules share host linear memory and must be treated as trusted code, not as a sandbox for malicious modules. ABI validation prevents accidental incompatibility, not hostile code.
 - Cloud variables, video sensing, and extensions outside xyo-cpp's implemented set are outside the scope of the native runtime as well; the browser port does not add separate semantics for them. Real-project performance tuning is separate from the deterministic behavioral parity validated above.

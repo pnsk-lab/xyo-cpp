@@ -632,6 +632,7 @@ bool ScriptBuilder::emitCompatStatement(Builder& b, const xyo::Block& blk) {
     b.create("xyo.compat.call", std::move(args), {},
              {{"bc", Attr::integer(static_cast<int64_t>(
                   reinterpret_cast<uintptr_t>(bc)))},
+              {"block", Attr::str(blk.id)},
               {"args", Attr::str(names)}});
     return true;
 }
@@ -667,6 +668,7 @@ Value ScriptBuilder::emitCompatValue(Builder& b, const xyo::Block& blk) {
     return b.create("xyo.compat.get", std::move(args), {Type::value()},
                     {{"bc", Attr::integer(static_cast<int64_t>(
                           reinterpret_cast<uintptr_t>(bc)))},
+                     {"block", Attr::str(blk.id)},
                      {"args", Attr::str(names)}})
         ->result(0);
 }

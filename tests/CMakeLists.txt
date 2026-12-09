@@ -688,10 +688,10 @@ endif()
 # START-016: the real editor (software SDL renderer) must commit each
 # semantic field edit through Blocks::setBlockField, advancing the AOT
 # source revision before native code can be scheduled again.
-if(TARGET xyo-cli AND SDL2_FOUND AND NOT EMSCRIPTEN)
+if(TARGET xyo-cli AND SDL2_FOUND AND XYO_QT_GUI AND NOT EMSCRIPTEN)
   add_test(NAME xyo-start016-editor-source-revision
     COMMAND "${CMAKE_COMMAND}" -E env
-      SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy XYO_PEN_CPU=1
+      SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy QT_QPA_PLATFORM=offscreen XYO_PEN_CPU=1
       XYO_EDIT_TEST=1
       "$<TARGET_FILE:xyo-cli>" edit
       "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/basic.sb3")

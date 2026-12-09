@@ -5,6 +5,7 @@
 #include "aot_emit.hpp"
 #include "jit.hpp"
 #include "mega_goto.hpp"
+#include "mega_partial.hpp"
 #include "stackless_coro_lower.hpp"
 #include "llvm_compat.hpp"
 #include "engine/runtime.hpp"
@@ -116,12 +117,15 @@ static std::string fnv64(const std::string& input) {
     char buf[17]; std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
     return buf;
 }
-static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot, const std::string& hat, const std::string& entry, bool coroutine) {
+static std::string buildMetadata(const llvm::Module& module, const xyo::AotEmit& aot, const std::string& hat, const std::string& entry, bool coroutine, bool mlirFrontend, bool megaGotoFused, size_t megaPartialInlined) {
     const auto abi = descriptor(module);
     std::string out = "{\"version\":1,\"targetIndex\":" + std::to_string(aot.targetIndex) +
         ",\"hat\":" + quoteJson(hat) +
         ",\"entry\":" + quoteJson(entry) +
         ",\"coroutine\":" + std::string(coroutine ? "true" : "false") +
+        ",\"mlirFrontend\":" + std::string(mlirFrontend ? "true" : "false") +
+        ",\"megaGotoFused\":" + std::string(megaGotoFused ? "true" : "false") +
+        ",\"megaPartialInlined\":" + std::to_string(megaPartialInlined) +
         ",\"targetTriple\":" + quoteJson(targetTripleString(module)) +
         ",\"dataLayout\":" + quoteJson(module.getDataLayoutStr()) +
         ",\"abiDescriptor\":" + quoteJson(abi) + ",\"abiFingerprintFNV1a64\":" + quoteJson(fnv64(abi)) +
@@ -311,6 +315,11 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     // modules. Native mega presets normally set this process-wide experiment;
     // wasm has no host shell environment in which the embedder can do so.
     setenv("XYO_JIT_CORO_GENERAL", "1", 1);
+    // The browser compiler uses the same MLIR-style frontend as native Mega
+    // when its verifier accepts the script. Browser execution still validates
+    // the resulting LLVM ABI before linking the wasm side module.
+    setenv("XYO_MLIR", "1", 1);
+    setenv("XYO_JIT_MEGA_PARTIAL", "1", 1);
     std::string entryName = "xyo_browser_script";
     if (requestedEntry && *requestedEntry) {
         entryName = requestedEntry;
@@ -347,11 +356,27 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     const bool generalCoro = !narrowCoro &&
         xyo::stackless::generalCandidate(*target->blocks, *hat);
     bool coroutine = false;
+    bool megaGotoFused = false;
+    size_t megaPartialInlined = 0;
+    if (!(narrowCoro || generalCoro) && !procs.empty()) {
+        // Browser compilation is ahead-of-time rather than ORC-tiered, but the
+        // intra-script Mega transformations are still applicable before the IR
+        // is handed to wasm llc. Use the native all-or-nothing procedure-graph
+        // fusion first and the bounded partial fusion as its exact fallback.
+        const auto mega = xyo::mega_goto::fuse(module, entryName, procs, true);
+        megaGotoFused = mega.fused;
+        if (!megaGotoFused) {
+            const auto partial = xyo::mega_partial::fuse(module, procs);
+            megaPartialInlined = partial.inlined;
+            if (!partial.valid) return fail("invalid LLVM module after mega-partial fusion");
+        }
+    }
     if (narrowCoro || generalCoro) {
         bool ready = true;
         if (generalCoro && !procs.empty()) {
             const auto fused = xyo::mega_goto::fuse(
                 module, entryName, procs, true, 8192);
+            megaGotoFused = megaGotoFused || fused.fused;
             ready = fused.fused ||
                 std::string_view(fused.reason) == "no-reachable-procedure-calls";
             if (!ready && xyo::stackless::recursionEnabled()) {
@@ -369,10 +394,11 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
         if (ready && !coroutine)
             coroutine = xyo::stackless::lower(module, entryName);
     }
-    if (coroutine) {
+    {
         // llvm.coro.* intrinsics are IR-level abstractions: llc does not expand
-        // them by itself. Run the same coroutine-aware LLVM optimization pipeline
-        // shape as the native ORC backend before handing text IR to wasm llc.
+        // them by itself. Non-coroutine scripts also need the native backend's
+        // IR-level optimization pipeline; wasm llc alone does not perform the
+        // IPO/inlining/scalar cleanup that the native ORC path relies on.
         llvm::PassBuilder passBuilder;
         llvm::LoopAnalysisManager loopAnalysis;
         llvm::FunctionAnalysisManager functionAnalysis;
@@ -422,7 +448,8 @@ extern "C" XyoBrowserIrResult* xyo_browser_ir_compile(
     llvm::raw_string_ostream stream(r->ir);
     module.print(stream, nullptr);
     stream.flush();
-    r->metadata = buildMetadata(module, aot, top, entryName, coroutine);
+    r->metadata = buildMetadata(module, aot, top, entryName, coroutine, compiled.mlirFrontend,
+                                megaGotoFused, megaPartialInlined);
     r->ok = true;
     return r.release();
 }

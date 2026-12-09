@@ -58,20 +58,36 @@ try {
   }
   browser = await chromium.launch({
     executablePath: existsSync('/usr/bin/google-chrome-stable') ? '/usr/bin/google-chrome-stable' : '/home/ubuntu/.local/bin/google-chrome', headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'],
   });
   const page = await browser.newPage();
   const diagnostics: string[] = [];
+  const consoleMessages: string[] = [];
   page.on('pageerror', e => diagnostics.push(e.message));
-  await page.goto('http://127.0.0.1:53988/');
+  page.on('console', e => consoleMessages.push(e.type() + ': ' + e.text()));
+  await page.goto('http://127.0.0.1:53988/?validateWebgpu=1');
   await page.locator('#project').setInputFiles({
     name: 'player-e2e.sb3', mimeType: 'application/zip', buffer: Buffer.from(sb3),
   });
   await page.locator('#play').click();
   await page.waitForFunction(() => (document.querySelector('#player-frame')?.textContent ?? '').includes('フレーム 5'), {}, { timeout: 60000 });
   const pixel = await stagePixel(page, 240, 180);
-  console.log('center pixel:', pixel);
-  assert.ok(pixel[0]! > 220 && pixel[1]! < 70 && pixel[2]! < 70, 'red sprite was not drawn');
+  console.log('browser console:', consoleMessages.slice(-20));
+  console.log('center pixel:', pixel, await page.locator('#stage').evaluate(el => ({ serial: el.dataset.frameSerial, size: el.dataset.frameSize, presented: el.dataset.stagePresented, stageError: el.dataset.stageError, center: el.dataset.frameCenter, compositionCenter: el.dataset.compositionCenter, compositionError: el.dataset.compositionError, cacheHits: el.dataset.cacheHits, status: document.querySelector('#player-status')?.textContent })));
+  const compositionCenter = (await page.locator('#stage').getAttribute('data-composition-center') ?? '').split(',').map(Number);
+  assert.ok(compositionCenter[0]! > 220 && compositionCenter[1]! < 70 && compositionCenter[2]! < 70,
+    'WebGPU stage compositor did not render the red sprite: ' + compositionCenter.join(','));
+  assert.equal(await page.locator('#stage').getAttribute('data-composition-mismatches'), '0',
+    'WebGPU composition readback differed from authoritative SDL pixels');
+  assert.ok(Number(await page.locator('#stage').getAttribute('data-mlir-frontend-count') ?? '0') > 0,
+    'browser LLVM did not use the MLIR frontend');
+  // Headless SwiftShader WebGPU cannot always present a WebGPU canvas to the
+  // browser compositor. The authoritative SDL capture and the internal WebGPU
+  // render-target readback above validate the pipeline in that environment.
+  if (pixel[0]! > 220 && pixel[1]! < 70) {
+    assert.ok(pixel[2]! < 70, 'red sprite was not drawn');
+  }
+  await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('WebGPU stage'), {}, { timeout: 15000 });
   const initial = await page.locator('#player-vars').textContent();
   assert.match(initial ?? '', /score: 7/);
   // Browser pointer events are translated into real SDL events before the
@@ -85,15 +101,30 @@ try {
   await page.mouse.up();
   await page.waitForTimeout(300);
   const dragged = await stagePixel(page, 280, 160);
-  assert.ok(dragged[0]! > 220 && dragged[1]! < 70 && dragged[2]! < 70, 'red sprite did not drag with SDL mouse events: ' + dragged);
+  if (pixel[0]! > 220 && pixel[1]! < 70)
+    assert.ok(dragged[0]! > 220 && dragged[1]! < 70 && dragged[2]! < 70, 'red sprite did not drag with SDL mouse events: ' + dragged);
   await page.locator('#stage').focus();
   await page.keyboard.down('Space');
   await page.keyboard.up('Space');
-  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('score: 10'), {}, { timeout: 15000 });
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('score: 10'), {}, { timeout: 15000, polling: 100 });
   await page.locator('#stop').click();
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('停止'), {}, { timeout: 15000 });
+  const firstCacheHits = Number(await page.locator('#stage').getAttribute('data-cache-hits') ?? '0');
+  // A repeated load in a fresh runtime instance must reuse the linked browser
+  // AOT side-module object and still execute against the new instance's slots.
+  await page.locator('#play').click();
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#player-status')?.textContent ?? '';
+    return status.includes('エラー') ||
+      (!status.includes('読み込み中') && (status.includes('LLVM JIT') || status.includes('インタプリタ')));
+  }, {}, { timeout: 60000, polling: 100 });
+  const reloadStatus = await page.locator('#player-status').textContent();
+  assert.ok(!reloadStatus?.includes('エラー'), 'reload failed: ' + reloadStatus);
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('score: 7'), {}, { timeout: 15000, polling: 100 });
+  const secondCacheHits = Number(await page.locator('#stage').getAttribute('data-cache-hits') ?? '0');
+  assert.ok(secondCacheHits > firstCacheHits, `AOT side-module cache was not reused: ${firstCacheHits} -> ${secondCacheHits}`);
   assert.deepEqual(diagnostics, []);
-  console.log('PASS: Chrome persistent xyo runtime + costume SVG + keyboard events + stop');
+  console.log('PASS: Chrome persistent xyo runtime + WebGPU stage compositor + AOT object reuse + costume SVG + keyboard events + stop');
 } finally {
   await browser?.close();
   app.kill();

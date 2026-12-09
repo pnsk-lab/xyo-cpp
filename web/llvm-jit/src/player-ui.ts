@@ -14,7 +14,7 @@ type Snapshot = { targets: Sprite[]; pen: Stroke[]; question?: string | null };
 type AudioEvent = { kind: number; id: number; format: string; bytes: Uint8Array;
   volume: number; pitch: number; pan: number };
 type Response = { id: number; ok: boolean; type: string; mode?: string; backend?: string;
-  diagnostic?: string; exactRenderer?: boolean; stageWidth?: number; stageHeight?: number; error?: string; snapshot?: Snapshot; audio?: AudioEvent[] };
+  diagnostic?: string; exactRenderer?: boolean; stagePresenter?: string; cacheHits?: number; mlirFrontendCount?: number; megaOptimizedCount?: number; stageWidth?: number; stageHeight?: number; error?: string; snapshot?: Snapshot; audio?: AudioEvent[]; frameSerial?: number; frameWidth?: number; frameHeight?: number; frameCenter?: string; stagePresented?: boolean; stageError?: string; compositionCenter?: string; compositionError?: string; compositionMismatches?: number; pixel?: number[]; framePixels?: Uint8Array };
 
 const canvas = document.querySelector<HTMLCanvasElement>('#stage')!;
 const stageWrap = document.querySelector<HTMLElement>('#stage-wrap');
@@ -257,6 +257,14 @@ async function readProject(upload: File): Promise<Uint8Array> {
   ticks = 0;
   return bytes;
 }
+
+// Browser E2E probes use the worker-authoritative SDL capture rather than
+// screenshots because headless WebGPU canvas presentation is platform-dependent.
+(window as unknown as Record<string, unknown>).__xyoPlayerProbePixel =
+  (x: number, y: number) => send({ type: 'pixel', x, y }).then(response => response.pixel);
+(window as unknown as Record<string, unknown>).__xyoPlayerProbeFrame =
+  () => send({ type: 'frame' }).then(response => response.framePixels);
+
 play.addEventListener('click', async () => {
   if (!file.files?.[0]) { warn('SB3を選択してください'); return; }
   play.disabled = true;
@@ -272,10 +280,22 @@ play.addEventListener('click', async () => {
       stageControl = canvas.transferControlToOffscreen();
       transfer = [stageControl];
     }
-    const gpuTrace = new URLSearchParams(location.search).get('gpuTrace') === '1';
-    const loaded = await send({ type: 'load', bytes, origin: location.origin, gpuTrace,
+    const params = new URLSearchParams(location.search);
+    const gpuTrace = params.get('gpuTrace') === '1';
+    const validateWebgpu = params.get('validateWebgpu') === '1';
+    const loaded = await send({ type: 'load', bytes, origin: location.origin, gpuTrace, validateWebgpu,
       ...(transfer.length ? { canvas: stageControl } : {}) }, 120000, transfer);
     exactRenderer = loaded.exactRenderer === true;
+    canvas.dataset.cacheHits = String(loaded.cacheHits ?? 0);
+    canvas.dataset.mlirFrontendCount = String(loaded.mlirFrontendCount ?? 0);
+    canvas.dataset.megaOptimizedCount = String(loaded.megaOptimizedCount ?? 0);
+    canvas.dataset.frameSerial = String(loaded.frameSerial ?? 0);
+    canvas.dataset.frameSize = `${loaded.frameWidth ?? 0}x${loaded.frameHeight ?? 0}`;
+    canvas.dataset.stagePresented = String(loaded.stagePresented === true);
+    canvas.dataset.stageError = loaded.stageError ?? '';
+    canvas.dataset.compositionCenter = loaded.compositionCenter ?? '';
+    canvas.dataset.compositionError = loaded.compositionError ?? '';
+    canvas.dataset.compositionMismatches = String(loaded.compositionMismatches ?? -1);
     stageWidth = loaded.stageWidth && loaded.stageWidth > 0 ? loaded.stageWidth : 480;
     stageHeight = loaded.stageHeight && loaded.stageHeight > 0 ? loaded.stageHeight : 360;
     penCanvas.width = stageWidth;
@@ -295,7 +315,7 @@ play.addEventListener('click', async () => {
     warn((loaded.mode === 'llvm'
       ? `LLVM JIT: ${loaded.backend}`
       : 'インタプリタで実行中' + (loaded.diagnostic ? `（${loaded.diagnostic}）` : ''))
-      + (exactRenderer ? ' / SDL renderer' : ''));
+      + (exactRenderer ? (loaded.stagePresenter === 'webgpu' ? ' / SDL renderer + WebGPU stage' : ' / SDL renderer') : ''));
     canvas.focus();
   } catch (error) { running = false; warn('エラー: ' + String(error)); }
   finally { play.disabled = false; }
@@ -317,6 +337,14 @@ window.setInterval(async () => {
     const r = await send({ type: 'step' });
     ticks++;
     if (r.snapshot) render(r.snapshot);
+    canvas.dataset.frameSerial = String(r.frameSerial ?? 0);
+    canvas.dataset.frameSize = `${r.frameWidth ?? 0}x${r.frameHeight ?? 0}`;
+    canvas.dataset.stagePresented = String(r.stagePresented === true);
+    canvas.dataset.stageError = r.stageError ?? '';
+    canvas.dataset.compositionCenter = r.compositionCenter ?? '';
+    canvas.dataset.compositionError = r.compositionError ?? '';
+    canvas.dataset.compositionMismatches = String(r.compositionMismatches ?? -1);
+    canvas.dataset.frameCenter = r.frameCenter ?? '';
   } catch (error) { running = false; warn('実行エラー: ' + String(error)); }
   finally { pendingStep = false; }
 }, 1000 / 30);
@@ -345,12 +373,19 @@ canvas.addEventListener('wheel', event => {
   event.preventDefault();
   input({ type: 'wheel', dx: event.deltaX, dy: event.deltaY });
 }, { passive: false });
-canvas.addEventListener('keydown', event => {
-  if (event.key === ' ' || event.key.startsWith('Arrow')) event.preventDefault();
-  input({ type: 'key', key: event.key, down: true });
+const browserKey = (key: string) => key === 'Space' ? ' ' : key;
+const typingTarget = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+window.addEventListener('keydown', event => {
+  if (typingTarget(event.target)) return;
+  if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
+  input({ type: 'key', key: browserKey(event.key), down: true });
 });
-canvas.addEventListener('keyup', event => input({ type: 'key', key: event.key, down: false }));
-canvas.addEventListener('blur', () => {
+window.addEventListener('keyup', event => {
+  if (!typingTarget(event.target)) input({ type: 'key', key: browserKey(event.key), down: false });
+});
+window.addEventListener('blur', () => {
   for (const key of ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ']) input({ type: 'key', key, down: false });
 });
 

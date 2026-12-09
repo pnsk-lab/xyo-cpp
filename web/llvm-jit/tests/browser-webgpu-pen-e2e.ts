@@ -67,15 +67,34 @@ try {
   const logs: string[] = [];
   page.on('console', m => logs.push(m.type() + ': ' + m.text()));
   page.on('pageerror', e => logs.push('pageerror: ' + e.message));
-  await page.goto('http://127.0.0.1:53991/?gpuTrace=1');
+  await page.goto('http://127.0.0.1:53991/?gpuTrace=1&validateWebgpu=1');
   await page.locator('#project').setInputFiles({
     name: 'gpu-pen-e2e.sb3', mimeType: 'application/zip', buffer: Buffer.from(sb3),
   });
   await page.locator('#play').click();
   await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('i: 100'), {}, { timeout: 60000 });
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('SDL renderer'), {}, { timeout: 15000 });
-  const pixel = await stagePixel(page, 270, 180);
-  assert.ok(pixel[2]! >= 200 && pixel[0]! < 80 && pixel[1]! < 80, `default blue GPU pen stroke missing: ${pixel}`);
+  const framePixels = await page.evaluate(() =>
+    (window as unknown as { __xyoPlayerProbeFrame?: () => Promise<Uint8Array | undefined> })
+      .__xyoPlayerProbeFrame?.());
+  assert.ok(framePixels, 'authoritative SDL frame capture missing');
+  const bluePositions: string[] = [];
+  for (let y = 176; y <= 184; ++y) {
+    for (let x = 245; x <= 335; ++x) {
+      const offset = (y * 480 + x) * 4;
+      if (framePixels[offset + 2]! >= 200 && framePixels[offset]! < 80 && framePixels[offset + 1]! < 80)
+        bluePositions.push(x + ',' + y);
+    }
+  }
+  assert.ok(bluePositions.length > 0,
+    `default blue pen stroke missing from authoritative SDL frame\n${logs.join("\n")}`);
+  if (webgpuEnabled) {
+    assert.equal(await page.locator('#stage').getAttribute('data-composition-mismatches'), '0',
+      'WebGPU composition readback differed from authoritative SDL pixels');
+  } else {
+    const pixel = await stagePixel(page, 270, 180);
+    assert.ok(pixel[2]! >= 200 && pixel[0]! < 80 && pixel[1]! < 80, `default blue GPU pen stroke missing: ${pixel}`);
+  }
   if (webgpuEnabled)
     assert.ok(logs.some(line => line.includes('xyo gpu js dispatch complete lanes=100')), logs.join('\n'));
   else

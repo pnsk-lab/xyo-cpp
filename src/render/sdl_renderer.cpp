@@ -534,10 +534,19 @@ bool SdlRenderer::init(Runtime& rt, int scale) {
         SDL_strcmp(videoDriver, "dummy") != 0)
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
 #endif
+#if defined(__EMSCRIPTEN__)
+    // Browser SDL presents into a single OffscreenCanvas. Choosing WebGL here
+    // would permanently reserve that canvas for a GL context, while SDL's
+    // software present path needs the same canvas as Canvas2D. The browser
+    // port composites the authoritative pixels through WebGPU separately, so
+    // keep SDL's internal raster target deterministic and reusable.
+    renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
+#else
     renderer_ = SDL_CreateRenderer(
         window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer_)
         renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
+#endif
     if (!renderer_) {
         std::fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         return false;
@@ -769,7 +778,12 @@ SdlRenderer::~SdlRenderer() {
     if (!embedded_) {
         if (renderer_) SDL_DestroyRenderer(renderer_);
         if (window_) SDL_DestroyWindow(window_);
+#if !defined(__EMSCRIPTEN__)
+        // Keep browser SDL's video subsystem initialized across project
+        // reloads. Quitting it can invalidate the single transferred
+        // OffscreenCanvas context that the next runtime must reuse.
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+#endif
     }
     renderer_ = nullptr;
     window_ = nullptr;
@@ -7332,6 +7346,17 @@ bool SdlRenderer::flushPPMAsync() {
 #else
     return true;
 #endif
+}
+
+bool SdlRenderer::captureRGBA(std::vector<uint8_t>& out, int& width, int& height) {
+    width = 0;
+    height = 0;
+    if (!renderer_) return false;
+    SDL_GetRendererOutputSize(renderer_, &width, &height);
+    if (width <= 0 || height <= 0) return false;
+    out.resize(static_cast<size_t>(width) * height * 4);
+    return SDL_RenderReadPixels(renderer_, nullptr, SDL_PIXELFORMAT_RGBA32,
+                                out.data(), width * 4) == 0;
 }
 
 bool SdlRenderer::savePPM(const char* path) {

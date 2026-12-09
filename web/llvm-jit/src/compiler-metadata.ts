@@ -8,6 +8,9 @@ export interface BrowserCompilerMetadata {
   targetTriple: string;
   entry?: string;
   coroutine?: boolean;
+  mlirFrontend?: boolean;
+  megaGotoFused?: boolean;
+  megaPartialInlined?: number;
   abiDescriptor: string;
   slots: RuntimeSlot[];
 }
@@ -39,6 +42,9 @@ export function verifyBrowserCompilerMetadata(
   if (metadata.targetTriple !== 'wasm32-unknown-emscripten') throw Error('wrong LLVM triple');
   if (metadata.entry !== undefined && !/^[A-Za-z0-9_]+$/.test(metadata.entry)) throw Error('invalid entry symbol');
   if (metadata.coroutine !== undefined && typeof metadata.coroutine !== 'boolean') throw Error('invalid coroutine metadata');
+  if (metadata.mlirFrontend !== undefined && typeof metadata.mlirFrontend !== 'boolean') throw Error('invalid MLIR frontend metadata');
+  if (metadata.megaGotoFused !== undefined && typeof metadata.megaGotoFused !== 'boolean') throw Error('invalid Mega fusion metadata');
+  if (metadata.megaPartialInlined !== undefined && (!Number.isInteger(metadata.megaPartialInlined) || metadata.megaPartialInlined < 0)) throw Error('invalid Mega partial metadata');
   if (expectedTarget >= 0 && metadata.targetIndex !== expectedTarget) throw Error('target index mismatch');
   if (!Array.isArray(metadata.slots) || metadata.slots.length > 4096) throw Error('invalid slot count');
   const host = parseDescriptor(hostDescriptor);

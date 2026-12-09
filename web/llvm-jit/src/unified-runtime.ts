@@ -3,6 +3,7 @@ import { splitProjectForLlvm } from './split';
 import { emitRuntimeIR, type RuntimeIR } from './runtime-ir';
 import type { BrowserIrCompiler } from './browser-ir-compiler';
 import type { LLVMPipeline } from './pipeline';
+import { SideModuleCache } from './side-module-cache';
 
 export interface XyoUnifiedModule {
   HEAPU8: Uint8Array;
@@ -37,6 +38,11 @@ export interface XyoUnifiedModule {
   _xyo_browser_stop(handle: number): number;
   _xyo_browser_snapshot(handle: number): number;
   _xyo_browser_exact_renderer(handle: number): number;
+  _xyo_browser_frame_capture(handle: number, enabled: number): number;
+  _xyo_browser_frame_pixels(handle: number): number;
+  _xyo_browser_frame_width(handle: number): number;
+  _xyo_browser_frame_height(handle: number): number;
+  _xyo_browser_frame_serial(handle: number): number;
   _xyo_browser_error(handle: number): number;
   _xyo_browser_abi_descriptor(handle?: number): number;
   _xyo_webgpu_ready(): number;
@@ -86,6 +92,8 @@ interface CompiledSide {
   done: number;
   destroy: number;
 }
+
+const sharedSideModuleCache = new SideModuleCache();
 
 const compilableHatOpcodes = new Set([
   'event_whenflagclicked',
@@ -167,9 +175,38 @@ export class UnifiedSB3Executor {
   get mode(): 'llvm' | 'interpreter' { return this.compiled ? 'llvm' : 'interpreter'; }
   get compilerBackend(): RuntimeIR['source'] | undefined { return this.frontend; }
   get compiledCount(): number { return this.compiledSides.length; }
+  get mlirFrontendCount(): number { return this.compiledSides.filter(side => side.ir.mlirFrontend === true).length; }
+  get megaOptimizedCount(): number {
+    return this.compiledSides.filter(side => side.ir.megaGotoFused === true || (side.ir.megaPartialInlined ?? 0) > 0).length;
+  }
   get compileDiagnostic(): string | undefined { return this.fallbackDiagnostic; }
   get compileDiagnostics(): readonly string[] { return this.scriptDiagnostics; }
+  get compileCacheHits(): number { return sharedSideModuleCache.hits; }
   get exactRenderer(): boolean { return this.m._xyo_browser_exact_renderer(this.handle) === 1; }
+  setFrameCapture(enabled: boolean): void {
+    this.ensureActive();
+    this.m._xyo_browser_frame_capture(this.handle, enabled ? 1 : 0);
+  }
+  webgpuReady(): number {
+    this.ensureActive();
+    return this.m._xyo_webgpu_ready();
+  }
+  framePixels(): { pixels: Uint8Array; width: number; height: number; serial: number } | undefined {
+    const width = this.m._xyo_browser_frame_width(this.handle);
+    const height = this.m._xyo_browser_frame_height(this.handle);
+    const pointer = this.m._xyo_browser_frame_pixels(this.handle);
+    const serial = this.m._xyo_browser_frame_serial(this.handle);
+    if (!width || !height || !pointer || !serial) return undefined;
+    return { pixels: this.m.HEAPU8.subarray(pointer, pointer + width * height * 4), width, height, serial };
+  }
+  framePixel(x: number, y: number): number[] | undefined {
+    const frame = this.framePixels();
+    if (!frame) return undefined;
+    x = Math.max(0, Math.min(frame.width - 1, Math.floor(x)));
+    y = Math.max(0, Math.min(frame.height - 1, Math.floor(y)));
+    const offset = (y * frame.width + x) * 4;
+    return [...frame.pixels.subarray(offset, offset + 4)];
+  }
   get stageWidth(): number { return this.m._xyo_browser_stage_width(this.handle); }
   get stageHeight(): number { return this.m._xyo_browser_stage_height(this.handle); }
 
@@ -248,17 +285,36 @@ export class UnifiedSB3Executor {
       }
       for (const script of hats) {
         try {
-          const entryName = 'xyo_browser_script_' + compiled.length;
-          const scriptIr = this.cppCompiler.compile(sb3, descriptor, script.target, script.hat, entryName);
-          if (scriptIr.target !== script.target || scriptIr.hat !== script.hat)
-            throw Error('C++ compiler selected a different script');
+          const cacheKey = await sharedSideModuleCache.key(sb3, descriptor, script.target, script.hat);
+          const entryName = 'xyo_browser_script_' +
+            (cacheKey ? cacheKey.slice(0, 16) : script.target + '_' + compiled.length);
+          let scriptIr: RuntimeIR;
+          let side: Uint8Array;
+          const cached = await sharedSideModuleCache.get(cacheKey);
+          if (cached && cached.ir.target === script.target && cached.ir.hat === script.hat &&
+              cached.ir.entry === entryName) {
+            scriptIr = cached.ir;
+            side = cached.side;
+          } else {
+            scriptIr = this.cppCompiler.compile(sb3, descriptor, script.target, script.hat, entryName);
+            if (scriptIr.target !== script.target || scriptIr.hat !== script.hat)
+              throw Error('C++ compiler selected a different script');
+            const exportName = scriptIr.entry ?? 'xyo_browser_script';
+            const result = await this.compiler.compile({
+              ir: scriptIr.ir,
+              exports: [exportName, ...(scriptIr.coroutine ? [exportName + "_resume", exportName + "_done", exportName + "_destroy"] : []), ...scriptIr.slots.map(slot => slot.global)],
+              sideModule: true,
+            });
+            side = result.binary;
+            // The IR text is needed only at link time. Cache the ABI metadata
+            // with the linked object so repeat loads reuse the browser AOT
+            // object without paying LLVM compile+link again.
+            await sharedSideModuleCache.put(cacheKey, {
+              side, ir: { ...scriptIr, ir: '' },
+            });
+          }
           const exportName = scriptIr.entry ?? 'xyo_browser_script';
-          const result = await this.compiler.compile({
-            ir: scriptIr.ir,
-            exports: [exportName, ...(scriptIr.coroutine ? [exportName + "_resume", exportName + "_done", exportName + "_destroy"] : []), ...scriptIr.slots.map(slot => slot.global)],
-            sideModule: true,
-          });
-          compiled.push({ ir: scriptIr, side: result.binary, target: script.target, hat: script.hat, key: 'xyo_compiled_' + script.target + '_' + compiled.length, exportName, entry: 0, resume: 0, done: 0, destroy: 0 });
+          compiled.push({ ir: scriptIr, side, target: script.target, hat: script.hat, key: 'xyo_compiled_' + script.target + '_' + compiled.length, exportName, entry: 0, resume: 0, done: 0, destroy: 0 });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (this.scriptDiagnostics.length < 16) this.scriptDiagnostics.push(script.target + ":" + script.hat + ": " + message);

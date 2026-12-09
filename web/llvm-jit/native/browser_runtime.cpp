@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 #include <emscripten.h>
 
 extern "C" void xyo_llvm_release(uint32_t handle);
@@ -40,6 +41,11 @@ struct Instance {
     bool loaded = false;
     std::string error;
     std::string snapshot;
+    std::vector<uint8_t> framePixels;
+    int frameWidth = 0;
+    int frameHeight = 0;
+    uint32_t frameSerial = 0;
+    bool frameCaptureEnabled = false;
 };
 std::map<uint32_t, std::unique_ptr<Instance>> instances;
 uint32_t nextHandle = 1;
@@ -177,6 +183,15 @@ int xyo_browser_load_sb3(uint32_t handle, const uint8_t* data, size_t length) {
     auto fresh = std::make_unique<xyo::Runtime>();
     auto result = xyo::loadSb3File(*fresh, data, length);
     if (!result.ok) { instance->error = result.error; return 0; }
+    // The new SDL renderer must not coexist with the previous one on the
+    // same canvas. Project parsing has already succeeded, so release the old
+    // runtime-owned renderers before initializing the replacement renderer.
+    instance->audio.reset();
+    instance->scene.reset();
+#ifdef XYO_HAVE_SDL2
+    instance->exactScene.reset();
+#endif
+    instance->runtime.reset();
     auto scene = std::make_unique<xyo::browser::SceneRenderer>(*fresh);
     auto audio = std::make_unique<xyo::browser::AudioBank>(*fresh);
     fresh->renderer = scene.get();
@@ -194,17 +209,20 @@ int xyo_browser_load_sb3(uint32_t handle, const uint8_t* data, size_t length) {
         if (exactScene->init(*fresh, 1)) {
             fresh->renderer = exactScene.get();
             exact = true;
+            auto* renderer = exactScene.get();
+            exactScene->setFrameCapture([instance, renderer] {
+                if (!instance->frameCaptureEnabled) return;
+                if (renderer->captureRGBA(instance->framePixels,
+                                          instance->frameWidth,
+                                          instance->frameHeight))
+                    ++instance->frameSerial;
+            });
         } else {
             exactScene.reset();
         }
     }
 #endif
     if (!exact) scene->sync();
-    instance->audio.reset();
-    instance->scene.reset();
-#ifdef XYO_HAVE_SDL2
-    instance->exactScene.reset();
-#endif
     instance->runtime = std::move(fresh);
     instance->scene = std::move(scene);
 #ifdef XYO_HAVE_SDL2
@@ -267,6 +285,37 @@ int xyo_browser_step(uint32_t handle) {
 #endif
     return 1;
 }
+int xyo_browser_frame_capture(uint32_t handle, int enabled) {
+    auto* instance = find(handle);
+    if (!instance) return 0;
+    instance->frameCaptureEnabled = enabled != 0;
+    if (!instance->frameCaptureEnabled) {
+        instance->framePixels.clear();
+        instance->frameWidth = 0;
+        instance->frameHeight = 0;
+        instance->frameSerial = 0;
+    }
+    return 1;
+}
+
+const uint8_t* xyo_browser_frame_pixels(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && !instance->framePixels.empty()
+        ? instance->framePixels.data() : nullptr;
+}
+int xyo_browser_frame_width(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? instance->frameWidth : 0;
+}
+int xyo_browser_frame_height(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? instance->frameHeight : 0;
+}
+int xyo_browser_frame_serial(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? static_cast<int>(instance->frameSerial) : 0;
+}
+
 int xyo_browser_exact_renderer(uint32_t handle) {
     auto* instance = find(handle);
     return instance && instance->exactRenderer ? 1 : 0;

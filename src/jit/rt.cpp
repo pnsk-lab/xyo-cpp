@@ -405,6 +405,21 @@ double xyo_to_num_uncached(SStr* str) {
     return cast::parseNumberStringUncached(str);
 }
 
+// Exact entry predicate for guarded integer loop promotion. Arithmetic
+// coercion accepts invalid strings as zero, but an integer-specialized loop
+// may also use the value in Scratch comparisons, where those strings are
+// lexical. Accept only operands that cast::compare itself treats as numeric.
+int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg) {
+    double number = 0.0;
+    if (!cast::numericCompareOperand(toV(bits), number)) return 0;
+    if (!std::isfinite(number) || number != std::trunc(number)) return 0;
+    if (std::bit_cast<uint64_t>(number) == 0x8000000000000000ULL) return 0;
+    constexpr double kBound = 1073741824.0; // 2^30
+    return nonneg
+        ? (number >= 0.0 && number <= kBound ? 1 : 0)
+        : (std::fabs(number) <= kBound ? 1 : 0);
+}
+
 int32_t xyo_truthy(uint64_t bits) { return cast::toBoolean(toV(bits)) ? 1 : 0; }
 
 uint64_t xyo_num(double d) { return toB(Value::numCanonical(d)); }
@@ -967,6 +982,10 @@ uint64_t xyo_arg_get(JitCtx* c, uint64_t index) {
 uint64_t xyo_arg_missing_string(JitCtx* c, const char16_t* name,
                                 uint32_t length) {
     XYO_RT_PROF(kArg);
+    // This helper is the generated reporter implementation, not a wrapper
+    // around the interpreter executor. Preserve exact block accounting even
+    // when the value is read directly from a live procedure frame.
+    if (c && c->blockCounter) ++c->pendingBlockCount;
     const std::u16string_view view(name, length);
     const Value param = c && c->thread
         ? c->thread->getParam(std::u16string(view)) : Value::undefined();
@@ -981,6 +1000,7 @@ uint64_t xyo_arg_missing_string(JitCtx* c, const char16_t* name,
 uint64_t xyo_arg_missing_boolean(JitCtx* c, const char16_t* name,
                                  uint32_t length) {
     XYO_RT_PROF(kArg);
+    if (c && c->blockCounter) ++c->pendingBlockCount;
     const std::u16string_view view(name, length);
     const Value param = c && c->thread
         ? c->thread->getParam(std::u16string(view)) : Value::undefined();
@@ -1363,16 +1383,23 @@ uint64_t xyo_rt_compat(JitCtx* c, const BlockCached* op) {
         BlockUtility& util;
         const BlockCached* savedOp;
         void* savedContext;
-        ScopedPrimitiveContext(BlockUtility& u, const BlockCached* op)
-            : util(u), savedOp(u.op), savedContext(u.primitiveContext) {
+        Thread* savedThread;
+        Sequencer* savedSequencer;
+        ScopedPrimitiveContext(BlockUtility& u, const BlockCached* op, JitCtx* c)
+            : util(u), savedOp(u.op), savedContext(u.primitiveContext),
+              savedThread(u.thread), savedSequencer(u.sequencer) {
             util.op = op;
             util.primitiveContext = op->primitiveContext;
+            util.thread = c->thread;
+            util.sequencer = c->sequencer;
         }
         ~ScopedPrimitiveContext() {
             util.op = savedOp;
             util.primitiveContext = savedContext;
+            util.thread = savedThread;
+            util.sequencer = savedSequencer;
         }
-    } scopedContext(util, op);
+    } scopedContext(util, op, c);
     ExecContext ec;
     // プリミティブが stackFrame() を要求したとき合成 EC を返す
     util.jitCompatEc = &ec;
@@ -1406,6 +1433,8 @@ uint64_t xyo_rt_compat(JitCtx* c, const BlockCached* op) {
         util.jitCompatEc = &ec;
         util.op = op;
         util.primitiveContext = op->primitiveContext;
+        util.thread = c->thread;
+        util.sequencer = c->sequencer;
         rv = op->blockFunction
             ? op->blockFunction(op->argValues, util)
             : Value::undefined();

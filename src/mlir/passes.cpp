@@ -5,7 +5,7 @@
 // でのみコンパイルする。
 #include "ir.hpp"
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +36,7 @@ int32_t xyo_gt(uint64_t, uint64_t);
 int32_t xyo_eq(uint64_t, uint64_t);
 int32_t xyo_truthy(uint64_t);
 double xyo_to_num(uint64_t);
+int32_t xyo_int_exact_ok(uint64_t, int32_t);
 uint64_t xyo_num(double);
 double xyo_round(double);
 uint64_t xyo_join(uint64_t, uint64_t);
@@ -178,23 +179,8 @@ struct Folder {
                 }
             }
             if (have) {
-                // lowerer と同じく to_num 基準: 数値化できる文字列
-                // ("0" 等) も正確な整数なら昇格対象になる。
-                const double d =
-                    xyo::Value{bits}.isNumber()
-                        ? xyo::Value{bits}.asNumberUnchecked()
-                        : xyo_to_num(bits);
-                uint64_t dbits = 0;
-                std::memcpy(&dbits, &d, sizeof(dbits));
-                static constexpr double kBound = 1048576.0;  // 2^20
                 const bool nonNeg = op->attrInt("nonneg", 0) != 0;
-                const bool notNegZero =
-                    dbits != 0x8000000000000000ULL;
-                const bool inRange =
-                    nonNeg ? (d >= 0.0 && d <= kBound)
-                           : (std::fabs(d) <= kBound);
-                const bool isInt = std::trunc(d) == d;
-                const bool ok = d == d && notNegZero && inRange && isInt;
+                const bool ok = xyo_int_exact_ok(bits, nonNeg ? 1 : 0) != 0;
                 // boolean 定数（raw 0/1）。int_exact_ok の結果は常に
                 // and/if の i1 経路に載るので !xyo.value ボックスには
                 // しない（lowerer の bool 正規化が i1 化する）。
@@ -7029,4 +7015,4 @@ void runStandardPipeline(Module& m, PassStats* stats) {
 
 } // namespace xyo::mlir
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

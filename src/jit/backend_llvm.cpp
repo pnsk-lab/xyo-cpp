@@ -225,6 +225,7 @@ void xyo_empty_repeat_warp(JitCtx*, double);
 uint64_t xyo_gc_epoch();
 double xyo_to_num(uint64_t);
 double xyo_to_num_uncached(SStr*);
+int32_t xyo_int_exact_ok(uint64_t, int32_t);
 int32_t xyo_truthy(uint64_t);
 uint64_t xyo_num(double);
 uint64_t xyo_undefined();
@@ -731,6 +732,7 @@ const std::pair<const char*, void*> kRtSymbols[] = {
     {"xyo_gc_epoch", (void*)&xyo_gc_epoch},
     {"xyo_to_num", (void*)&xyo_to_num},
     {"xyo_to_num_uncached", (void*)&xyo_to_num_uncached},
+    {"xyo_int_exact_ok", (void*)&xyo_int_exact_ok},
     {"xyo_truthy", (void*)&xyo_truthy},
     {"xyo_num", (void*)&xyo_num},
     {"xyo_undefined", (void*)&xyo_undefined},

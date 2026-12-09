@@ -70,6 +70,9 @@ export class BrowserIrCompiler {
         target: metadata.targetIndex,
         entry: metadata.entry,
         coroutine: metadata.coroutine === true,
+        mlirFrontend: metadata.mlirFrontend === true,
+        megaGotoFused: metadata.megaGotoFused === true,
+        megaPartialInlined: metadata.megaPartialInlined ?? 0,
         source: 'cpp-jit-emit',
       };
     } finally {

@@ -706,18 +706,20 @@ struct Codegen {
             ConstantArray::get(matTy, rows),
             prefix + "_matpow_" + std::to_string(procCounter++));
 
-        // 状態変数の Value* 配列と結果の f64 配列
+        // 状態変数の Value* 配列と結果の f64 配列。helper へ実変数の
+        // アドレスを渡すと、LLVM は「失敗時は読み取り専用」という契約を
+        // 知らないまま fallback 側の実メモリを不明瞭化し、ループ入口の
+        // 文字列リテラル畳込みまで壊す。Value bits は呼出し時点で
+        // 関数ローカルのコピーへ移し、そのコピーへのポインタを渡す。
         AllocaInst* varsArr = entryAlloca(ptrt, uint32_t(k), "mp_vars");
+        AllocaInst* valuesArr = entryAlloca(i64t, uint32_t(k), "mp_values");
         AllocaInst* outArr = entryAlloca(f64t, uint32_t(k), "mp_out");
-        // 読み出しは varValuePtr（= ループ昇格中のスロット、非昇格なら
-        // 実ストレージ）。昇格スロットは beginLoopPromotion がループ入口で
-        // 実メモリから初期化済みで、内側ループから呼ぶ場合も本体の更新が
-        // スロットに載っているため実メモリより新しい。書き戻しも
-        // emitVarSet 経由で同じスロットへ入り、merge の endLoopPromotion が
-        // 実メモリへ流す（p.written が立つ）。
-        for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(varValuePtr(plan.vars[size_t(i)]),
-                          b.CreateGEP(ptrt, varsArr, ci64(uint64_t(i))));
+        for (int64_t i = 0; i < k; ++i) {
+            llvm::Value* copy = b.CreateGEP(i64t, valuesArr, ci64(uint64_t(i)));
+            b.CreateStore(b.CreateLoad(i64t, varValuePtr(plan.vars[size_t(i)])),
+                          copy);
+            b.CreateStore(copy, b.CreateGEP(ptrt, varsArr, ci64(uint64_t(i))));
+        }
 
         // warp 中かつ（条件ループなら）条件が affine 単調であることを
         // 検出時に証明済み — 実行時の追加条件があれば併せる。
@@ -767,6 +769,12 @@ struct Codegen {
             emitVarSet(plan.vars[size_t(i)], emitCanon(d));
         }
         b.CreateBr(merge);
+
+        // xyo_matpow は const Value* const* を通じて状態を読むだけで、
+        // 失敗時も実変数を書かない。fallback は逐次ループ入口として
+        // 反復ごとに再訪れるため、ここで入口時点のコピーを実変数へ戻しては
+        // ならない（戻すとループ中の更新が毎回初期値へ巻き戻る）。
+        b.SetInsertPoint(fallback);
         return true;
     }
 
@@ -10481,25 +10489,33 @@ struct Codegen {
         }
 
         if (op == "control_while" || op == "control_repeat_until") {
-            BasicBlock* inductionDone = nullptr;
+            BasicBlock* acceleratedDone = nullptr;
             BasicBlock* head = BasicBlock::Create(lc, "", fn);
             BasicBlock* bodyBB = BasicBlock::Create(lc, "", fn);
             BasicBlock* merge = BasicBlock::Create(lc, "", fn);
             // 条件が単調な affine 比較なら、反復回数を二分探索して行列累乗
-            // O(log N) へ置き換える。ここで成功した場合は以下のチョーク型
-            // 誘導ループ／GPU／逐次ループを丸ごと省略する（意味論は同じ）。
-            const bool matPowApplied =
-                !nestedOsrInFlightGuard && !runtime.blockCountEnabled &&
-                tryEmitMatPowCond(blk, head, merge);
-            if (matPowApplied) {
-                b.SetInsertPoint(merge);
-                return;
+            // O(log N) へ置き換える。実行時の値が証明条件を外れた場合は
+            // xyo_matpow が 0 を返すので、逐次ループも必ず fallback として
+            // 残す。文字列・小数・NaN を入力にしたループを 0 反復へ誤判定
+            // してはいけない。
+            bool matPowApplied = false;
+            if (!nestedOsrInFlightGuard && !runtime.blockCountEnabled) {
+                BasicBlock* matPowFallback = newBB("matpow.fallback");
+                BasicBlock* matPowDone = newBB("matpow.done");
+                matPowApplied = tryEmitMatPowCond(blk, matPowFallback, matPowDone);
+                if (matPowApplied) {
+                    acceleratedDone = matPowDone;
+                    b.SetInsertPoint(matPowFallback);
+                } else {
+                    matPowFallback->eraseFromParent();
+                    matPowDone->eraseFromParent();
+                }
             }
             if (!runtime.blockCountEnabled)
             if (auto plan = warpInductionPlan(blk)) {
                 BasicBlock* fallback = newBB("induction.fallback");
-                inductionDone = newBB("induction.done");
-                emitWarpInduction(*plan, blk, fallback, inductionDone);
+                if (!acceleratedDone) acceleratedDone = newBB("induction.done");
+                emitWarpInduction(*plan, blk, fallback, acceleratedDone);
                 if (verbose)
                     std::fprintf(stderr,
                         "xyo-jit: guarded warp induction %s\n", blk->id.c_str());
@@ -10518,7 +10534,14 @@ struct Codegen {
             // ループ前に一度だけ評価する。元の条件は CPU パスで
             // 変更なく再評価される。
             beginLoopYieldScope(blk);
-            const bool promotedLoop = beginLoopPromotion(blk, false);
+            // A matpow fallback re-enters this same source loop only when
+            // the runtime proof rejects a value (often precisely because a
+            // string comparison is lexical). Scalar promotion may otherwise
+            // speculate the value through arithmetic conversion before the
+            // first condition. The accelerated proof remains the fast path;
+            // the rare fallback keeps the ordinary unpromoted Scratch loop.
+            const bool promotedLoop = matPowApplied
+                ? false : beginLoopPromotion(blk, false);
             const gpu::ParallelLoop* pl =
                 promotedLoop ? nullptr : tryGpuLoopEx(blk);
             if (pl && pl->limitParent && !pl->limitInput.empty()) {
@@ -10575,9 +10598,9 @@ struct Codegen {
             b.SetInsertPoint(merge);
             endLoopYieldScope(true);
             endLoopPromotion(promotedLoop);
-            if (inductionDone) {
-                b.CreateBr(inductionDone);
-                b.SetInsertPoint(inductionDone);
+            if (acceleratedDone) {
+                b.CreateBr(acceleratedDone);
+                b.SetInsertPoint(acceleratedDone);
             }
             return;
         }
@@ -11924,13 +11947,11 @@ bool jitEmitScript(llvm::Module& mod, llvm::LLVMContext& lc, Runtime& runtime,
     // 既定で有効（`XYO_MLIR=0` で無効化）。対応サブセットのスクリプトを
     // 先に試し、失敗時は mod を変更せずに false を返すので、以下の既存
     // 経路がそのまま走る（フォールバックは常に安全側）。
-#if !defined(__EMSCRIPTEN__)
-    if (!aot && !osrStart && !standaloneOsrLoop &&
+    if ((!aot || aot->browserCoroutines) && !osrStart && !standaloneOsrLoop &&
         mlir::tryEmitScript(mod, lc, runtime, target, blocks, topBlockId,
                             entryName, out, pinned, pendingFnNames,
-                            procNameMap))
+                            procNameMap, aot))
         return true;
-#endif
     Codegen cg{lc, mod, IRBuilder<>(lc), runtime, pinned};
     cg.target = target;
     cg.blocks = blocks;

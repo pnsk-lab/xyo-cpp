@@ -10,11 +10,11 @@ set_tests_properties(native-ui PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy"
 )
 
-if(TARGET xyo-cli)
+if(TARGET xyo-cli AND XYO_QT_GUI)
   add_test(NAME native-editor-operations
     COMMAND xyo-cli edit ${PROJECT_SOURCE_DIR}/examples/play_demo.sb3)
   set_tests_properties(native-editor-operations PROPERTIES
-    ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;XYO_EDIT_TEST=1")
+    ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;QT_QPA_PLATFORM=offscreen;XYO_EDIT_TEST=1")
 endif()
 
 add_executable(xyo-native-font-tests

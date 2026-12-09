@@ -26,11 +26,16 @@ updated: 2026-12-09
 - [x] 51 coroutine fixtures deterministic parity、`calculator_tests.sb3` exact、scratch-parity 163/163 compile + 100 deterministic steps exact
 - [x] 14 differential probe + 19 differential regression fixtures deterministic parity
 - [x] 最終 validation posted（web unit 42/42, typecheck, Vite build, Chrome basic/player/pen/sound/ask/WebGPU/fallback E2E, native xyo-tests）
+- [x] native experimental Mega/MLIR exactness regressions修正（xyo-mega-preset pass）
+- [x] browser LLVM に MLIR frontend・intra-script Mega goto/partial fusion・LLVM optimization・AOT side-module cache を統合
+- [x] WebGPU stage compositor（SDL authoritative pixels→WGSL full-stage pipeline）と full-frame readback validation
+- [x] reload 時の SDL canvas/runtime lifecycle 修正と AOT cache-hit E2E
 
 ## Files / dependencies
 
 - `src/gpu/gpu_webgpu.*`, `src/gpu/shaders/gpu_vm.wgsl`, `src/gpu/gpu_rt.cpp`, `src/model/target.hpp`
-- `src/jit/codegen.cpp`, `src/jit/jit.hpp`, `src/jit/aot_emit.hpp`, `src/blocks/core.cpp`, `src/engine/runtime.hpp`
-- `web/llvm-jit/native/*`, `web/llvm-jit/src/*`, `web/llvm-jit/tests/*`
+- `src/jit/codegen.cpp`, `src/jit/jit.hpp`, `src/jit/aot_emit.hpp`, `src/jit/rt.cpp`, `src/jit/backend_llvm.cpp`, `src/jit/matpow_rt.cpp`, `src/blocks/core.cpp`, `src/engine/runtime.hpp`
+- browser MLIR 有効化/exactness のため `src/mlir/*`, `src/core/cast.*`, `src/render/sdl_renderer.*`, `tests/unit/test_scheduler.cpp`, `tests/mega/run_mega_suite.py`
+- `web/llvm-jit/native/*`, `web/llvm-jit/src/*`（`webgpu-stage.ts`, `side-module-cache.ts` 含む）, `web/llvm-jit/tests/*`
 - `web/shell.html`, `docs/wasm.md`, `CMakeLists.txt`
 - emsdk 6.0.12, LLVM 18 native tools, Bun 1.4.x, Chrome/SwiftShader WebGPU
