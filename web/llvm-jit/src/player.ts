@@ -475,7 +475,10 @@ export class XyoPlayer {
       // active for those controls makes the player chrome itself inaccessible
       // from the keyboard, so only the stage/canvas path is captured here.
       if (interactiveTarget(event.target)) return;
-      if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
+      // 実行中だけ既定動作を止める。停止中・未読込の埋め込みでは Space/矢印で
+      // ホストページをスクロールできるようにする。キー入力自体は実行状態に
+      // 関わらず runtime へ届ける（再開直前の押下を逃さないため）。
+      if (this.running && (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow'))) event.preventDefault();
       this.pressedKeys.set(captureKey(event), browserKey(event.key));
       this.input({ type: 'key', key: browserKey(event.key), down: true, keyCode: browserKeyCode(event) });
     });
