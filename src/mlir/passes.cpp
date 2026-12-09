@@ -668,9 +668,14 @@ struct Promoter {
         return it == kinds_.end() ? 'b' : it->second;
     }
     static bool dOnlyEnabled() {
+        // f64 影は演算結果が NaN になった時点で Scratch キャスト仕様の
+        // 0 へ heal するが、変数スロットには canonical NaN を残す必要が
+        // ある。したがって bits を持たない d-only 運搬は NaN 到達可能性を
+        // 別途証明しない限り表現を失う。整数ループは i 運搬が使えるため、
+        // 既定では正確な (bits,f64) ペアへ倒す（実験用だけ opt-in）。
         static const bool on = [] {
             const char* e = std::getenv("XYO_MLIR_DONLY");
-            return !(e && e[0] == '0');
+            return e && e[0] == '1';
         }();
         return on;
     }
