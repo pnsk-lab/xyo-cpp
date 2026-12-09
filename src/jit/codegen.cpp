@@ -766,7 +766,10 @@ struct Codegen {
             if (!plan.written[size_t(i)]) continue;
             llvm::Value* d = b.CreateLoad(
                 f64t, b.CreateGEP(f64t, outArr, ci64(uint64_t(i))));
-            emitVarSet(plan.vars[size_t(i)], emitCanon(d));
+            // xyo_matpow は数値結果だけでなく、型保持が必要な初期文字列
+            // コピーの生 bits も out へ書く。canonicalize すると文字列
+            // tag（NaN 空間）が数値 NaN へ潰れるので raw bitcast のまま。
+            emitVarSet(plan.vars[size_t(i)], b.CreateBitCast(d, i64t));
         }
         b.CreateBr(merge);
 

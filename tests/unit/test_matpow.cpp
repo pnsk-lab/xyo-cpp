@@ -925,8 +925,19 @@ void testRunArithmeticZeroBecomesNumeric() {
 void testRunFibPreservesCopiedInitialType() {
     // fib 1 回では a は初期 b の裸コピー。行列累乗が数値へ書き換えたり、
     // 逆に算術結果を文字列へ書き換えたりせず、逐次と同じ型を保つ。
+    // CI 上でだけ型伝播の入力を残し、通過時の通常出力は汚さない。
+#ifdef _WIN32
+    _putenv("XYO_MATPOW_DEBUG=1");
+#else
+    setenv("XYO_MATPOW_DEBUG", "1", 1);
+#endif
     RunResult initial = runProject(fibInit(), fibBody(), "0");
     RunResult r = runProject(fibInit(), fibBody(), "1");
+#ifdef _WIN32
+    _putenv("XYO_MATPOW_DEBUG=");
+#else
+    unsetenv("XYO_MATPOW_DEBUG");
+#endif
     CHECK(initial.ok);
     CHECK(r.ok);
     CHECK_EQ(r.a, 1.0);
@@ -956,6 +967,19 @@ void testRunDynamicInnerStringArithmeticType() {
     CHECK(r.ok);
     CHECK_EQ(r.x, 4.0);
     CHECK(!r.xString);
+}
+
+
+void testRunLiteralTypeFallback() {
+    // ループ内の `set x to 1` は算術ではなく numeric literal shadow の raw
+    // bits（文字列 "1"）を保存する。行列累乗が数値 1 へ変換してはいけない。
+    std::string init = initSet("init0", "a", "va", "0", "last") +
+                       initSet("last", "t", "vt", "0", "loop");
+    std::string body = setStmt("body0", "x", "vx", numInput("1"), "");
+    RunResult r = runProject(init, body, "1", {{"vx", "\"7\""}});
+    CHECK(r.ok);
+    CHECK_EQ(r.x, 1.0);
+    CHECK(r.xString);
 }
 
 void testRunSwapTypeCycle() {
@@ -1031,6 +1055,7 @@ int test_matpow_main() {
     testRunArithmeticZeroBecomesNumeric();
     testRunFibPreservesCopiedInitialType();
     testRunDynamicInnerStringArithmeticType();
+    testRunLiteralTypeFallback();
     testRunSwapTypeCycle();
     testRunRoundedIdentityFallback();
     xyo::setJitMode(savedMode);

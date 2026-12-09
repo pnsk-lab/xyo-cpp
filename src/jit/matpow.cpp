@@ -36,6 +36,12 @@ constexpr int64_t kBoundCap = int64_t(1) << 60;    // stmtBound の蓄積上限
 constexpr int kMaxDepth = 4;                       // 内側 repeat の畳み込み深さ
 constexpr int kMaxStmts = 512;                     // 展開後の文数上限
 
+bool literalShadowOpcode(const std::string& op) {
+    return op == "math_number" || op == "math_integer" ||
+           op == "math_whole_number" || op == "math_positive_number" ||
+           op == "math_angle" || op == "text";
+}
+
 bool capCheck(i128 v) { return v >= -i128(kCap) && v <= i128(kCap); }
 
 struct Aff {
@@ -386,6 +392,13 @@ struct Analyzer {
                 if (op == "data_setvariableto") {
                     int32_t src = -1;
                     const Block* valueBlock = inputBlock(*vin);
+                    if (valueBlock && literalShadowOpcode(valueBlock->opcode)) {
+                        // 数値 shadow の直接代入は算術結果ではなく raw bits
+                        // （通常は文字列）を保存する。affine 上は定数でも型が
+                        // 数値にならないので、定数 bits の書き戻しを持たない
+                        // matpow では扱わず逐次へ任せる。
+                        return bad("set stores a raw literal shadow");
+                    }
                     if (valueBlock && valueBlock->opcode == "data_variable") {
                         // 内側ループでは postSrc が外側開始時点の写像なので、
                         // コピー型を内側反復数だけ正確に合成できない。算術だけ
@@ -456,12 +469,16 @@ struct Analyzer {
                 stmtBound = 1;
                 const std::vector<char> savedWritten = plan.written;
                 const std::vector<int32_t> savedPost = plan.postSrc;
+                // 内側ループだけで書かれた変数を識別するため、written は
+                // 内側用に空へ戻す。最終的には外側と union する。
+                plan.written.assign(size_t(kv), 0);
                 std::vector<i128> Mi(size_t(kv) * kv, i128(0)),
                     bi(size_t(kv), i128(0));
                 for (int i = 0; i < kv; ++i) Mi[size_t(i) * kv + i] = 1;
                 int innerStmts = 0;
                 const bool ok =
                     !shead || analyzeChain(shead, Mi, bi, innerStmts);
+                const std::vector<char> innerWritten = plan.written;
                 const i128 innerBound = stmtBound;
                 stmtBound = savedBound;
                 --depth;
@@ -505,12 +522,21 @@ struct Analyzer {
                     }
                     M.swap(M2);
                     bv.swap(b2);
-                    // t == 0 なら内側は走らない → 型は変化しないとみなす
-                    // （保守側: 文字列初期値は最終チェックで拒否される）。
+                    // t == 0 なら内側は走らないので、型は「0 回なら以前の型、
+                    // 1 回以上なら算術で数値」の union になる。以前の型が初期
+                    // 文字列コピーなら実行時の trip 次第で型が変わるため、
+                    // 単純なコピー元では表せず `-2 - source`（条件付き型）と
+                    // して実行時に初期 source の実型で判定する。内側で書かれない
+                    // 変数は以前の型のまま。
                     plan.postSrc = savedPost;
+                    for (size_t i = 0; i < plan.postSrc.size(); ++i) {
+                        if (!innerWritten[i]) continue;
+                        if (savedPost[i] >= 0)
+                            plan.postSrc[i] = -2 - savedPost[i];
+                    }
                     for (size_t i = 0; i < plan.written.size(); ++i)
                         plan.written[i] =
-                            char(savedWritten[i] || plan.written[i]);
+                            char(savedWritten[i] || innerWritten[i]);
                     plan.needsNonnegState = true;
                     if (!growBound(innerBound < 1 ? 1 : innerBound))
                         return bad("statement bound overflow");
@@ -537,6 +563,9 @@ struct Analyzer {
                         return bad("inner compose overflow");
                     M.swap(M2);
                     bv.swap(b2);
+                    for (size_t i = 0; i < plan.written.size(); ++i)
+                        plan.written[i] =
+                            char(savedWritten[i] || innerWritten[i]);
                     // 文ノルム積: 内側ループ分は innerBound の t 乗
                     i128 f = 1;
                     for (int64_t i = 0; i < t; ++i) {
