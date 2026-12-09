@@ -2653,6 +2653,30 @@ struct Promoter {
                 if (badWrite) {
                     intTrace("box: non-literal write in body: %s", id);
                     active.erase(id);
+                    continue;
+                }
+                // 非整数になり得る書き込みが他スクリプト（他スレッド）に
+                // あると、反復末の yield の間に文字列や小数を書き込まれ得る。
+                // reload は to_int で丸めるだけなので、書かれた値が整数で
+                // ないと黙って切り捨てられる（interp では小数のまま
+                // 計算が進む）。同一スクリプトの書き込みは逐次なので
+                // ループと交錯せず、入口ガードと 0-trip 書き戻しが型を
+                // 守れる。そこで非整数書き込みがこのスクリプト以外に
+                // ある変数は整数化しない（module はスクリプト単位なので
+                // frontend がブロックレベルで集計したルート集合を見る）。
+                // 多重起動し得るハットでは同一スクリプトの書き込みも
+                // 交錯し得るため、単一起動のときだけ許す。
+                {
+                    auto wr = m.intNonLiteralWriteRoots.find(id);
+                    if (wr != m.intNonLiteralWriteRoots.end() &&
+                        !wr->second.empty()) {
+                        const bool onlyOwn = wr->second.size() == 1 &&
+                            wr->second.count(m.scriptRootId) != 0;
+                        if (!onlyOwn || !m.singleSpawn) {
+                            intTrace("box: cross-thread write: %s", id);
+                            active.erase(id);
+                        }
+                    }
                 }
                 continue;
             }

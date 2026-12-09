@@ -536,8 +536,28 @@ void computeIntEligibility(Runtime& runtime, Target* target, Blocks* blocks,
             // for_each の添字代入は保守的に数えない（従来どおり）。
             // 数えるのは「非整数になり得る書き込み」だけ。
             if (op == "control_for_each") continue;
-            if (!writeIsCleanInt(tb, blk, cleanVars, m.intListRanges))
+            const bool clean =
+                writeIsCleanInt(tb, blk, cleanVars, m.intListRanges);
+            if (!clean)
                 m.intNonLiteralWrites[it->second.id]++;
+            // box-repeat の交錯解析用: 非整数になり得る書き込みを
+            // スクリプトルート（topLevel ブロック）ごとに分類する。
+            // ループを含まないスレッドが yield 中に小数や文字列を
+            // 書き込むと reload の to_int が黙って丸めるため、書き込みが
+            // 複数スクリプトにまたがる変数は対象外にする。手続き本体の
+            // 書き込みは呼び出し元スレッドで動くが、どこから呼ばれるか
+            // 分からないので独立したルートとして保守的に数える。
+            if (!clean) {
+                const xyo::Block* root = &blk;
+                for (int depth = 0; depth < 10000; ++depth) {
+                    if (root->parent.empty()) break;
+                    const xyo::Block* pb = tb.getBlock(root->parent);
+                    if (!pb) break;
+                    root = pb;
+                    if (root->topLevel) break;
+                }
+                m.intNonLiteralWriteRoots[it->second.id].insert(root->id);
+            }
         }
     }
     // 整数値のみを持つリスト（NaN チェック省略用）。
@@ -674,6 +694,7 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
     // 同一スクリプト関数の多重実行が無い。入口ガード版の解析が同一関数
     // 内の外書きを許す条件に使う（broadcast/clone 等は多重起動し得る）。
     m.singleSpawn = top && top->opcode == "event_whenflagclicked";
+    m.scriptRootId = topBlockId;
     computeIntEligibility(runtime, target, blocks, m);
     const StringPinner pin = [&](const xyo::Value& lit) -> uint64_t {
         // 既存の SStr を pin してポインタ同一性を保つ。非文字列 Value が
