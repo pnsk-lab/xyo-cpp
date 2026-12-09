@@ -5554,9 +5554,10 @@ struct Promoter {
         const Value countOperand =
             loop->operands.empty() ? Value{} : loop->operands[0];
         const bool directInt = (resOp == loop);
-        if (loop->name == "xyo.repeat" && countOperand.op) {
-            // 反復回数が整数運搬の SSA（i32）になっていることがある。
-            // to_num は Value を取るので、その場合は先に box する。
+        if (loop->name == "xyo.repeat" && countOperand.valid()) {
+            // 反復回数が整数運搬の SSA（i32）や外側ループの block 引数に
+            // なっていることがある。block 引数でも書き戻しは必要なので、
+            // producer op がある場合だけでなく valid な値なら commit する。
             std::vector<Op*> commit;
             Value countBits = bitsOf(countOperand, parent, commit);
             Op* num = m.create("xyo.to_num", {countBits}, {Type::f64()});
