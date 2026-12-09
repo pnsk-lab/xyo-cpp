@@ -973,6 +973,35 @@ void testRunSwapTypeCycle() {
     CHECK(!r.bString);
 }
 
+
+void testRunRoundedIdentityFallback() {
+    // 初期 x が文字列の大きな整数で repeat 1 { set x to (x * 3) / 3 }。
+    // affine 上は恒等式だが、逐次は x*3 が 2^53 を超えて丸められるため
+    // x へ戻らない。行列累乗は中間式の peak まで範囲証明できず fallback
+    // しなければならない。
+    std::string init = initSet("init0", "x", "vx", "4499999999999999", "last") +
+                       initSet("last", "a", "va", "0", "loop");
+    std::string body =
+        setStmt("body0", "x", "vx", "[3, \"d3\", [4, \"0\"]]", "") +
+        binopBlock("d3", "operator_divide", "[3, \"m3\", [4, \"0\"]]",
+                   numInput("3")) +
+        binopBlock("m3", "operator_multiply", refInput("x_r"),
+                   numInput("3")) +
+        varRef("x_r", "x", "vx");
+    RunResult r = runProject(init, body, "1");
+    CHECK(r.ok);
+    const double x0 = 4499999999999999.0;
+    const double expected = (x0 * 3.0) / 3.0;
+    CHECK(expected != x0);
+    CHECK_EQ(r.x, expected);
+#ifndef XYO_JIT_DISABLED
+    if (jitEnabled()) {
+        CHECK_EQ(r.runs, 0);
+        CHECK(r.rejects >= 1);
+    }
+#endif
+}
+
 }  // namespace
 
 int test_matpow_main() {
@@ -999,6 +1028,7 @@ int test_matpow_main() {
     testRunFibPreservesCopiedInitialType();
     testRunDynamicInnerStringArithmeticType();
     testRunSwapTypeCycle();
+    testRunRoundedIdentityFallback();
     xyo::setJitMode(savedMode);
     std::printf("matpow: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail;

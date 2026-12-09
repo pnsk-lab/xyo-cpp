@@ -41,6 +41,11 @@ bool capCheck(i128 v) { return v >= -i128(kCap) && v <= i128(kCap); }
 struct Aff {
     std::vector<i128> c;  // 状態変数係数（k 個、変数登録後に resize する）
     i128 k = 0;           // 定数項
+    // 式木の任意の部分式が取り得る L1 係数ノルムの最大。最終式が
+    // 代数的に恒等へ畳めても、途中の乗算ではもっと大きな値を評価する。
+    // その中間値が 2^53 を超えると逐次実行は丸められるので、範囲証明へ
+    // 最終形だけでなくこの peak を渡す必要がある。
+    i128 peak = 0;
 };
 
 struct Analyzer {
@@ -132,6 +137,20 @@ struct Analyzer {
 
     // --- pass 1: affine 式の走査 -----------------------------------------
 
+    /// 式の係数絶対和 + |定数|（文中間値の増大率として使う）
+    static i128 l1(const Aff& a) {
+        i128 s = a.k < 0 ? -a.k : a.k;
+        for (i128 x : a.c) s += x < 0 ? -x : x;
+        return s;
+    }
+    static void notePeak(Aff& a) {
+        const i128 v = l1(a);
+        if (v > a.peak) a.peak = v;
+    }
+    static i128 maxPeak(const Aff& a, const Aff& b) {
+        return a.peak > b.peak ? a.peak : b.peak;
+    }
+
     /// reporter 式を affine 形へ。整数係数・整数定数のみ受理。
     bool affine(const BlockInput& in, Aff& out) {
         if (in.block.empty() && in.shadow.empty())
@@ -164,6 +183,7 @@ struct Analyzer {
                 return bad("non-integer literal");
             out.c.assign(size_t(k()), i128(0));
             out.k = i128(int64_t(d));
+            notePeak(out);
             return true;
         }
         if (op == "data_variable") {
@@ -174,6 +194,7 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             out.c[size_t(i)] = 1;
             out.k = 0;
+            notePeak(out);
             return true;
         }
         if (op == "operator_add" || op == "operator_subtract") {
@@ -185,6 +206,8 @@ struct Analyzer {
             for (int i = 0; i < k(); ++i)
                 out.c[size_t(i)] = a.c[size_t(i)] + sgn * e.c[size_t(i)];
             out.k = a.k + sgn * e.k;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return checkAll(out) ? true : bad("coefficient overflow");
         }
         if (op == "operator_multiply") {
@@ -195,6 +218,8 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             if (aConst && eConst) {
                 out.k = a.k * e.k;
+                out.peak = maxPeak(a, e);
+                notePeak(out);
                 return checkAll(out) ? true : bad("coefficient overflow");
             }
             if (!aConst && !eConst)
@@ -204,6 +229,8 @@ struct Analyzer {
             for (int i = 0; i < k(); ++i)
                 out.c[size_t(i)] = src.c[size_t(i)] * f;
             out.k = src.k * f;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return checkAll(out) ? true : bad("coefficient overflow");
         }
         if (op == "operator_divide") {
@@ -222,6 +249,8 @@ struct Analyzer {
             out.c.assign(size_t(k()), i128(0));
             for (int i = 0; i < k(); ++i) out.c[size_t(i)] = a.c[size_t(i)] / d;
             out.k = a.k / d;
+            out.peak = maxPeak(a, e);
+            notePeak(out);
             return true;
         }
         if (op == "operator_mathop") {
@@ -250,12 +279,6 @@ struct Analyzer {
         if (!capCheck(a.k)) return false;
         for (i128 x : a.c) if (!capCheck(x)) return false;
         return true;
-    }
-    /// 式の係数絶対和 + |定数|（文中間値の増大率として使う）
-    static i128 l1(const Aff& a) {
-        i128 s = a.k < 0 ? -a.k : a.k;
-        for (i128 x : a.c) s += x < 0 ? -x : x;
-        return s;
     }
 
     // --- (M,b): v_cur = M·v0 + b の合成（行列は k x k）-------------------
@@ -352,6 +375,7 @@ struct Analyzer {
                 if (!affine(*vin, aff)) return false;
                 if (op == "data_changevariableby") {
                     aff.c[size_t(j)] += 1;
+                    notePeak(aff);
                     if (!capCheck(aff.c[size_t(j)]))
                         return bad("coefficient overflow");
                 }
@@ -380,7 +404,10 @@ struct Analyzer {
                     plan.postSrc[size_t(j)] = -1;
                 }
                 if (!applyAssign(j, aff, M, bv)) return false;
-                if (!growBound(l1(aff)))
+                // 最終 affine 形が恒等へ畳めても、部分式（例: x*3）は
+                // もっと大きな中間値を取り得る。逐次の丸めを排除する範囲
+                // 証明には式木全体の peak を使う。
+                if (!growBound(aff.peak))
                     return bad("statement bound overflow");
             } else if (op == "control_repeat" && depth < kMaxDepth) {
                 // 内側 repeat:
