@@ -377,19 +377,27 @@ const browserKey = (key: string) => key === 'Space' ? ' ' : key;
 const interactiveTarget = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.closest('button,input,textarea,select') !== null || target.isContentEditable);
+const pressedKeys = new Set<string>();
 window.addEventListener('keydown', event => {
   // Native button activation also uses Space/Enter. Leaving preventDefault()
   // active for those controls makes the player chrome itself inaccessible
   // from the keyboard, so only the stage/canvas path is captured here.
   if (interactiveTarget(event.target)) return;
   if (event.key === ' ' || event.key === 'Space' || event.key.startsWith('Arrow')) event.preventDefault();
-  input({ type: 'key', key: browserKey(event.key), down: true });
+  const key = browserKey(event.key);
+  pressedKeys.add(key);
+  input({ type: 'key', key, down: true });
 });
 window.addEventListener('keyup', event => {
-  if (!interactiveTarget(event.target)) input({ type: 'key', key: browserKey(event.key), down: false });
+  // Focus may move from the stage to a button between down and up (for
+  // example Shift+Tab). Release events belong to the key capture started on
+  // the stage even when the focused control would otherwise own them.
+  const key = browserKey(event.key);
+  if (pressedKeys.delete(key)) input({ type: 'key', key, down: false });
 });
 window.addEventListener('blur', () => {
-  for (const key of ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ']) input({ type: 'key', key, down: false });
+  for (const key of pressedKeys) input({ type: 'key', key, down: false });
+  pressedKeys.clear();
 });
 
 askForm.addEventListener('submit', event => {
