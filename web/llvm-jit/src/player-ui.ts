@@ -373,7 +373,13 @@ canvas.addEventListener('wheel', event => {
   event.preventDefault();
   input({ type: 'wheel', dx: event.deltaX, dy: event.deltaY });
 }, { passive: false });
-const browserKey = (key: string) => key === 'Space' ? ' ' : key;
+const browserKey = (key: string) => {
+  const normalized = key === 'Space' ? ' ' : key;
+  // Shift を先に離すと keydown/keyup の文字ケースだけが変わる
+  // （"A" → "a"）。xyo 側は ASCII 英字を大文字へ正規化するので、
+  // capture bookkeeping は単一文字を caseless に揃える。
+  return normalized.length === 1 ? normalized.toLowerCase() : normalized;
+};
 const interactiveTarget = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.closest('button,input,textarea,select') !== null || target.isContentEditable);

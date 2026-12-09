@@ -5,7 +5,7 @@ import { zipSync, strToU8 } from 'fflate';
 
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect x="0" y="0" width="40" height="40" fill="#ff0000"/></svg>';
 const stage = {
-  isStage: true, name: 'Stage', variables: { score: ['score', 0] },
+  isStage: true, name: 'Stage', variables: { score: ['score', 0], adown: ['adown', 0] },
   lists: {}, broadcasts: {}, blocks: {
     hat: { opcode: 'event_whenflagclicked', next: 'set', topLevel: true, parent: null, x: 0, y: 0, inputs: {}, fields: {} },
     set: { opcode: 'data_setvariableto', parent: 'hat', next: null,
@@ -14,6 +14,16 @@ const stage = {
       inputs: {}, fields: { KEY_OPTION: ['space', null] } },
     change: { opcode: 'data_changevariableby', parent: 'keyhat', next: null,
       inputs: { VALUE: [1, [4, '3']] }, fields: { VARIABLE: ['score', 'score'] } },
+    watch: { opcode: 'event_whenflagclicked', topLevel: true, parent: null, next: 'forever', x: 20, y: 80,
+      inputs: {}, fields: {} },
+    forever: { opcode: 'control_forever', parent: 'watch', next: null,
+      inputs: { SUBSTACK: [2, 'setdown'] }, fields: {} },
+    setdown: { opcode: 'data_setvariableto', parent: 'forever', next: null,
+      inputs: { VALUE: [1, 'keypressed'] }, fields: { VARIABLE: ['adown', 'adown'] } },
+    keypressed: { opcode: 'sensing_keypressed', parent: 'setdown', next: null,
+      inputs: { KEY_OPTION: [1, 'keyopt'] }, fields: {} },
+    keyopt: { opcode: 'sensing_keyoptions', parent: 'keypressed', next: null,
+      inputs: {}, fields: { KEY_OPTION: ['a', null] }, shadow: true, topLevel: false },
   }, costumes: [], sounds: [], currentCostume: 0, volume: 100, layerOrder: 0,
 };
 const sprite = {
@@ -107,6 +117,12 @@ try {
   await page.keyboard.down('Space');
   await page.keyboard.up('Space');
   await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('score: 10'), {}, { timeout: 15000, polling: 100 });
+  // Shift+A の down/up は修飾キーを先に離すと key だけ見ると "A"/"a" に
+  // 分かれる。capture した側は caseless に解放しなければならない。
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'A' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('adown: true'), {}, { timeout: 15000, polling: 100 });
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'a' })));
+  await page.waitForFunction(() => (document.querySelector('#player-vars')?.textContent ?? '').includes('adown: false'), {}, { timeout: 15000, polling: 100 });
   await page.locator('#stop').click();
   await page.waitForFunction(() => (document.querySelector('#player-status')?.textContent ?? '').includes('停止'), {}, { timeout: 15000 });
   const firstCacheHits = Number(await page.locator('#stage').getAttribute('data-cache-hits') ?? '0');
