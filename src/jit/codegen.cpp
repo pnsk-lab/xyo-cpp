@@ -737,33 +737,53 @@ struct Codegen {
         BasicBlock* applyBB = BasicBlock::Create(lc, "", fn);
         b.CreateCondBr(cond, callBB, fallback);
         b.SetInsertPoint(callBB);
-        // postSrc: -1 = 算術で数値確定、w>=0 = 初期値 w の型を引き継ぐ
-        AllocaInst* postArr = entryAlloca(i32t, uint32_t(k), "mp_post");
+        // postSrc: -1 = 算術で数値確定、w>=0 = 初期値 w の型を引き継ぐ。
+        // post/writ/diff は mat と同じくコンパイル時定数なので、隣接する
+        // 小さな定数 store のマージに生成コードの正しさを依存させず、
+        // 定数グローバルとして emit する（store マージで係数が壊れると
+        // 型保持の判定が静かに数値確定へ倒れる）。
+        ArrayType* postTy = ArrayType::get(i32t, uint64_t(k));
+        std::vector<Constant*> postVals;
+        postVals.reserve(size_t(k));
         for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(ci32(uint32_t(plan.postSrc[size_t(i)])),
-                          b.CreateGEP(i32t, postArr, ci64(uint64_t(i))));
-        AllocaInst* wrArr = entryAlloca(i8t, uint32_t(k), "mp_wr");
+            postVals.push_back(ci32(plan.postSrc[size_t(i)]));
+        auto* postGlobal = new GlobalVariable(
+            mod, postTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+            ConstantArray::get(postTy, postVals),
+            prefix + "_matpowpost_" + std::to_string(procCounter++));
+        ArrayType* wrTy = ArrayType::get(i8t, uint64_t(k));
+        std::vector<Constant*> wrVals;
+        wrVals.reserve(size_t(k));
         for (int64_t i = 0; i < k; ++i)
-            b.CreateStore(ci8(uint8_t(plan.written[size_t(i)])),
-                          b.CreateGEP(i8t, wrArr, ci64(uint64_t(i))));
-        AllocaInst* diffArr = nullptr;
+            wrVals.push_back(ci8(uint8_t(plan.written[size_t(i)])));
+        auto* wrGlobal = new GlobalVariable(
+            mod, wrTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+            ConstantArray::get(wrTy, wrVals),
+            prefix + "_matpowwrit_" + std::to_string(procCounter++));
+        llvm::Value* diffPtr = ConstantPointerNull::get(
+            llvm::cast<PointerType>(ptrt));
         if (plan.condKind != 0) {
-            diffArr = entryAlloca(i64t, uint32_t(dim), "mp_diff");
+            ArrayType* diffTy = ArrayType::get(i64t, uint64_t(dim));
+            std::vector<Constant*> diffVals;
+            diffVals.reserve(size_t(dim));
             for (int64_t i = 0; i < dim; ++i)
-                b.CreateStore(ci64(uint64_t(plan.diff[size_t(i)])),
-                              b.CreateGEP(i64t, diffArr, ci64(uint64_t(i))));
+                diffVals.push_back(ci64(uint64_t(plan.diff[size_t(i)])));
+            auto* diffGlobal = new GlobalVariable(
+                mod, diffTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+                ConstantArray::get(diffTy, diffVals),
+                prefix + "_matpowdiff_" + std::to_string(procCounter++));
+            diffPtr = b.CreatePointerCast(diffGlobal, ptrt);
         }
         llvm::Value* r = callN(
             "xyo_matpow", i32t,
             {ctxArg, n, varsArr, ci64(uint64_t(k)),
              b.CreatePointerCast(matGlobal, ptrt), ci64(uint64_t(dim)),
-             ci64(uint64_t(plan.stmtBound)), outArr, postArr, wrArr,
+             ci64(uint64_t(plan.stmtBound)), outArr,
+             b.CreatePointerCast(postGlobal, ptrt),
+             b.CreatePointerCast(wrGlobal, ptrt),
              ci32(plan.needsNonnegState ? 1u : 0u),
              ci32(uint32_t(plan.condKind)), ci32(uint32_t(plan.cmpKind)),
-             diffArr
-                 ? static_cast<llvm::Value*>(diffArr)
-                 : static_cast<llvm::Value*>(ConstantPointerNull::get(
-                       llvm::cast<PointerType>(ptrt)))});
+             diffPtr});
         auto* sw = b.CreateSwitch(r, fallback, 2);
         sw->addCase(llvm::cast<llvm::ConstantInt>(ci32(1)), applyBB);
         sw->addCase(llvm::cast<llvm::ConstantInt>(ci32(2)), merge);

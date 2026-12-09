@@ -2162,8 +2162,14 @@ void Lowerer::emitMatPowTry(Op& op) {
         error = "matpow: bad post/writ size";
         return;
     }
-    llvm::AllocaInst* postArr = entryAlloca(i32(), "mp.post", uint32_t(kv));
-    llvm::AllocaInst* writArr = entryAlloca(i8(), "mp.writ", uint32_t(kv));
+    // post/writ/diff は mat と同じくコンパイル時定数。隣接する小さな
+    // 定数 store のマージに生成コードの正しさを依存させないよう、
+    // 定数グローバルとして emit する。
+    llvm::ArrayType* postTy = llvm::ArrayType::get(i32(), uint64_t(kv));
+    llvm::ArrayType* writTy = llvm::ArrayType::get(i8(), uint64_t(kv));
+    std::vector<llvm::Constant*> postVals, writVals;
+    postVals.reserve(size_t(kv));
+    writVals.reserve(size_t(kv));
     for (int64_t i = 0; i < kv; ++i) {
         uint32_t pv = 0;
         for (int h = 0; h < 8; ++h) {
@@ -2171,36 +2177,41 @@ void Lowerer::emitMatPowTry(Op& op) {
             if (dg < 0) { error = "matpow: bad post hex"; return; }
             pv = (pv << 4) | uint32_t(dg);
         }
-        b.CreateStore(llvm::ConstantInt::get(i32(), pv),
-                      b.CreateGEP(i32(), postArr,
-                                  llvm::ConstantInt::get(i64(), uint64_t(i))));
-        b.CreateStore(
-            llvm::ConstantInt::get(b.getInt8Ty(),
-                                   writRaw[size_t(i)] == '1' ? 1 : 0),
-            b.CreateGEP(i8(), writArr,
-                        llvm::ConstantInt::get(i64(), uint64_t(i))));
+        postVals.push_back(llvm::ConstantInt::get(i32(), pv));
+        writVals.push_back(llvm::ConstantInt::get(
+            b.getInt8Ty(), writRaw[size_t(i)] == '1' ? 1 : 0));
     }
+    auto* postArr = new llvm::GlobalVariable(
+        mod, postTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(postTy, postVals), ".xyo.matpowpost");
+    auto* writArr = new llvm::GlobalVariable(
+        mod, writTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(writTy, writVals), ".xyo.matpowwrit");
 
     // 条件付きループ（repeat until / while）の差分行 L-R（int64 x dim）
-    llvm::AllocaInst* diffArr = nullptr;
+    llvm::Value* diffPtr = llvm::ConstantPointerNull::get(
+        llvm::cast<llvm::PointerType>(ptr()));
     if (condKind != 0) {
         const std::string diffHex(op.attrStr("diff"));
         if (int64_t(diffHex.size()) != dim * 16) {
             error = "matpow: bad diff attr";
             return;
         }
-        diffArr = entryAlloca(i64(), "mp.diff", uint32_t(dim));
+        llvm::ArrayType* diffTy = llvm::ArrayType::get(i64(), uint64_t(dim));
+        std::vector<llvm::Constant*> diffVals;
+        diffVals.reserve(size_t(dim));
         for (int64_t i = 0; i < dim; ++i) {
             uint64_t dv = 0;
             if (!parseHex64(diffHex, size_t(i), &dv)) {
                 error = "matpow: bad diff hex";
                 return;
             }
-            b.CreateStore(llvm::ConstantInt::get(i64(), dv),
-                          b.CreateGEP(i64(), diffArr,
-                                      llvm::ConstantInt::get(i64(),
-                                                             uint64_t(i))));
+            diffVals.push_back(llvm::ConstantInt::get(i64(), dv));
         }
+        auto* diffGlobal = new llvm::GlobalVariable(
+            mod, diffTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantArray::get(diffTy, diffVals), ".xyo.matpowdiff");
+        diffPtr = b.CreatePointerCast(diffGlobal, ptr());
     }
 
     llvm::AllocaInst* varsArr = entryAlloca(ptr(), "mp.vars", uint32_t(kv));
@@ -2241,16 +2252,14 @@ void Lowerer::emitMatPowTry(Op& op) {
         {ctx, n, varsArr, llvm::ConstantInt::get(i64(), uint64_t(kv)),
          b.CreatePointerCast(matGlobal, ptr()),
          llvm::ConstantInt::get(i64(), uint64_t(dim)),
-         llvm::ConstantInt::get(i64(), uint64_t(bound)), outArr, postArr,
-         writArr,
+         llvm::ConstantInt::get(i64(), uint64_t(bound)), outArr,
+         b.CreatePointerCast(postArr, ptr()),
+         b.CreatePointerCast(writArr, ptr()),
          llvm::ConstantInt::get(i32(),
                                 uint32_t(op.attrInt("flags", 0) & 1)),
          llvm::ConstantInt::get(i32(), uint32_t(condKind)),
          llvm::ConstantInt::get(i32(), uint32_t(cmpKind)),
-         diffArr
-             ? static_cast<LValue*>(diffArr)
-             : static_cast<LValue*>(llvm::ConstantPointerNull::get(
-                   llvm::cast<llvm::PointerType>(ptr())))});
+         diffPtr});
     BasicBlock* applyBB = BasicBlock::Create(lc, "mp.apply", fn);
     BasicBlock* doneBB = BasicBlock::Create(lc, "mp.done", fn);
     auto* sw = b.CreateSwitch(ret, fb, 2);
