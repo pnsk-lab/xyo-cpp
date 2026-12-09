@@ -1096,10 +1096,18 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
             auto mpOpt = (matPowOn && mpSub && !mpSub->block.empty())
                 ? jit::analyzeMatPow(blocks_, &blk, &mpWhy)
                 : std::optional<jit::MatPowPlan>{};
-            if (std::getenv("XYO_MATPOW_DEBUG"))
+            if (std::getenv("XYO_MATPOW_DEBUG")) {
                 std::fprintf(stderr, "[mlir] matpow %s: plan=%d %s\n",
                              blk.id.c_str(), int(mpOpt.has_value()),
                              mpWhy.c_str());
+                if (mpOpt) {
+                    std::fprintf(stderr, "[mlir] matpow post/writ:");
+                    for (size_t pi = 0; pi < mpOpt->postSrc.size(); ++pi)
+                        std::fprintf(stderr, " %d/%d", mpOpt->postSrc[pi],
+                                     int(mpOpt->written[pi]));
+                    std::fprintf(stderr, "\n");
+                }
+            }
             if (mpOpt && mpOpt->condKind == 0) {
                 jit::MatPowPlan& plan = *mpOpt;
                 std::string varsAttr;

@@ -651,6 +651,14 @@ struct Codegen {
             return false;
         }
         if (planOpt->condKind != 0) return false;
+        if (std::getenv("XYO_MATPOW_DEBUG")) {
+            std::fprintf(stderr, "xyo-jit: matpow k=%d post/writ:",
+                         int(planOpt->postSrc.size()));
+            for (size_t i = 0; i < planOpt->postSrc.size(); ++i)
+                std::fprintf(stderr, " %d/%d", planOpt->postSrc[i],
+                             int(planOpt->written[i]));
+            std::fprintf(stderr, "\n");
+        }
         return emitMatPowPlan(*planOpt, n, fallback, merge, nullptr);
     }
 
