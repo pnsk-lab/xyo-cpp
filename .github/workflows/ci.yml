@@ -37,13 +37,13 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-13
             arch: x86_64
     steps:
       - uses: actions/checkout@v5
 
       - name: Install dependencies
-        run: brew install --force-bottle llvm ninja sdl2 pkgconf qt
+        run: brew install llvm ninja sdl2 pkgconf qt
 
       - name: Configure
         run: |
