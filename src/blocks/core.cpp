@@ -1156,7 +1156,7 @@ Value motGlide(const ArgValues& a, BlockUtility& u) {
             t->setXY(sf.endX, sf.endY);
         }
     } else {
-        sf.timer = std::make_unique<Timer>([rt = u.runtime()] { return rt->currentMSecs; });
+        sf.timer = std::make_unique<Timer>([rt = u.runtime()] { return rt->blockClockNowMs(); });
         sf.timer->start();
         sf.duration = num(a, "SECS");
         sf.startX = t->x;

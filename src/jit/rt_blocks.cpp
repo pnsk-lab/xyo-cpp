@@ -503,7 +503,7 @@ void xyo_mot_pointtowards(JitCtx* c, uint64_t towards) {
 static void glideImpl(JitCtx* c, double secs, double endX, double endY) {
     Target* t = c->target;
     if (secs <= 0) { t->setXY(endX, endY); return; }
-    Timer timer([rt = c->runtime] { return rt->currentMSecs; });
+    Timer timer([rt = c->runtime] { return rt->blockClockNowMs(); });
     timer.start();
     const double sx = t->x, sy = t->y;
     const double durMs = secs * 1000.0;
@@ -553,7 +553,7 @@ void xyo_mot_glidebegin_xy(JitCtx* c, uint64_t secs, uint64_t x, uint64_t y) {
         c->target->setXY(ex, ey);
         return;
     }
-    c->glideStartMs = c->runtime->currentMSecs;
+    c->glideStartMs = c->runtime->blockClockNowMs();
     c->glideDurationMs = s * 1000.0;
     c->glideInfinite = std::isfinite(s) ? 0 : 1;
     c->glideStartX = c->target->x;
@@ -583,7 +583,7 @@ int32_t xyo_mot_glidestep(JitCtx* c) {
             return 1;
         }
     }
-    const double elapsed = c->runtime->currentMSecs - c->glideStartMs;
+    const double elapsed = c->runtime->blockClockNowMs() - c->glideStartMs;
     if (elapsed >= c->glideDurationMs) {
         t->setXY(c->glideEndX, c->glideEndY);
         c->glideActive = 0;
@@ -1042,15 +1042,15 @@ void xyo_snd_play(JitCtx* c, uint64_t menu) {
     if (idx >= 0)
         startSoundPlayback(t, t->sprite->sounds[idx].soundId, nullptr);
 }
-void xyo_snd_playbegin(JitCtx* c, uint64_t menu) {
+int32_t xyo_snd_playbegin(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);
     Target* t = c->target;
-    if (!t->sprite || !t->sprite->soundBank) return;
+    if (!t->sprite || !t->sprite->soundBank) return 0;
     int idx = getSoundIndex(toV(menu), t);
-    if (idx >= 0) {
-        c->runtime->transitionThread(*c->thread, STATUS_PROMISE_WAIT);
-        startSoundPlayback(t, t->sprite->sounds[idx].soundId, c->thread);
-    }
+    if (idx < 0) return 0;
+    c->runtime->transitionThread(*c->thread, STATUS_PROMISE_WAIT);
+    startSoundPlayback(t, t->sprite->sounds[idx].soundId, c->thread);
+    return 1;
 }
 void xyo_snd_playwait(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);

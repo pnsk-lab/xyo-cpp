@@ -10875,9 +10875,17 @@ struct Codegen {
                 call1("xyo_yield", voidt, ctxArg);
                 return;
             }
-            call2("xyo_snd_playbegin", voidt, ctxArg,
-                  emitInputOf(blk, "SOUND_MENU"));
+            // 存在しない音では待機が始まらないので yield もしない
+            // （interpreter は idx < 0 で何もしない）。
+            llvm::Value* started = call2("xyo_snd_playbegin", i32t, ctxArg,
+                                         emitInputOf(blk, "SOUND_MENU"));
+            BasicBlock* yieldBB = BasicBlock::Create(lc, "", fn);
+            BasicBlock* cont = BasicBlock::Create(lc, "", fn);
+            b.CreateCondBr(b.CreateICmpNE(started, ci32(0)), yieldBB, cont);
+            b.SetInsertPoint(yieldBB);
             call1("xyo_yield", voidt, ctxArg);
+            b.CreateBr(cont);
+            b.SetInsertPoint(cont);
             return;
         }
 

@@ -2488,8 +2488,20 @@ bool Lowerer::emitCoroBlockingDirect(std::string_view sym, Op& op) {
         return true;
     }
     if (sym == "xyo_snd_playwait") {
-        callVoid("xyo_snd_playbegin", {ptr(), i64()}, {ctx, arg(0)});
+        // 存在しない音では待機が始まらないので yield もしない
+        // （interpreter は idx < 0 で何もしない）。
+        LValue* r = b.CreateCall(
+            callee("xyo_snd_playbegin", {ptr(), i64()}, i32()),
+            {ctx, arg(0)});
+        BasicBlock* yieldBB = BasicBlock::Create(lc, "sndplay.yield", fn);
+        BasicBlock* cont = BasicBlock::Create(lc, "sndplay.cont", fn);
+        b.CreateCondBr(
+            b.CreateICmpNE(r, llvm::ConstantInt::get(i32(), 0)),
+            yieldBB, cont);
+        b.SetInsertPoint(yieldBB);
         emitCoroYield();
+        b.CreateBr(cont);
+        b.SetInsertPoint(cont);
         return true;
     }
     // music の timed block も wait queue + PROMISE_WAIT なので begin 後に

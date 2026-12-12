@@ -105,6 +105,8 @@ Sequencer::Sequencer(Runtime& rt) : runtime(rt) {
         if (end != setting && end && !*end && passes >= 1 && passes <= 1000000)
             deterministicWorkPassLimit = static_cast<uint32_t>(passes);
     }
+    if (deterministicWorkPassLimit)
+        rt.deterministicWorkClock = true;
     // `XYO_JIT_MEGA=1` must reach every function-local flag cache below,
     // including the JitEngine built after this Sequencer.
     applyMegaPreset();
