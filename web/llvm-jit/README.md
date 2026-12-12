@@ -67,8 +67,9 @@ plain static host such as GitHub Pages (verified by
 The Astro docs site (`site/`, deployed to GitHub Pages) embeds the playground
 at `/xyo-cpp/playground/` via `site/src/pages/playground.astro`, which imports
 the packed library like any consumer would. The wasm assets are not in git;
-they are published as the `web-assets-v1` release asset (`llvm-assets.tar.gz`)
-and the docs workflow downloads them before building. Locally:
+the `web-assets` workflow (`.github/workflows/web-assets.yml`) rebuilds them
+from main and publishes them as the rolling release `web-assets`
+(`llvm-assets.tar.gz`), which the docs workflow downloads before building. Locally:
 
 ```bash
 # one time: extract llvm-assets.tar.gz into web/llvm-jit/public/
@@ -76,6 +77,26 @@ cd web/llvm-jit && bun run pack
 cd ../../site && bun install && bun run build   # copies assets into dist/
 cd ../web/llvm-jit && bun tests/browser-astro-playground-e2e.ts
 ```
+
+
+### CI asset pipeline
+
+`.github/workflows/web-assets.yml` builds `xyo_browser_ir` /
+`xyo_browser_unified` on every relevant main push and uploads
+`llvm-assets.tar.gz` to the rolling `web-assets` release, then retriggers the
+docs deploy. The wasm32 LLVM static libraries and `llc`/`lld` binaries are a
+fixed dependency (they do not depend on xyo), so CI does not rebuild them: it
+downloads the prebuilt `wasm-llvm-devkit.tar.gz` from the same release. To bump
+the LLVM version, run `scripts/build-wasm-llvm.sh` locally once and recreate
+the devkit from `native/.llvm-work`:
+
+```
+llvm-work/llvm-project-*.src/llvm/{include,cmake}
+llvm-work/wasm/{lib,include}
+llvm-work/wasm/bin/{llc,lld}.{js,wasm}
+```
+
+then upload it as `wasm-llvm-devkit.tar.gz` to the `web-assets` release.
 
 ## Playground
 
