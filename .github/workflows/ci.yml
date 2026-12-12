@@ -19,6 +19,12 @@ env:
   # 静的アーカイブを同梱しているのは Ubuntu の llvm-18-dev だけのため。
   LLVM_LATEST: "23"
   LLVM_STATIC: "18"
+  # brew install は実行前に brew 自体を auto-update しようとしてネットワーク
+  # 次第で長時間ハングすることがある（macos-15-intel で 90 分 timeout 直前
+  # まで進まない例を観測）。CI では auto-update を無効化し、bottle を強制
+  # してソースビルドへの落ち込みも防ぐ。
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
   macos:
@@ -37,7 +43,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install dependencies
-        run: brew install llvm ninja sdl2 pkgconf qt
+        run: brew install --force-bottle llvm ninja sdl2 pkgconf qt
 
       - name: Configure
         run: |
