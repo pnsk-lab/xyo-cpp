@@ -351,6 +351,9 @@ public:
     // exact same logical time. Interactive players leave this disabled.
     bool clockOverrideEnabled = false;
     double clockOverrideMSecs = 0;
+    /// XYO_SCHED_WORK_PASSES の決定的 logical clock で駆動されるとき true
+    /// （Sequencer が立てる）。ブロック経過時間は logical clock を見る。
+    bool deterministicWorkClock = false;
     double currentStepTime = 1000.0 / 30.0;
     bool turboMode = false;
     bool redrawRequested = false;
@@ -629,6 +632,12 @@ public:
     /// 全スレッド終了まで最大 maxSteps ティック実行
     int runUntilDone(int maxSteps = 10000);
     void updateCurrentMSecs();
+    /// wait/glide 等「ブロックの経過時間」が参照する時計。TurboWarp と同じく
+    /// 実時間をライブで読む（warp busy-wait が 1 フレーム内で回り続けても
+    /// 進む必要があるため）。clock override / 決定的 work-pass ハーネスでは
+    /// logical clock (currentMSecs) を返す。なお sensing timer は
+    /// フレーム固定が正しいのでこちらを使ってはいけない。
+    double blockClockNowMs() const;
     void setClockOverride(double ms) {
         clockOverrideEnabled = true;
         clockOverrideMSecs = ms;

@@ -400,7 +400,7 @@ void xyo_mot_glidebegin_to(JitCtx*, uint64_t, uint64_t);
 int32_t xyo_mot_glidestep(JitCtx*);
 void xyo_looks_saybegin(JitCtx*, uint64_t, uint64_t);
 void xyo_looks_thinkbegin(JitCtx*, uint64_t, uint64_t);
-void xyo_snd_playbegin(JitCtx*, uint64_t);
+int32_t xyo_snd_playbegin(JitCtx*, uint64_t);
 void xyo_mot_glideto(JitCtx*, uint64_t, uint64_t);
 void xyo_mot_edgebounce(JitCtx*);
 void xyo_mot_setrotstyle(JitCtx*, uint64_t);

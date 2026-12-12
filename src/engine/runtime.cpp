@@ -2027,6 +2027,11 @@ int Runtime::runUntilDone(int maxSteps) {
     return ran;
 }
 
+double Runtime::blockClockNowMs() const {
+    if (clockOverrideEnabled || deterministicWorkClock) return currentMSecs;
+    return std::floor(Timer::stdNow());
+}
+
 void Runtime::updateCurrentMSecs() {
     if (clockOverrideEnabled) {
         currentMSecs = clockOverrideMSecs;
