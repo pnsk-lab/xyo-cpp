@@ -31,14 +31,20 @@ jobs:
     name: macOS / ${{ matrix.arch }} / LLVM JIT + SDL2
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    # x86_64 は Homebrew が macOS Intel 向け bottle の提供を終了したため
+    # llvm/qt がソースビルドになり現実的に完了しない。upstream の利用者が
+    # ほぼいないレガシー環境なので、ジョブは残しつつ失敗を許容する。
+    continue-on-error: ${{ matrix.allow-failure }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: macos-15
             arch: arm64
+            allow-failure: false
           - runner: macos-13
             arch: x86_64
+            allow-failure: true
     steps:
       - uses: actions/checkout@v5
 
