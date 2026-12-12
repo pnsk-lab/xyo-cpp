@@ -39,7 +39,7 @@ jobs:
       # リリースアセットとして配布する。CI ではビルドせずダウンロードする。
       - name: Download browser LLVM assets
         run: |
-          gh release download web-assets-v1 --pattern llvm-assets.tar.gz --dir /tmp --clobber
+          gh release download web-assets --pattern llvm-assets.tar.gz --dir /tmp --clobber
           tar xzf /tmp/llvm-assets.tar.gz -C web/llvm-jit/public/
           ls web/llvm-jit/public/llvm-assets/xyo_browser_ir.wasm
         env:

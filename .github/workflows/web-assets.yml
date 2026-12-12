@@ -1,0 +1,105 @@
+name: Web Assets
+
+# ブラウザ内 LLVM ツールチェーン（xyo_browser_ir / xyo_browser_unified）を
+# main の xyo ソースから自動ビルドし、rolling リリース `web-assets` の
+# llvm-assets.tar.gz を更新する。GitHub Pages の docs ビルドはこのリリース
+# からダウンロードする。
+#
+# wasm32 LLVM 本体（静的ライブラリ群・llc/lld）は xyo と無関係の固定依存で、
+# ビルドに数時間かかるためプリビルド済み devkit（同リリースの
+# wasm-llvm-devkit.tar.gz）を使う。LLVM バージョンを上げるときだけ
+# web/llvm-jit/scripts/build-wasm-llvm.sh でローカルにフルビルドし、
+# devkit を作り直してアップロードする（README 参照）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'web/llvm-jit/native/**'
+      - 'web/llvm-jit/scripts/**'
+      - '.github/workflows/web-assets.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: web-assets
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build
+
+      - name: Cache emsdk
+        uses: actions/cache@v4
+        with:
+          path: emsdk
+          key: emsdk-6.0.12-v1
+
+      - name: Set up emsdk
+        run: |
+          if [ ! -x emsdk/emsdk ]; then
+            git clone --depth 1 https://github.com/emscripten-core/emsdk.git emsdk
+          fi
+          cd emsdk
+          ./emsdk install 6.0.12
+          ./emsdk activate 6.0.12
+
+      # devkit 内の cmake config はビルド時の絶対パスを埋め込んでいるので、
+      # 展開先のパスに置き換える。展開先は copy-toolchain.mjs が参照する
+      # 既定位置（web/llvm-jit/native/.llvm-work）。
+      - name: Download and relocate wasm LLVM devkit
+        run: |
+          gh release download web-assets --pattern wasm-llvm-devkit.tar.gz --dir /tmp --clobber
+          mkdir -p web/llvm-jit/native
+          tar xzf /tmp/wasm-llvm-devkit.tar.gz -C web/llvm-jit/native/
+          mv web/llvm-jit/native/llvm-work web/llvm-jit/native/.llvm-work
+          OLD=/home/ubuntu/repos/xyo-cpp/web/llvm-jit/native/.llvm-work
+          NEW="$PWD/web/llvm-jit/native/.llvm-work"
+          for f in LLVMConfig.cmake LLVMExports.cmake LLVMBuildTreeOnlyTargets.cmake; do
+            sed -i "s|$OLD|$NEW|g" "web/llvm-jit/native/.llvm-work/wasm/lib/cmake/llvm/$f"
+          done
+          ls web/llvm-jit/native/.llvm-work/wasm/lib/libLLVMCore.a
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build browser runtime and compiler (wasm)
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake -G Ninja -S web/llvm-jit/native -B web/llvm-jit/native/build \
+            -DCMAKE_BUILD_TYPE=Release -DXYO_BROWSER_BUILD_COMPILER=ON \
+            -DLLVM_DIR="$PWD/web/llvm-jit/native/.llvm-work/wasm/lib/cmake/llvm"
+          cmake --build web/llvm-jit/native/build -j "$(nproc)"
+
+      - name: Install assets into public/llvm-assets
+        run: |
+          node web/llvm-jit/scripts/copy-toolchain.mjs
+          node web/llvm-jit/scripts/copy-host.mjs
+          ls web/llvm-jit/public/llvm-assets/
+
+      - name: Package llvm-assets
+        run: |
+          cd web/llvm-jit/public
+          tar czf "$RUNNER_TEMP/llvm-assets.tar.gz" llvm-assets
+          sha256sum "$RUNNER_TEMP/llvm-assets.tar.gz"
+
+      - name: Upload to rolling release
+        run: gh release upload web-assets "$RUNNER_TEMP/llvm-assets.tar.gz" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 更新されたアセットでサイトをデプロイし直す。
+      - name: Redeploy documentation site
+        run: gh workflow run docs.yml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
