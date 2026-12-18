@@ -530,9 +530,16 @@ void SdlAudioBank::stopAllSounds(Target*) {
     stopAll();
 }
 
+namespace { double sndTraceMs() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+} }
 void SdlAudioBank::stop(Target* t, int soundId) {
     const Sound* sound = soundFor(t, soundId);
     if (!sound) return;
+    if (std::getenv("XYO_SND_TRACE"))
+        std::fprintf(stderr, "[snd] stop(restart) voices=%zu @%.1fms", voices_.size(), sndTraceMs());
     // This runs on the main thread. A restart must complete the previous
     // play-until-done immediately, not only on the next audio update().
     // Never enter the scheduler while holding the SDL callback lock.
@@ -565,6 +572,9 @@ void SdlAudioBank::stop(Target* t, int soundId) {
 }
 
 void SdlAudioBank::stopAll() {
+    if (std::getenv("XYO_SND_TRACE"))
+        std::fprintf(stderr, "[snd] stopAll voices=%zu pending=%zu @%.1fms",
+                     voices_.size(), pendingVoices_.size(), sndTraceMs());
     if (dev_) SDL_LockAudioDevice(dev_);
     if (musicTsf_) tsf_reset(static_cast<tsf*>(musicTsf_));
 #if defined(XYO_HAVE_FLUIDSYNTH)
@@ -782,8 +792,9 @@ void SdlAudioBank::update() {
     fin.swap(done_);
     if (dev_) SDL_UnlockAudioDevice(dev_);
     for (auto& v : fin) {
-        if (std::getenv("XYO_DEBUG") && v.wait)
-            std::fprintf(stderr, "[audio] voice done → resolveWait\n");
+        if (std::getenv("XYO_SND_TRACE"))
+            std::fprintf(stderr, "[snd] voice done wait=%p live=%d @%.1fms",
+                         (void*)v.wait, rt_ && v.wait ? int(audioWaiterIsLive(rt_, v.wait)) : -1, sndTraceMs());
         if (audioWaiterIsLive(rt_, v.wait))
             resolveWait(*rt_->sequencer, *v.wait, Value::undefined());
     }

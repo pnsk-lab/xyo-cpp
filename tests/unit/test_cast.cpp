@@ -662,8 +662,11 @@ extern int test_matpow_main();
 extern int test_dp_main();
 extern int test_pen_hoist_main();
 extern int test_rewrite_main();
+extern int test_optimize_main();
 extern int test_parallel_strings_main();
+#ifndef XYO_JIT_BACKEND_NATIVE
 extern int test_scheduler_main();
+#endif
 extern int test_equality_literal_main();
 extern int test_color_fast_main();
 extern int test_motion_numeric_main();
@@ -683,14 +686,23 @@ extern int test_layq_main();
 extern int test_sstr_cons_main();
 extern int test_gc_pool_main();
 extern int test_opt_flags_main();
+#ifndef XYO_JIT_BACKEND_NATIVE
 extern int test_mlir_main();
+#endif
+extern int test_saikyo_main();
+extern int test_x86_emit_main();
+extern int test_lower_native_main();
 int main() {
     // A small isolated executable-mode check for the opt-in LLVM coroutine.
     // Most other tests explicitly require the legacy Fiber JIT; those tests
     // must still be run with their normal default configuration.
     if (const char* only = std::getenv("XYO_TEST_ONLY_STACKLESS_CORO");
         only && only[0] == '1')
+#ifdef XYO_JIT_BACKEND_NATIVE
+        return 0;
+#else
         return test_scheduler_main();
+#endif
     test_toNumber();
     test_digit_string_cache();
 #if defined(XYO_JIT)
@@ -712,33 +724,82 @@ int main() {
     test_case_insensitive();
     test_gc();
     std::printf("%d checks, %d failures\n", g_checks, g_fail);
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int e2eFail = 0;  // native 構成ではスキップ: LLVM JIT の isCompiled/legacy codegen 前提の検査を含む
+#else
     int e2eFail = test_e2e_main();
+#endif
     int penFail = test_pen();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int aotFail = 0;  // native 構成ではスキップ: AOT は LLVM バックエンド専用
+#else
     int aotFail = test_aot_main();
+#endif
     int wasmEmitFail = test_wasm_emit_main();
     int wasmCompileFail = test_wasm_compile_main();
     int minifyFail = test_minify_main();
     int depsFail = test_deps_main();
     int analysisFail = test_analysis_main();
     int complexityFail = test_complexity_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int parforFail = 0;  // native 構成ではスキップ: parfor は LLVM codegen 専用の特殊化
+#else
     int parforFail = test_parfor_main();
+#endif
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int matpowFail = 0;  // native 構成ではスキップ: matpow は LLVM lowering 専用
+#else
     int matpowFail = test_matpow_main();
+#endif
     int dpFail = test_dp_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int penHoistFail = 0;  // native 構成ではスキップ: pen hoist は LLVM codegen 専用の特殊化
+#else
     int penHoistFail = test_pen_hoist_main();
+#endif
     int rewriteFail = test_rewrite_main();
+    int optimizeFail = test_optimize_main();
     int parallelStringsFail = test_parallel_strings_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int schedulerFail = 0;  // LLVM 専用テストは native 構成では除外
+#else
     int schedulerFail = test_scheduler_main();
+#endif
     int equalityLiteralFail = test_equality_literal_main();
     int colorFastFail = test_color_fast_main();
     int motionNumericFail = test_motion_numeric_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int slotHoistFail = 0;  // native 構成ではスキップ: AOT compile 含む
+#else
     int slotHoistFail = test_slot_hoist_main();
+#endif
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int listCodegenBoundsFail = 0;  // native 構成ではスキップ: LLVM JIT の isCompiled/インライン化検査
+#else
     int listCodegenBoundsFail = test_list_codegen_bounds_main();
+#endif
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int nanCodegenFail = 0;  // native 構成ではスキップ: AOT compile 含む（LLVM バックエンド専用）
+#else
     int nanCodegenFail = test_nan_codegen_main();
+#endif
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int literalContextFail = 0;  // native 構成ではスキップ: AOT compile 含む
+#else
     int literalContextFail = test_literal_context_main();
+#endif
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int numericPromotionFail = 0;  // native 構成ではスキップ: LLVM JIT の isCompiled/SSA 状態を検査
+#else
     int numericPromotionFail = test_numeric_promotion_main();
+#endif
     int typeProfileFail = test_type_profile_main();
     int listReadMemoFail = test_list_read_memo_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int dangerFail = 0;  // native 構成ではスキップ: LLVM 生成コードの transient append 公開を検査
+#else
     int dangerFail = test_danger_main();
+#endif
     int listStringInternFail = test_list_string_intern_main();
     int glChunkPlanFail = test_gl_chunk_plan_main();
     int scratchCompatFail = test_scratch_compat_main();
@@ -747,14 +808,21 @@ int main() {
     int sstrConsFail = test_sstr_cons_main();
     int gcPoolFail = test_gc_pool_main();
     int optFlagsFail = test_opt_flags_main();
+#ifdef XYO_JIT_BACKEND_NATIVE
+    int mlirFail = 0;
+#else
     int mlirFail = test_mlir_main();
+#endif
+    int saikyoFail = test_saikyo_main();
+    int x86EmitFail = test_x86_emit_main();
+    int lowerNativeFail = test_lower_native_main();
     return (g_fail + e2eFail + penFail + aotFail + wasmEmitFail +
             wasmCompileFail + minifyFail + depsFail + analysisFail + complexityFail + parforFail + penHoistFail + rewriteFail +
             parallelStringsFail + schedulerFail + matpowFail + dpFail +
             equalityLiteralFail + colorFastFail + motionNumericFail + slotHoistFail +
             listCodegenBoundsFail + nanCodegenFail + literalContextFail + numericPromotionFail + typeProfileFail + dangerFail + listStringInternFail +
             glChunkPlanFail + scratchCompatFail + listLimitFail + listReadMemoFail + sstrConsFail + gcPoolFail +
-            optFlagsFail + layqFail + mlirFail)
+            optFlagsFail + layqFail + mlirFail + saikyoFail + x86EmitFail + lowerNativeFail + optimizeFail)
                ? 1
                : 0;
 }

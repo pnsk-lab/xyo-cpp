@@ -36,6 +36,7 @@ struct BodyScan {
     std::vector<bool> slotWritten;   // 本体が書くスロット（emit 後に確定）
     bool writtenX = false, writtenY = false;
     bool writtenAttr[5] = {};        // 0=size 1=hue 2=sat 3=bri 4=transp
+    bool writtenDir = false;         // point/turn/movesteps が heading を書く
     bool hasPenOps = false;          // penUp/penDown が本体に存在
 };
 
@@ -44,7 +45,10 @@ struct BodyScan {
 /// スタック高さ / 最大スタック <= 128。
 bool validateBytecode(const uint32_t* code, size_t nInstr,
                       uint32_t nSlots, uint32_t nGlobals, uint32_t nWb,
-                      std::string* why);
+                      std::string* why,
+                      uint32_t nConstants = UINT32_MAX,
+                      uint32_t nReadLists = UINT32_MAX,
+                      uint32_t nWriteLists = UINT32_MAX);
 
 struct CfgResult {
     bool ok = false;
@@ -76,12 +80,19 @@ struct CfgResult {
 ///   受理（それ以外は従来通り全 HALT penUp 必須）
 CfgResult analyzeCfg(const uint32_t* code, size_t nInstr,
                      uint32_t nSlots, const BodyScan& scan,
-                     const std::vector<uint32_t>& initiallyDefined = {});
+                     const std::vector<uint32_t>& initiallyDefined = {},
+                     uint32_t nConstants = UINT32_MAX,
+                     uint32_t nReadLists = UINT32_MAX,
+                     uint32_t nWriteLists = UINT32_MAX,
+                     bool assumeUpStart = false,
+                                      bool carriedY = false);
 
 /// affine 再帰の証明結果（proven 時のみ有効）
 struct Recurrence {
     bool proven = false;
-    int64_t step = 0;
+    int64_t step = 0;                 // 定数ステップ
+    int32_t stepGlobal = -1;          // >=0: 読取り専用 global がステップ
+    int32_t stepSign = 1;             // global ステップの符号
     int64_t minOff = 0, maxOff = 0;   // carried からの観測オフセット幅
 };
 
@@ -92,7 +103,11 @@ struct Recurrence {
 Recurrence analyzeRecurrence(const uint32_t* code, size_t nInstr,
                              uint32_t nSlots, uint32_t slot,
                              const std::vector<uint32_t>* roundedPushes =
-                                 nullptr);
+                                 nullptr,
+                             const double* constants = nullptr,
+                             uint32_t nConstants = UINT32_MAX,
+                             uint32_t nReadLists = UINT32_MAX,
+                             uint32_t nWriteLists = UINT32_MAX);
 
 /// レーン内レコードの論理順序 id（GPU 完了後に CPU で逐次順へ並べる）。
 /// upper32 = レーン（論理反復）、lower32 = レーン内ストローク列。

@@ -34,6 +34,7 @@ bool JitEngine::scriptStats(const void*, ScriptStats*) const { return false; }
 uint8_t JitEngine::scanScriptLoop(Blocks&, const Block*, uint32_t*) {
     return 1;
 }
+bool JitEngine::scanScriptForever(Blocks&, const Block*) { return false; }
 const AccessSet* JitEngine::accessFor(const Thread&, Runtime&) {
     return nullptr;
 }
@@ -66,6 +67,10 @@ extern "C" int32_t xyo_lt(uint64_t a, uint64_t b) {
     return xyo::cast::compare(va, vb) < 0 ? 1 : 0;
 }
 extern "C" void xyo_yield(xyo::JitCtx*) {}
+// Procedure-coroutine frames exist only in generated JIT code; no-JIT
+// builds never create them, but sequencer.cpp references the symbols.
+extern "C" void xyo_coro_clear_frames(xyo::JitCtx*) {}
+extern "C" void xyo_coro_scan_frames(xyo::JitCtx*, xyo::Gc&) {}
 extern "C" xyo::Variable* xyo_jitVar(xyo::JitCtx*, const char*,
                                    const char16_t*, int) {
     return nullptr;

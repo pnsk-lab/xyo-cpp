@@ -142,6 +142,16 @@ Gc::SmallSlab* Gc::acquireSlabLocked(unsigned cls, PoolKind pool) {
         return slab;
     }
     slab = static_cast<SmallSlab*>(::operator new(kSlabBytes, std::align_val_t{kSlabBytes}));
+    if (reinterpret_cast<uintptr_t>(slab) % kSlabBytes != 0) {
+        // slabBase() arithmetic requires the full alignment; an allocator
+        // that silently under-aligns would make every pooled cell invisible
+        // to validHeader(). Releasing this slab under a mismatched base is
+        // less harmful than corrupting the pool.
+        std::fprintf(stderr, "[gc] slab %p is not %zu-aligned; pool disabled\n",
+                     static_cast<void*>(slab), kSlabBytes);
+        ::operator delete(slab, std::align_val_t{kSlabBytes});
+        return nullptr;
+    }
     slab->availableNext = nullptr;
     slab->classIndex = cls;
     slab->pool = pool;
@@ -181,15 +191,24 @@ GcHeader* Gc::allocSmallTls(size_t total, PoolKind pool) {
             slab = acquireSlabLocked(cls, pool);
             tls.slab[kind][cls] = slab;
         }
+        if (!slab) return nullptr;   // alignment unavailable: caller falls back
         unsigned index;
         if (poolRunAlloc_) {
             if (slab->nextFreeCell >= slab->freeRunEnd) {
                 // This branch runs only when a contiguous run has been used
                 // up. Newly created slabs start with one full-capacity run.
+                // Bits past capacity in the final bitmap word do not denote
+                // real cells; masking them out keeps the allocator from
+                // handing out phantom cells past the end of the slab.
+                const unsigned totalBits = slab->capacity & 63u;
+                const uint64_t tailMask =
+                    totalBits ? ~uint64_t(0) >> (64 - totalBits) : ~uint64_t(0);
                 unsigned word = slab->nextFreeCell / 64;
                 uint64_t free = 0;
                 while (word * 64 < slab->capacity) {
                     free = ~slab->allocated[word];
+                    if (word == (slab->capacity - 1) / 64)
+                        free &= tailMask;
                     // Discard any cells before the previous run's end.
                     const unsigned bit = slab->nextFreeCell % 64;
                     if (word == slab->nextFreeCell / 64)
@@ -215,15 +234,23 @@ GcHeader* Gc::allocSmallTls(size_t total, PoolKind pool) {
             index = slab->nextFreeCell++;
             slab->allocated[index / 64] |= uint64_t(1) << (index % 64);
         } else {
+            const unsigned lastWord = (slab->capacity - 1) / 64;
+            const unsigned totalBits = slab->capacity & 63u;
+            const uint64_t tailMask =
+                totalBits ? ~uint64_t(0) >> (64 - totalBits) : ~uint64_t(0);
             unsigned word = slab->firstFreeWord;
-            while (word * 64 < slab->capacity &&
-                   slab->allocated[word] == ~uint64_t(0))
+            uint64_t free = 0;
+            while (word * 64 < slab->capacity) {
+                free = ~slab->allocated[word];
+                if (word == lastWord) free &= tailMask;
+                if (free) break;
                 ++word;
-            if (word * 64 >= slab->capacity) {
+            }
+            if (word * 64 >= slab->capacity || !free) {
                 tls.slab[kind][cls] = nullptr;
                 continue;
             }
-            const unsigned bit = std::countr_zero(~slab->allocated[word]);
+            const unsigned bit = std::countr_zero(free);
             slab->allocated[word] |= uint64_t(1) << bit;
             slab->firstFreeWord = word;
             index = word * 64 + bit;
@@ -354,17 +381,32 @@ Gc& Gc::get() {
 
 void* Gc::alloc(GcType type, uint32_t bytes) {
     const size_t total = sizeof(GcHeader) + size_t(bytes);
+    if (std::getenv("XYO_GC_TRACE")) {
+        static bool once = false;
+        const auto b = bytesAllocated_.load(std::memory_order_relaxed);
+        if (!once && b > (512ull << 20)) {
+            once = true;
+            std::fprintf(stderr,
+                         "[gc-trace] deferred=%d collecting=%d bytes=%.1fMB threshold=%.1fMB pool=%d\n",
+                         int(deferredCollect_.load(std::memory_order_relaxed)),
+                         int(collecting_.load(std::memory_order_relaxed)),
+                         double(b) / 1048576.0, double(threshold_) / 1048576.0,
+                         int(poolEnabled_));
+        }
+    }
     const bool pooled = poolEnabled_ && type == GcType::Str && total <= kCellBytes[2];
     if (pooled) {
         // Hot path: the slab is owned by this thread, so no lock and no global
         // object list are touched. Byte accounting is accumulated in TLS and
         // published in batches; a per-allocation atomic add would cost more
         // than the lock it replaced.
-        GcHeader* h = allocSmallTls(total, PoolKind::General);
-        h->next = nullptr;
-        h->size = bytes;
-        h->type = type;
-        h->mark = collecting_.load(std::memory_order_relaxed) ? 1 : 0;
+        //
+        // The pendingBytes flush must run BEFORE claiming a cell: if it
+        // triggers collect(), the sweep walks every bit-set cell and would
+        // destroyPayload() a freshly claimed cell whose payload the caller
+        // has not initialized yet (stale bytes look like a bogus body
+        // pointer). Claiming after the flush keeps the new cell out of any
+        // in-flight collection entirely.
         PoolTls& tls = g_poolTls;
         tls.pendingBytes += total;
         if (tls.pendingBytes >= (4u << 10)) {
@@ -381,7 +423,15 @@ void* Gc::alloc(GcType type, uint32_t bytes) {
                     collect();
             }
         }
-        return static_cast<void*>(h + 1);
+        GcHeader* h = allocSmallTls(total, PoolKind::General);
+        if (h) {
+            h->next = nullptr;
+            h->size = bytes;
+            h->type = type;
+            h->mark = collecting_.load(std::memory_order_relaxed) ? 1 : 0;
+            return static_cast<void*>(h + 1);
+        }
+        // Slab alignment unavailable: fall through to the malloc path below.
     }
     std::lock_guard<std::recursive_mutex> lk(allocMtx_);
     if (!deferredCollect_.load() &&
@@ -417,11 +467,8 @@ void* Gc::allocCons(uint32_t bytes) {
 
     // This is deliberately a separate entry point rather than a third defaulted
     // alloc argument: the ordinary allocation ABI and call sites stay unchanged.
-    GcHeader* h = allocSmallTls(total, PoolKind::Cons);
-    h->next = nullptr;
-    h->size = bytes;
-    h->type = GcType::Str;
-    h->mark = collecting_.load(std::memory_order_relaxed) ? 1 : 0;
+    // Flush pending bytes before claiming the cell — see Gc::alloc for why a
+    // collect() must never observe a claimed-but-uninitialized cell.
     PoolTls& tls = g_poolTls;
     tls.pendingBytes += total;
     if (tls.pendingBytes >= (4u << 10)) {
@@ -438,6 +485,12 @@ void* Gc::allocCons(uint32_t bytes) {
                 collect();
         }
     }
+    GcHeader* h = allocSmallTls(total, PoolKind::Cons);
+    if (!h) return alloc(GcType::Str, bytes);
+    h->next = nullptr;
+    h->size = bytes;
+    h->type = GcType::Str;
+    h->mark = collecting_.load(std::memory_order_relaxed) ? 1 : 0;
     return static_cast<void*>(h + 1);
 }
 #endif

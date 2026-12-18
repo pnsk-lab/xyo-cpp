@@ -42,6 +42,11 @@ bool isNotActuallyZero(Value v) {
 // Concurrent publishers are safe because immutable SStr contents produce
 // identical values; publishNumCache performs release/acquire synchronization.
 static double parseNumberStringUncachedRaw(SStr* s) {
+    if (s->isComposite() && s->numPrefixDefinitelyDead()) {
+        const double invalid = std::numeric_limits<double>::quiet_NaN();
+        s->publishNumCache(invalid, 2);
+        return invalid;
+    }
     // Numeric strings consisting of one ASCII digit need neither UTF-16
     // flattening nor the general ECMAScript parser. Publish the same state
     // (1 = genuinely numeric, including "0") as the generic path.

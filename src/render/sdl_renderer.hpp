@@ -197,11 +197,13 @@ public:
     bool restorePen(const std::vector<uint8_t>& pixels) override;
     void penClear(int skin) override;
     void penStamp(int skin, int drawableID) override;
+    bool gpuComputeAllowed() override;
     bool gpuExecParallel(gpu::ExecRequest& req) override;
     bool gpuExecNative(gpu::NativeRequest& req) override;
     void getFenceRect(int drawableID, double out[4]) const override;
 
 private:
+    int gpuSwState_ = 0;   // 0=unknown 1=hardware/forced 2=software fallback
     friend struct SdlRendererTestAccess;
     struct Skin {
         SDL_Texture* tex = nullptr;
@@ -222,6 +224,7 @@ private:
             void* tex = nullptr;   // SDL_Texture*
         };
         std::unordered_map<std::string, FxVariant> fx;
+        SDL_Texture* gpuStampFxTex = nullptr;
     };
     struct Drawable {
         int id = -1;
@@ -536,7 +539,7 @@ private:
     struct GlCompute;
     GlCompute* glComp_ = nullptr;
     bool initGlCompute();
-    std::vector<float> gpuLaneOut_;   // full laneOut readback, bounded at 512MiB
+    std::vector<double> gpuLaneOut_;  // full laneOut readback (f64), bounded at 512MiB
     uint32_t gpuLastChunks_ = 0;      // last VM dispatch count (test diagnostics)
     bool penUploadGpu();
 

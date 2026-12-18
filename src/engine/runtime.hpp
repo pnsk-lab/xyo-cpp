@@ -118,6 +118,8 @@ struct RendererAPI {
     }
 
     // --- GPU 並列 repeat（GL4.3+ の実レンダラのみ。src/gpu 参照）---
+    /// GPU VM をこのレンダラで使える可能性があるか（ソフトウェア GL 等を除外）。
+    virtual bool gpuComputeAllowed() { return true; }
     /// req を実行。成功したら req.executed=true（失敗/非対応は false）。
     virtual bool gpuExecParallel(gpu::ExecRequest& req) {
         (void)req;

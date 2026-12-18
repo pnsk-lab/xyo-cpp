@@ -19,8 +19,37 @@
 #if defined(XYO_HAVE_SDL2)
 
 #include <SDL.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+// The Web player pre-rasterizes SVGs before main() with the browser's native
+// SVG engine (including text/tspan/fonts). Both display AND CPU consumers
+// read these same straight RGBA pixels. No asynchronous work occurs in AOT.
+EM_JS(int, xyo_web_svg_info, (const char* name, double* info), {
+    var all = Module['xyoSvgBitmaps'];
+    var bitmap = all && all[UTF8ToString(name)];
+    if (!bitmap) return 0;
+    if (bitmap.failed) return -1;
+    var p = info >> 3;
+    HEAPF64[p] = bitmap.width;
+    HEAPF64[p + 1] = bitmap.height;
+    HEAPF64[p + 2] = bitmap.scale;
+    HEAPF64[p + 3] = bitmap.viewBoxX;
+    HEAPF64[p + 4] = bitmap.viewBoxY;
+    HEAPF64[p + 5] = bitmap.logicalWidth;
+    HEAPF64[p + 6] = bitmap.logicalHeight;
+    return 1;
+});
+EM_JS(int, xyo_web_svg_copy, (const char* name, uint8_t* pixels, int length), {
+    var all = Module['xyoSvgBitmaps'];
+    var bitmap = all && all[UTF8ToString(name)];
+    if (!bitmap || bitmap.failed || !bitmap.pixels || bitmap.pixels.length !== length) return 0;
+    HEAPU8.set(bitmap.pixels, pixels);
+    return 1;
+});
+#endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -320,6 +349,7 @@ struct SdlRenderer::GlPen {
     GLint stampCanvas = -1, stampCenter = -1, stampPivot = -1;
     GLint stampSize = -1, stampRotation = -1, stampScale = -1;
     GLint stampFlip = -1, stampSampler = -1;
+    GLint stampFxA = -1, stampFxB = -1;
     float* rec = nullptr;
     size_t recLen = 0, recCap = 0;   // recLen は float 数
     size_t recStrokes = 0;
@@ -336,7 +366,8 @@ struct SdlRenderer::GlCompute {
     GLuint rp = 0;        // レコード描画プログラム（VS 430 + FS）
     GLuint ordCs = 0;     // レーン major 記録 → 逐次順 draw-id stream
     GLuint vao = 0;       // 描画用（core profile で必須）
-    GLuint paramsB = 0, globalsB = 0, codeB = 0;
+    GLuint paramsB = 0, globalsB = 0, codeB = 0, constsB = 0, listsB = 0;
+    GLuint privB = 0, poutB = 0;
     GLuint recsB = 0, cntsB = 0, loutB = 0;
     GLuint idsB = 0, offsB = 0;   // draw-id stream / レーン別オフセット
     GLuint txnTex = 0, txnFbo = 0; // private pen transaction for chunked VM
@@ -349,10 +380,13 @@ struct SdlRenderer::GlCompute {
     GLint maxGroupsX = 0;         // GL_MAX_COMPUTE_WORK_GROUP_COUNT[0]
     std::vector<uint32_t> cntReadback;
     std::vector<uint32_t> ordOffsets;
+    std::vector<double> listsCache;   // 前回 listsB にアップロードした内容
+    bool listsCacheValid = false;
     struct NativeProgs {
         GLuint fast = 0, capture = 0;
         GLint uBaseFast = -1, uDispFast = -1;
         GLint uBaseCap = -1, uDispCap = -1;
+        GLint uMetaFast = -1, uMetaCap = -1;
         GLint uColsFast = -1, uTotalFast = -1, uSeedFast = -1;
         GLint uColsCap = -1, uTotalCap = -1, uSeedCap = -1;
     };
@@ -744,12 +778,13 @@ SdlRenderer::~SdlRenderer() {
                 if (c.ordCs) glDeleteProgram(c.ordCs);
                 if (c.txnFbo) glDeleteFramebuffers(1, &c.txnFbo);
                 if (c.txnTex) glDeleteTextures(1, &c.txnTex);
-                GLuint bs[] = {c.paramsB, c.globalsB, c.codeB,
+                GLuint bs[] = {c.paramsB, c.globalsB, c.codeB, c.constsB,
+                               c.listsB, c.privB, c.poutB,
                                c.recsB, c.cntsB, c.loutB,
                                c.idsB, c.offsB,
                                c.nParamsB, c.nMetaB, c.nObB,
                                c.nLeB, c.nAiB, c.nAoB};
-                glDeleteBuffers(14, bs);
+                glDeleteBuffers(18, bs);
                 if (c.timQ[0]) glDeleteQueries(4, c.timQ);
             }
 #endif
@@ -820,6 +855,8 @@ const SdlRenderer::Drawable* SdlRenderer::drawableFor(int id) const {
 void SdlRenderer::freeSkin(Skin& s) {
     if (s.tex) SDL_DestroyTexture(s.tex);
     s.tex = nullptr;
+    if (s.gpuStampFxTex) SDL_DestroyTexture(s.gpuStampFxTex);
+    s.gpuStampFxTex = nullptr;
     for (auto& [k, v] : s.fx)
         if (v.tex) SDL_DestroyTexture(static_cast<SDL_Texture*>(v.tex));
     s.fx.clear();
@@ -1063,6 +1100,27 @@ SdlRenderer::Skin* SdlRenderer::decodeCostume(const Costume* c) {
         skin->px = std::move(cached.pixels);
     } else {
     if (c->dataFormat == "svg") {
+#if defined(__EMSCRIPTEN__)
+        const std::string browserName = c->md5.empty() ? c->assetId + ".svg" : c->md5;
+        double info[7]{};
+        const int prepared = xyo_web_svg_info(browserName.c_str(), info);
+        if (prepared < 0) return fail();
+        if (prepared > 0) {
+            const double w=info[0], h=info[1], scale=info[2];
+            if (!(std::isfinite(w)&&std::isfinite(h)&&std::isfinite(scale)&&
+                  w>0&&h>0&&scale>0&&w<=8192&&h<=8192&&
+                  std::floor(w)==w&&std::floor(h)==h&&w*h<=64.0*1024.0*1024.0&&
+                  std::isfinite(info[3])&&std::isfinite(info[4])&&
+                  std::isfinite(info[5])&&std::isfinite(info[6])&&info[5]>0&&info[6]>0)) return fail();
+            skin->w=int(w);skin->h=int(h);skin->scale=scale;
+            skin->px.resize(size_t(skin->w)*skin->h*4);
+            if (!xyo_web_svg_copy(browserName.c_str(),skin->px.data(),int(skin->px.size()))) return fail();
+            skin->rcx=c->rotationCenterX-info[3];
+            skin->rcy=c->rotationCenterY-info[4];
+            svgLogicalW=info[5];svgLogicalH=info[6];
+        } else
+#endif
+        {
 #ifndef XYO_HAVE_RSVG
         // librsvg の無いビルド（Windows 等）は nanosvg でラスタ化する。
         // <text>/<tspan> は描画されない（nanosvg の制約）が、Scratch の
@@ -1222,6 +1280,7 @@ SdlRenderer::Skin* SdlRenderer::decodeCostume(const Costume* c) {
         skin->rcy = c->rotationCenterY - vbY;
         if (vbW > 0 && vbH > 0) { svgLogicalW = vbW; svgLogicalH = vbH; }
 #endif // XYO_HAVE_RSVG
+        } // browser-prepared SVG or native fallback
     } else {
         int w = 0, h = 0;
         unsigned char* px =
@@ -1829,7 +1888,10 @@ bool SdlRenderer::drawableTouching(int drawableID, double x, double y) {
     const Drawable* d = drawableFor(drawableID);
     if (!d) return false;
     uint8_t px4[4];
-    return skinPxAt(*d, stageX(x), stageY(y), px4);
+    // RenderWebGL.drawableTouching はクライアント(canvas)座標を受け取る。
+    // pick() と同じく client → stage 論理 px に変換してからサンプルする。
+    double s = stageRect_.w / double(stageW_);
+    return skinPxAt(*d, x / s, y / s, px4);
 }
 
 bool SdlRenderer::isTouchingDrawables(int drawableID, const int* others,
@@ -2317,11 +2379,73 @@ void main() {
 
 const char* kStampFsCore = R"GLSL(#version 330 core
 uniform sampler2D uSource;
+uniform vec2 uSize;
+uniform vec4 uFxA;
+uniform vec4 uFxB;
 in vec2 vUV;
 out vec4 outColor;
+
+vec3 stampRgbToHsv(vec3 rgb) {
+    float t1x, t1y, t1z, w;
+    if (rgb.b > rgb.g) {
+        t1x = rgb.b; t1y = rgb.g; t1z = -1.0 / 3.0; w = 2.0 / 3.0;
+    } else {
+        t1x = rgb.g; t1y = rgb.b; t1z = 0.0; w = -1.0;
+    }
+    float M, y, z, other;
+    if (rgb.r > t1x) {
+        M = rgb.r; y = t1y; z = t1z; other = t1x;
+    } else {
+        M = t1x; y = t1y; z = w; other = rgb.r;
+    }
+    float C = M - min(y, other);
+    return vec3(abs(z + (other - y) / (6.0 * C + 0.001)),
+                C / (M + 0.001), M);
+}
+
+vec3 stampHsvToRgb(vec3 hsv) {
+    vec3 rgb = clamp(vec3(abs(hsv.x * 6.0 - 3.0) - 1.0,
+                          2.0 - abs(hsv.x * 6.0 - 2.0),
+                          2.0 - abs(hsv.x * 6.0 - 4.0)), 0.0, 1.0);
+    float c = hsv.z * hsv.y;
+    return rgb * c + hsv.z - c;
+}
+
 void main() {
-    vec4 color = texture(uSource, vUV);
+    vec2 uv = vUV;
+    if (uFxB.x > 1.0 || uFxA.w > 0.001 || uFxA.z != 0.0 || uFxA.y != 1.0)
+        uv = (floor(uv * uSize) + 0.5) / uSize;
+    if (uFxB.x > 1.0) uv = fract(uv * uFxB.x);
+    if (uFxA.w > 0.001) {
+        vec2 cells = uSize / uFxA.w;
+        uv = (floor(uv * cells) + 0.5) / cells;
+    }
+    if (uFxA.z != 0.0) {
+        vec2 offset = uv - 0.5;
+        float factor = max(1.0 - length(offset) / 0.5, 0.0);
+        float angle = uFxA.z * factor * factor;
+        float cs = cos(angle), sn = sin(angle);
+        uv = vec2(cs * offset.x + sn * offset.y,
+                  -sn * offset.x + cs * offset.y) + 0.5;
+    }
+    if (uFxA.y != 1.0) {
+        vec2 v = (uv - 0.5) * 2.0;
+        float lengthV = length(v) + 1e-9;
+        float radius = pow(min(lengthV, 1.0), uFxA.y) * max(1.0, lengthV);
+        uv = 0.5 + 0.5 * radius * v / lengthV;
+    }
+    vec4 color = texture(uSource, clamp(uv, 0.0, 1.0));
+    color.a = floor(clamp(color.a * uFxB.z, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     if (color.a < (10.0 / 255.0)) discard;
+    if (uFxB.w != 0.0) {
+        vec3 hsv = stampRgbToHsv(color.rgb);
+        if (hsv.z < 0.055) hsv = vec3(0.0, 1.0, 0.055);
+        else if (hsv.y < 0.09) hsv = vec3(0.0, 0.09, hsv.z);
+        hsv.x = mod(hsv.x + uFxA.x, 1.0);
+        color.rgb = stampHsvToRgb(hsv);
+    }
+    if (uFxB.y != 0.0) color.rgb = clamp(color.rgb + uFxB.y, 0.0, 1.0);
+    color.rgb = floor(clamp(color.rgb, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     outColor = vec4(color.rgb * color.a, color.a);
 }
 )GLSL";
@@ -2902,73 +3026,114 @@ bool SdlRenderer::initGlPen() {
 
 // Fast stamping for a shared OpenGL pen FBO. This writes the same
 // premultiplied composited pixels as penBlendPx without transferring the
-// pen layer back to CPU. All texture effects are already applied to source.
+// pen layer back to CPU.
 bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     if (!penGpu() || !glPen_->shared || !sdlGlCtx_ ||
         std::getenv("XYO_PEN_STAMP_CPU")) return false;
     GlPen& g = *glPen_;
-    if (SDL_GL_MakeCurrent(window_, g.ctx) != 0) return false;
-    GLint version = 0, minor = 0;
-    glGetIntegerv(GL_MAJOR_VERSION, &version);
-    glGetIntegerv(GL_MINOR_VERSION, &minor);
-    if (version < 3 || (version == 3 && minor < 3)) {
-        SDL_GL_MakeCurrent(window_, sdlGlCtx_);
-        return false;
-    }
-    if (!g.stampProg) {
-        GLuint vs = penCompileShader(GL_VERTEX_SHADER, kStampVsCore);
-        GLuint fs = penCompileShader(GL_FRAGMENT_SHADER, kStampFsCore);
-        if (vs && fs) {
-            GLuint prog = glCreateProgram();
-            glAttachShader(prog, vs);
-            glAttachShader(prog, fs);
-            glLinkProgram(prog);
-            GLint linked = 0;
-            glGetProgramiv(prog, GL_LINK_STATUS, &linked);
-            if (linked) {
-                g.stampProg = prog;
-                glGenVertexArrays(1, &g.stampVao);
-                g.stampCanvas = glGetUniformLocation(prog, "uCanvas");
-                g.stampCenter = glGetUniformLocation(prog, "uCenter");
-                g.stampPivot = glGetUniformLocation(prog, "uPivot");
-                g.stampSize = glGetUniformLocation(prog, "uSize");
-                g.stampRotation = glGetUniformLocation(prog, "uRot");
-                g.stampScale = glGetUniformLocation(prog, "uScale");
-                g.stampFlip = glGetUniformLocation(prog, "uFlip");
-                g.stampSampler = glGetUniformLocation(prog, "uSource");
-            } else {
-                if (std::getenv("XYO_DEBUG")) {
-                    char log[1024]{};
-                    glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-                    std::fprintf(stderr, "GL stamp shader link: %s\n", log);
-                }
-                glDeleteProgram(prog);
-            }
+    if (!g.stampProg || !g.stampVao) {
+        if (SDL_GL_MakeCurrent(window_, g.ctx) != 0) return false;
+        GLint version = 0, minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &version);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (version < 3 || (version == 3 && minor < 3)) {
+            SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+            return false;
         }
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
+        if (!g.stampProg) {
+            GLuint vs = penCompileShader(GL_VERTEX_SHADER, kStampVsCore);
+            GLuint fs = penCompileShader(GL_FRAGMENT_SHADER, kStampFsCore);
+            if (vs && fs) {
+                GLuint prog = glCreateProgram();
+                glAttachShader(prog, vs);
+                glAttachShader(prog, fs);
+                glLinkProgram(prog);
+                GLint linked = 0;
+                glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+                if (linked) {
+                    g.stampProg = prog;
+                    glGenVertexArrays(1, &g.stampVao);
+                    g.stampCanvas = glGetUniformLocation(prog, "uCanvas");
+                    g.stampCenter = glGetUniformLocation(prog, "uCenter");
+                    g.stampPivot = glGetUniformLocation(prog, "uPivot");
+                    g.stampSize = glGetUniformLocation(prog, "uSize");
+                    g.stampRotation = glGetUniformLocation(prog, "uRot");
+                    g.stampScale = glGetUniformLocation(prog, "uScale");
+                    g.stampFlip = glGetUniformLocation(prog, "uFlip");
+                    g.stampSampler = glGetUniformLocation(prog, "uSource");
+                    g.stampFxA = glGetUniformLocation(prog, "uFxA");
+                    g.stampFxB = glGetUniformLocation(prog, "uFxB");
+                } else {
+                    if (std::getenv("XYO_DEBUG")) {
+                        char log[1024]{};
+                        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+                        std::fprintf(stderr, "GL stamp shader link: %s\n", log);
+                    }
+                    glDeleteProgram(prog);
+                }
+            }
+            if (vs) glDeleteShader(vs);
+            if (fs) glDeleteShader(fs);
+        }
     }
     if (!g.stampProg || !g.stampVao) {
         SDL_GL_MakeCurrent(window_, sdlGlCtx_);
         return false;
     }
-    // Preserve sprite effects for stamp parity. The GL path only replaces
-    // the final pixel-by-pixel sampling/compositing work.
-    Rendered rendered;
-    const Rendered* image = renderedFor(d.target, &skin, &rendered);
     DrawXform f;
-    if (!image || !image->tex || !xformFor(d, skin, f)) {
+    if (!skin.tex || !xformFor(d, skin, f)) {
         SDL_GL_MakeCurrent(window_, sdlGlCtx_);
         return false;
+    }
+    const GraphicEffects& effects = d.target->effects;
+    const double rawColor = effects.get("color");
+    const float fxColor = static_cast<float>(std::fmod(rawColor / 200.0, 1.0));
+    const float fxFisheye = static_cast<float>(
+        std::max(0.0, (effects.get("fisheye") + 100.0) / 100.0));
+    const float fxWhirl = static_cast<float>(
+        -effects.get("whirl") * 3.14159265358979323846 / 180.0);
+    const float fxPixelate = static_cast<float>(
+        std::abs(effects.get("pixelate")) / 10.0);
+    const float fxMosaic = static_cast<float>(std::clamp(
+        std::round((std::abs(effects.get("mosaic")) + 10.0) / 10.0),
+        1.0, 512.0));
+    const float fxBrightness = static_cast<float>(
+        std::clamp(effects.get("brightness"), -100.0, 100.0) / 100.0);
+    const float fxGhostAlpha = static_cast<float>(
+        1.0 - std::clamp(effects.get("ghost"), 0.0, 100.0) / 100.0);
+    const bool spatialFx = fxMosaic > 1.0f || fxPixelate > 0.001f ||
+                           fxWhirl != 0.0f || fxFisheye != 1.0f;
+    if (effects.anyActive() && highQualityPen_ && penScale_ > 1.0) {
+        SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+        return false;
+    }
+    bool materializeFx = rawColor != 0.0 || fxBrightness != 0.0f || spatialFx;
+    SDL_Texture* sourceTex = skin.tex;
+    if (materializeFx) {
+        if (SDL_GL_MakeCurrent(window_, sdlGlCtx_) != 0) return false;
+        if (!gpuEffects_) gpuEffects_ = std::make_unique<GlEffects>();
+        Skin* mutSkin = const_cast<Skin*>(&skin);
+        if (!mutSkin->gpuStampFxTex) {
+            mutSkin->gpuStampFxTex = SDL_CreateTexture(
+                renderer_, SDL_PIXELFORMAT_RGBA32,
+                SDL_TEXTUREACCESS_TARGET, skin.w, skin.h);
+        }
+        if (mutSkin->gpuStampFxTex && gpuEffects_->available(renderer_) &&
+            gpuEffects_->apply(renderer_, skin.tex, mutSkin->gpuStampFxTex,
+                               skin.w, skin.h, effects)) {
+            sourceTex = mutSkin->gpuStampFxTex;
+        } else {
+            materializeFx = false;
+        }
     }
     // Before querying SDL's GL handle, finish its queued drawing commands.
     SDL_RenderFlush(renderer_);
     if (SDL_GL_MakeCurrent(window_, sdlGlCtx_) != 0) return false;
     GLfloat uvX = 1.0f, uvY = 1.0f;
-    if (SDL_GL_BindTexture(image->tex, &uvX, &uvY) != 0) return false;
+    if (SDL_GL_BindTexture(sourceTex, &uvX, &uvY) != 0) return false;
     GLint input = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &input);
-    SDL_GL_UnbindTexture(image->tex);
+    SDL_GL_UnbindTexture(sourceTex);
     if (input <= 0 || uvX != 1.0f || uvY != 1.0f) return false;
 
     // A point/line may have been queued before the stamp.
@@ -2999,10 +3164,12 @@ bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &oldFilterMag);
     // In HQ mode a low-resolution costume should interpolate when stamped
     // to the higher resolution pen buffer, instead of becoming blocky.
+    const bool sampleLinear = (highQualityPen_ && penScale_ > 1.0) ||
+                              (!materializeFx && spatialFx);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    highQualityPen_ ? GL_LINEAR : GL_NEAREST);
+                    sampleLinear ? GL_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    highQualityPen_ ? GL_LINEAR : GL_NEAREST);
+                    sampleLinear ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, g.fbo);
     glViewport(0, 0, penW_, penH_);
     glEnable(GL_BLEND);
@@ -3016,10 +3183,20 @@ bool SdlRenderer::penStampGpu(const Drawable& d, const Skin& skin) {
     glUniform2f(g.stampCenter, float(f.cx), float(f.cy));
     glUniform2f(g.stampPivot, float(skin.rcx * skin.scale),
                 float(skin.rcy * skin.scale));
-    glUniform2f(g.stampSize, float(image->w), float(image->h));
+    glUniform2f(g.stampSize, float(skin.w), float(skin.h));
     glUniform2f(g.stampRotation, float(f.cos), float(f.sin));
     glUniform1f(g.stampScale, float(f.k));
     glUniform1f(g.stampFlip, float(f.dirScaleX));
+    glUniform4f(g.stampFxA,
+                materializeFx ? 0.0f : fxColor,
+                materializeFx ? 1.0f : fxFisheye,
+                materializeFx ? 0.0f : fxWhirl,
+                materializeFx ? 0.0f : fxPixelate);
+    glUniform4f(g.stampFxB,
+                materializeFx ? 1.0f : fxMosaic,
+                materializeFx ? 0.0f : fxBrightness,
+                materializeFx ? 1.0f : fxGhostAlpha,
+                (!materializeFx && rawColor != 0.0) ? 1.0f : 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     g.fboDirty = true;
     g.sdlTexDirty = true;
@@ -3606,287 +3783,11 @@ void SdlRenderer::penSyncCpu(bool forceReadback) {
 // 描画する（レーン順 = 直列順序と一致）。
 namespace {
 
-const char* kGpuVmSrc = R"GLSL(#version 430 core
-layout(local_size_x=64) in;
-
-// params: [0]sx [1]sy [2]size [3]h [4]s [5]v [6]t [7]penDown
-//  [8]fenceL [9]fenceR [10]fenceB [11]fenceT
-//  [12]nSlots [13]nWb [14]maxPerLane [15]lanes [16]seed
-//  [17]codeLen [18]stride [19]miscLimits  [20..20+nWb) wbSlot[]
-//  [20+nWb]=penDownAll [21+nWb]=endAttrMask
-//  [22+nWb..27+nWb)=endAttr{size,h,s,v,t}（lanes>0 の初期状態）
-layout(std430, binding=0) readonly buffer P { float pr[]; };
-layout(std430, binding=1) readonly buffer C { uint code[]; };
-layout(std430, binding=2) writeonly buffer R { vec4 recs[]; };
-layout(std430, binding=3) writeonly buffer N { uint cnts[]; };
-layout(std430, binding=4) writeonly buffer O { float lout[]; };
-layout(std430, binding=5) readonly buffer G { float globs[]; };
-
-uint lane, iter, maxPerLane, nWb, stride, seed;
-float posX, posY, penSize;
-float hC, sC, vC, tC, shC;
-vec4 rgba;
-bool penDown, guarded;
-float slots[96];
-float st[128];
-int sp = 0;
-uint recN = 0;
-uint flags = 0;
-uint wbMask[4];
-
-vec3 hsv2rgb(float h100, float s100, float v100) {
-    float h = mod(h100 * 3.6, 360.0); if (h < 0.0) h += 360.0;
-    float s = clamp(s100 / 100.0, 0.0, 1.0);
-    float v = clamp(v100 / 100.0, 0.0, 1.0);
-    int i = int(floor(h / 60.0));
-    float f = h / 60.0 - float(i);
-    float p = v * (1.0 - s), q = v * (1.0 - s * f),
-          t = v * (1.0 - s * (1.0 - f));
-    vec3 r;
-    if (i == 1) r = vec3(q, v, p);
-    else if (i == 2) r = vec3(p, v, t);
-    else if (i == 3) r = vec3(p, q, v);
-    else if (i == 4) r = vec3(t, p, v);
-    else if (i == 5) r = vec3(v, p, q);
-    else r = vec3(v, t, p);
-    return floor(r * 255.0) / 255.0;
-}
-vec3 rgb2hsv(vec3 c255) {   // 入力 0-255 → (h,s,v) = (deg,0-1,0-1)
-    vec3 c = c255 / 255.0;
-    float x = min(c.r, min(c.g, c.b));
-    float v = max(c.r, max(c.g, c.b));
-    float h = 0.0, s = 0.0;
-    if (x != v) {
-        float f = (c.r == x) ? c.g - c.b
-                : (c.g == x) ? c.b - c.r : c.r - c.g;
-        float i = (c.r == x) ? 3.0 : (c.g == x) ? 5.0 : 1.0;
-        h = mod((i - f / (v - x)) * 60.0, 360.0);
-        s = (v - x) / v;
-    }
-    return vec3(h, s, v);
-}
-void updRgba() {
-    rgba = vec4(hsv2rgb(hC, sC, vC), 1.0 - tC / 100.0);
-}
-float rnd() {
-    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
-    return float(seed) * (1.0 / 4294967296.0);
-}
-float wrapC(float v) { v = mod(v, 100.0); return v < 0.0 ? v + 100.0 : v; }
-
-void push(float v) { st[sp++] = v; }
-float pop() { return st[--sp]; }
-
-void stroke(float x0, float y0, float x1, float y1) {
-    if (isnan(x0) || isinf(x0) || isnan(y0) || isinf(y0) ||
-        isnan(x1) || isinf(x1) || isnan(y1) || isinf(y1)) return;
-    if (recN < maxPerLane) {
-        uint i = (lane * maxPerLane + recN) * 3u;
-        recs[i] = vec4(x0, y0, x1, y1);
-        recs[i + 1u] = vec4(penSize, rgba.r, rgba.g, rgba.b);
-        recs[i + 2u] = vec4(rgba.a, 0.0, 0.0, 0.0);
-    }
-    recN++;
-}
-void gotoXY(float nx, float ny) {
-    float fl = pr[8], fr = pr[9], fb = pr[10], ft = pr[11];
-    if (nx > fr) nx = floor(fr);
-    else if (nx < fl) nx = ceil(fl);
-    if (ny > ft) ny = floor(ft);
-    else if (ny < fb) ny = ceil(fb);
-    if (penDown) stroke(posX, posY, nx, ny);
-    posX = nx; posY = ny;
-    flags |= 1u;
-}
-void writeBack() {
-    uint base = lane * stride;
-    lout[base] = uintBitsToFloat(flags | (penDown ? 8u : 0u));
-    lout[base + 1u] = posX;
-    lout[base + 2u] = posY;
-    lout[base + 3u] = penSize;
-    lout[base + 4u] = hC; lout[base + 5u] = sC;
-    lout[base + 6u] = vC; lout[base + 7u] = tC;
-    uint mw = (nWb + 31u) / 32u;
-    for (uint i = 0u; i < mw && i < 4u; ++i)
-        lout[base + 8u + i] = uintBitsToFloat(wbMask[i]);
-    for (uint i = 0u; i < nWb; ++i)
-        lout[base + 8u + mw + i] = slots[uint(pr[20u + i])];
-    lout[base + 8u + mw + nWb] = shC;   // PENCOLN 時点の brightness/2
-    cnts[lane] = recN | (guarded ? 0x80000000u : 0u);
-}
-
-void main() {
-    lane = gl_GlobalInvocationID.x;
-    // ディスパッチは 64 単位で切り上げ — 範囲外レーンは即 return
-    // （cnts/lout/recs への範囲外書き込み防止）
-    if (lane >= uint(pr[15])) return;
-    // Local lane indexes bounded output storage; logical iteration stays
-    // global across chunks for RNG, OP_ITER, induction and carried pen state.
-    iter = lane + uint(pr[27u + uint(pr[13])]);
-    guarded = false;
-    maxPerLane = uint(pr[14]);
-    nWb = uint(pr[13]);
-    stride = uint(pr[18]);
-    seed = iter * 2654435761u ^ floatBitsToUint(pr[16]);
-    if (seed == 0u) seed = 2654435769u;   // xorshift は 0 から復帰不能
-    posX = pr[0]; posY = pr[1];
-    penSize = pr[2];
-    hC = pr[3]; sC = pr[4]; vC = pr[5]; tC = pr[6];
-    // lanes>0 は前レーン終端状態から始まる — penDown は
-    // 「全パス penUp 終了」なら up、「全パス down 終了」なら down
-    // （コンパイラ証明済み — 混在はコンパイル不可）。属性も
-    // 終端一様値があればそれで初期化する。
-    // lane0 のみ dispatch 時点の実状態を引き継ぐ。
-    uint eBase = 20u + nWb;
-    bool lane0 = (iter == 0u);
-    penDown = lane0 ? (pr[7] != 0.0) : (pr[eBase] != 0.0);
-    if (!lane0) {
-        uint am = uint(pr[eBase + 1u]);
-        if ((am & 1u) != 0u) penSize = pr[eBase + 2u];
-        if ((am & 2u) != 0u) hC = pr[eBase + 3u];
-        if ((am & 4u) != 0u) sC = pr[eBase + 4u];
-        if ((am & 8u) != 0u) vC = pr[eBase + 5u];
-        if ((am & 16u) != 0u) tC = pr[eBase + 6u];
-    }
-    for (int i = 0; i < 4; ++i) wbMask[i] = 0u;
-    for (int i = 0; i < 96; ++i) slots[i] = 0.0;
-    updRgba();
-
-    uint codeLen = uint(pr[17]);
-    uint pc = 0u;
-    for (uint guard = 0u; guard < 200000u; ++guard) {
-        if (pc >= codeLen) break;
-        uint op = code[pc * 2u], ar = code[pc * 2u + 1u];
-        ++pc;
-        switch (op) {
-        case 0u: writeBack(); return;                    // HALT
-        case 1u: push(uintBitsToFloat(ar)); break;       // PUSH
-        case 2u: push(float(iter)); break;               // ITER
-        case 3u: push(slots[ar]); break;                 // LOADV
-        case 4u: slots[ar] = pop(); break;               // STOREV
-        case 5u: {                                       // STOREVM
-            uint s = ar & 0xFFFFu, w = ar >> 16;
-            slots[s] = pop();
-            if (w < 128u) wbMask[w / 32u] |= 1u << (w % 32u);
-        } break;
-        case 6u: push(globs[ar]); break;                 // LOADG
-        case 7u: push(posX); break;
-        case 8u: push(posY); break;
-        case 9u:  { float b = pop(), a = pop(); push(a + b); } break;
-        case 10u: { float b = pop(), a = pop(); push(a - b); } break;
-        case 11u: { float b = pop(), a = pop(); push(a * b); } break;
-        case 12u: { float b = pop(), a = pop(); push(a / b); } break;
-        case 13u: { float b = pop(), a = pop();
-            push(a - b * floor(a / b)); } break;         // MOD (floored)
-        case 14u: { float b = pop(), a = pop(); push(a < b ? 1.0 : 0.0); } break;
-        case 15u: { float b = pop(), a = pop(); push(a > b ? 1.0 : 0.0); } break;
-        case 16u: { float b = pop(), a = pop(); push(a == b ? 1.0 : 0.0); } break;
-        case 17u: { float b = pop(), a = pop(); push(a <= b ? 1.0 : 0.0); } break;
-        case 18u: { float b = pop(), a = pop(); push(a >= b ? 1.0 : 0.0); } break;
-        case 19u: { float b = pop(), a = pop(); push(a != b ? 1.0 : 0.0); } break;
-        case 20u: { float b = pop(), a = pop();
-            push((a != 0.0 && b != 0.0) ? 1.0 : 0.0); } break;
-        case 21u: { float b = pop(), a = pop();
-            push((a != 0.0 || b != 0.0) ? 1.0 : 0.0); } break;
-        case 22u: push(pop() == 0.0 ? 1.0 : 0.0); break; // NOT
-        case 23u: push(-pop()); break;                   // NEG
-        case 24u: {                                      // MATH
-            float a = pop();
-            float r;
-            switch (ar) {
-            case 0u: r = abs(a); break;
-            case 1u: r = floor(a); break;
-            case 2u: r = ceil(a); break;
-            case 3u: r = sqrt(a); break;
-            case 4u: r = sin(radians(a)); break;
-            case 5u: r = cos(radians(a)); break;
-            case 6u: r = tan(radians(a)); break;
-            case 7u: r = degrees(asin(clamp(a,-1.0,1.0))); break;
-            case 8u: r = degrees(acos(clamp(a,-1.0,1.0))); break;
-            case 9u: r = degrees(atan(a)); break;
-            case 10u: r = log(a); break;
-            case 11u: r = log(a) / log(10.0); break;
-            case 12u: r = exp(a); break;
-            case 13u: r = pow(10.0, a); break;
-            case 14u: r = floor(a + 0.5); break;          // ROUND
-            default: r = 0.0; break;
-            }
-            push(r);
-        } break;
-        case 25u: {                                      // RAND
-            float to = pop(), from = pop();
-            float lo = min(from, to), hi = max(from, to);
-            float r;
-            if (floor(lo) == lo && floor(hi) == hi &&
-                lo > -2147483648.0 && hi < 2147483648.0)
-                r = lo + floor(rnd() * (hi - lo + 1.0));
-            else r = lo + rnd() * (hi - lo);
-            push(r);
-        } break;
-        case 26u: pc = ar; break;                        // JMP
-        case 27u: if (pop() == 0.0) pc = ar; break;      // JMPIF0
-        case 28u: { float y = pop(), x = pop(); gotoXY(x, y);
-            flags |= 64u | 128u; } break;                // GOTOXY: X+Y
-        case 29u: gotoXY(pop(), posY); flags |= 64u; break;   // SETX
-        case 30u: gotoXY(posX, pop()); flags |= 128u; break;  // SETY
-        case 31u: gotoXY(posX + pop(), posY); flags |= 64u; break;
-        case 32u: gotoXY(posX, posY + pop()); flags |= 128u; break;
-        case 33u:                                        // PENDOWN
-            if (!penDown) {          // CPU: up→down 遷移のみ打刻
-                penDown = true;
-                stroke(posX, posY, posX, posY);
-            }
-            flags |= 4u;
-            break;
-        case 34u: penDown = false; flags |= 4u; break;   // PENUP
-        case 35u: {                                      // PENSIZE
-            float sv = pop();
-            penSize = pr[19] != 0.0 ? clamp(sv, 1.0, 1200.0)
-                                    : max(sv, 0.0);
-            flags |= 2u | 256u;
-        } break;
-        case 36u: {                                      // PENSIZED
-            float sv = pop();
-            penSize = pr[19] != 0.0 ? clamp(penSize + sv, 1.0, 1200.0)
-                                    : max(penSize + sv, 0.0);
-            flags |= 2u | 256u;
-        } break;
-        case 37u: {                                      // PENCOLN
-            float n = pop();
-            // cast::toRgbColorObject → decimalToRgb と同じ
-            // （alpha ビットは a>0 なら透明度、0 なら不透明）
-            float nn = n < 0.0 ? floor(4294967296.0 + n) : floor(n);
-            uint ci = uint(nn);
-            uint a = (ci >> 24) & 0xFFu;
-            vec3 hsv = rgb2hsv(vec3(float((ci >> 16) & 0xFFu),
-                                    float((ci >> 8) & 0xFFu),
-                                    float(ci & 0xFFu)));
-            hC = hsv.x / 3.6; sC = hsv.y * 100.0; vC = hsv.z * 100.0;
-            tC = (a > 0u && a < 255u)
-                 ? 100.0 * (1.0 - float(a) / 255.0) : 0.0;
-            shC = vC / 2.0;   // shade は PENCOLN 時点の brightness/2
-            updRgba();
-            flags |= 2u | 16u | 512u | 1024u | 2048u | 4096u;
-        } break;
-        case 38u:                                        // PENCOLP (set)
-        case 39u: {                                      // PENCOLPB (add)
-            float v = pop();
-            bool chg = op == 39u;
-            if (ar == 0u)      hC = wrapC(v + (chg ? hC : 0.0));
-            else if (ar == 1u) sC = clamp(v + (chg ? sC : 0.0), 0.0, 100.0);
-            else if (ar == 2u) vC = clamp(v + (chg ? vC : 0.0), 0.0, 100.0);
-            else               tC = clamp(v + (chg ? tC : 0.0), 0.0, 100.0);
-            updRgba();
-            flags |= 2u | (512u << ar);
-        } break;
-        default: guarded = true; writeBack(); return;   // 未知 op
-        }
-    }
-    // ガード上限到達 = 実行未完（無限ループ級の TIMES 等）
-    guarded = true;
-    writeBack();
-}
-)GLSL";
+// VM compute shader: shared with the Vulkan executor and embedded from
+// src/gpu/shaders/gpu_vm.comp at build time (binary64 VM).
+const char* kGpuVmSrc =
+#include "gpu_vm_gl_src.inc"
+    ;
 
 // レコード → クアッド展開 VS（SSBO から直接読み、頂点属性なし）。
 // gl_VertexID: rec = vi/6（レーン×maxPerLane のスライス）、
@@ -4021,10 +3922,56 @@ GLuint gpuLink(GLuint s) {
 
 } // namespace
 
+bool SdlRenderer::gpuComputeAllowed() {
+    if (gpuSwState_ == 2) return false;
+    if (gpuSwState_ == 1) return true;
+    if (!glPen_ || !glPen_->ctx) return true;   // 初回 init 時に判定
+    if (SDL_GL_MakeCurrent(window_, glPen_->ctx) != 0) return true;
+    if (const char* gr = reinterpret_cast<const char*>(
+            glGetString(GL_RENDERER))) {
+        std::string rn = gr;
+        for (char& ch : rn)
+            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        const bool software =
+            rn.find("llvmpipe") != std::string::npos ||
+            rn.find("softpipe") != std::string::npos ||
+            rn.find("swrast") != std::string::npos ||
+            rn.find("swiftshader") != std::string::npos ||
+            rn.find("software") != std::string::npos ||
+            rn.find("basic render") != std::string::npos;
+        auto envOn = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e && e[0] && e[0] != '0';
+        };
+        const bool force = envOn("XYO_GPU_SOFTWARE") ||
+                           envOn("XYO_GPU_FORCE") || envOn("XYO_TEST_GPU");
+        if (software && !force) {
+            gpuSwState_ = 2;
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr,
+                             "gpu exec: software OpenGL (%s); CPU fallback "
+                             "(set XYO_GPU_SOFTWARE=1 to force)\n",
+                             gr);
+        } else {
+            gpuSwState_ = 1;
+        }
+    } else {
+        gpuSwState_ = 1;
+    }
+    if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+    return gpuSwState_ != 2;
+}
+
 bool SdlRenderer::initGlCompute() {
     glComp_ = new GlCompute();
     GlCompute& c = *glComp_;
     if (SDL_GL_MakeCurrent(window_, glPen_->ctx) != 0) return false;
+    if (std::getenv("XYO_GPU_DEBUG")) {
+        const char* gr = reinterpret_cast<const char*>(
+            glGetString(GL_RENDERER));
+        std::fprintf(stderr, "gpu exec: GL_RENDERER=%s\n",
+                     gr ? gr : "(null)");
+    }
     // GL 4.3+ 必須（compute shader + SSBO）
     GLint maj = 0, mnr = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &maj);
@@ -4032,6 +3979,12 @@ bool SdlRenderer::initGlCompute() {
     if (maj < 4 || (maj == 4 && mnr < 3) || !glDispatchCompute) {
         if (std::getenv("XYO_DEBUG"))
             std::fprintf(stderr, "gpu exec: GL %d.%d < 4.3\n", maj, mnr);
+        if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+        return false;
+    }
+    // ソフトウェア OpenGL（llvmpipe / softpipe / swrast 等）は CPU JIT より
+    // 桁違いに遅いので、明示的な強制指定がない限り GPU VM を使わない。
+    if (!gpuComputeAllowed()) {
         if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
         return false;
     }
@@ -4073,6 +4026,10 @@ bool SdlRenderer::initGlCompute() {
     glGenBuffers(1, &c.paramsB);
     glGenBuffers(1, &c.globalsB);
     glGenBuffers(1, &c.codeB);
+    glGenBuffers(1, &c.constsB);
+    glGenBuffers(1, &c.listsB);
+    glGenBuffers(1, &c.privB);
+    glGenBuffers(1, &c.poutB);
     glGenBuffers(1, &c.recsB);
     glGenBuffers(1, &c.cntsB);
     glGenBuffers(1, &c.loutB);
@@ -4093,30 +4050,86 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
     req.overflow = false;
     req.nRecords = 0;
     if (std::getenv("XYO_PEN_CPU")) return false;
+    if (!gpuComputeAllowed()) return false;
 
     // ---- 要求検証（GPU 確保・dispatch の前に全て拒否）----
     if (!req.code || req.codeLen == 0 || (req.codeLen & 1) ||
         req.codeLen > 2u * 65536u) return false;
-    if (req.nSlots > 96 || req.nWb > 128) return false;
+    if (req.nSlots > 256 || req.nWb > 256) return false;
     if (req.lanes > (1u << 24) || req.maxPerLane > 2048) return false;
     {
         std::string vw;
         if (!gpu::validateBytecode(req.code, req.codeLen / 2, req.nSlots,
-                                   req.nGlobals, req.nWb, &vw))
+                                   req.nGlobals, req.nWb, &vw,
+                                   req.nConstants, req.nReadLists,
+                                   req.nWriteLists)) {
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr, "gpu exec: bytecode rejected: %s\n",
+                             vw.c_str());
             return false;
+        }
+    }
+    if (req.nConstants > 65536) return false;
+    if (req.nConstants && !req.constants) return false;
+    if (req.nReadLists > 128) return false;
+    if (req.nReadLists) {
+        if (!req.listOffsets) return false;
+        for (uint32_t i = 0; i <= req.nReadLists; ++i)
+            if (req.listOffsets[i] > req.nListItems ||
+                (i && req.listOffsets[i] < req.listOffsets[i - 1]))
+                return false;
+    }
+    if (req.nReadLists && req.nListItems && !req.listItems) return false;
+    if (req.maxListEvents > 2048) return false;
+    if (req.maxListEvents && !req.nWriteLists) return false;
+    if (req.nPrivateLists > gpu::kMaxPrivateLists) return false;
+    if (req.nSnapshotRW > gpu::kMaxSnapshotRWLists) return false;
+    if (req.nPrivateLists) {
+        if (!req.privateReadIdx || !req.privateWriteIdx || !req.privateOut)
+            return false;
+        for (uint32_t i = 0; i < req.nPrivateLists; ++i) {
+            if (req.privateReadIdx[i] >= req.nReadLists ||
+                req.privateWriteIdx[i] >= req.nWriteLists)
+                return false;
+        }
+    }
+    if (req.nSnapshotRW) {
+        if (!req.snapshotRWReadIdx || !req.snapshotRWWriteIdx) return false;
+        for (uint32_t i = 0; i < req.nSnapshotRW; ++i) {
+            if (req.snapshotRWReadIdx[i] >= req.nReadLists ||
+                req.snapshotRWWriteIdx[i] >= req.nWriteLists)
+                return false;
+        }
+    }
+    if (!std::isfinite(req.posStepY)) return false;
+    if (req.nGuardedSlots > gpu::kMaxGuardedSlots) return false;
+    if (req.nGuardedSlots) {
+        if (!req.guardedSlotIdx || !req.guardedSlotGlobal) return false;
+        for (uint32_t i = 0; i < req.nGuardedSlots; ++i) {
+            if (req.guardedSlotIdx[i] >= req.nSlots ||
+                req.guardedSlotGlobal[i] >= req.nGlobals)
+                return false;
+        }
     }
     if (req.nWb && !req.wbSlots) return false;
     for (uint32_t i = 0; i < req.nWb; ++i)
         if (!req.wbSlots || req.wbSlots[i] >= req.nSlots) return false;
     if (!req.lanes || !req.maxPerLane) return false;
-    const uint32_t stride = gpu::laneOutStride(req.nWb);
+    const uint32_t stride = gpu::laneOutStride(req.nWb, req.maxListEvents);
     const uint64_t codeBytes = uint64_t(req.codeLen) * 4;
-    const uint64_t paramBytes = uint64_t(28 + req.nWb) * 4;
+    const uint64_t paramBytes =
+        gpu::gpuParamDoubles(req.nWb, req.nReadLists, req.nPrivateLists,
+                             req.nSnapshotRW, req.nGuardedSlots) *
+        8;
     const uint64_t globBytes =
-        uint64_t(std::max<uint32_t>(req.nGlobals, 1)) * 4;
+        uint64_t(std::max<uint32_t>(req.nGlobals, 1)) * 8;
+    const uint64_t constBytes =
+        uint64_t(std::max<uint32_t>(req.nConstants, 1)) * 8;
+    const uint64_t listBytes =
+        uint64_t(std::max<uint32_t>(req.nListItems, 1)) * 8;
     // Retain the full-output ABI but reject multi-GiB host allocations before
     // touching GPU state. Existing single-dispatch requests already fit this.
-    const uint64_t hostOutBytes = uint64_t(req.lanes) * stride * 4;
+    const uint64_t hostOutBytes = uint64_t(req.lanes) * stride * 8;
     if (hostOutBytes > uint64_t(512) * 1024 * 1024) return false;
     if (req.nGlobals && !req.globals) return false;
 
@@ -4158,7 +4171,7 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
     const uint64_t recBytes = maxRecs * 48;
     const uint64_t idsBytes = maxRecs * 8;
     const uint64_t cntCapBytes = uint64_t(chunkMax) * 4;
-    const uint64_t loutCapBytes = uint64_t(chunkMax) * stride * 4;
+    const uint64_t loutCapBytes = uint64_t(chunkMax) * stride * 8;
     if (std::getenv("XYO_GPU_DEBUG") && transactional)
         std::fprintf(stderr, "gpu exec: chunks lanes=%u chunk=%u buffer_bytes=%llu host_bytes=%llu\n",
                      req.lanes, chunkMax, (unsigned long long)plan.chunkBufferBytes,
@@ -4219,37 +4232,63 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
         if (!blitPen(g.fbo, c.txnFbo)) { restore(); return false; }
     }
 
-    // params: fixed20 + wb slots + carried state7 + global lane base.
-    std::vector<float> pr(28 + req.nWb, 0.0f);
+    // params: fixed20 + wb slots + carried state + lane base + dir/list meta.
+    std::vector<double> pr(
+        gpu::gpuParamDoubles(req.nWb, req.nReadLists, req.nPrivateLists,
+                             req.nSnapshotRW, req.nGuardedSlots),
+        0.0);
     pr[0] = req.startX; pr[1] = req.startY;
     pr[2] = req.penSize;
     pr[3] = req.penHSV[0]; pr[4] = req.penHSV[1];
     pr[5] = req.penHSV[2]; pr[6] = req.penHSV[3];
-    pr[7] = req.penDown ? 1.0f : 0.0f;
+    pr[7] = req.penDown ? 1.0 : 0.0;
     pr[8] = req.fenceL; pr[9] = req.fenceR;
     pr[10] = req.fenceB; pr[11] = req.fenceT;
-    pr[12] = float(req.nSlots);
-    pr[13] = float(req.nWb);
-    pr[14] = float(req.maxPerLane);
-    pr[15] = float(req.lanes);         // 範囲外レーンのガード用
-    {   // baseSeed は u32 ビットパターンで渡す（float 化の精度損失防止）
-        float fb;
-        std::memcpy(&fb, &req.baseSeed, 4);
-        pr[16] = fb;
-    }
-    pr[17] = float(req.codeLen / 2);   // 命令数（ペア）
-    pr[18] = float(stride);
-    pr[19] = req.miscLimits ? 1.0f : 0.0f;
+    pr[12] = double(req.nSlots);
+    pr[13] = double(req.nWb);
+    pr[14] = double(req.maxPerLane);
+    pr[15] = double(req.lanes);         // 範囲外レーンのガード用
+    pr[16] = double(req.baseSeed);       // f64 は u32 を正確に表現する
+    pr[17] = double(req.codeLen / 2);   // 命令数（ペア）
+    pr[18] = double(stride);
+    pr[19] = req.miscLimits ? 1.0 : 0.0;
     for (uint32_t i = 0; i < req.nWb; ++i)
-        pr[20 + i] = float(req.wbSlots[i]);
+        pr[20 + i] = double(req.wbSlots[i]);
     // lanes>0 の初期状態（全終了経路が一様と証明されたもののみ）
     {
         uint32_t eb = 20 + req.nWb;
-        pr[eb] = req.penDownAll ? 1.0f : 0.0f;
-        pr[eb + 1] = float(req.endAttrMask);
+        pr[eb] = req.penDownAll ? 1.0 : 0.0;
+        pr[eb + 1] = double(req.endAttrMask);
         for (int k = 0; k < 5; ++k) pr[eb + 2 + k] = req.endAttr[k];
     }
+    pr[28 + req.nWb] = req.startDirection;
+    pr[29 + req.nWb] =
+        gpu::gpuListMeta(req.maxListEvents, req.nPrivateLists,
+                         req.nSnapshotRW, req.nGuardedSlots);
+    pr[30 + req.nWb] = double(req.nReadLists);
+    for (uint32_t i = 0; i <= req.nReadLists; ++i)
+        pr[31 + req.nWb + i] =
+            req.listOffsets ? double(req.listOffsets[i]) : 0.0;
+    if (req.nPrivateLists || req.nSnapshotRW || req.nGuardedSlots) {
+        const uint32_t pb = 32 + req.nWb + req.nReadLists;
+        pr[pb] = double(req.lanes - 1);
+        for (uint32_t p = 0; p < req.nPrivateLists; ++p) {
+            pr[pb + 1 + 2 * p] = double(req.privateReadIdx[p]);
+            pr[pb + 2 + 2 * p] = double(req.privateWriteIdx[p]);
+        }
+        const uint32_t sb = pb + 1 + 2 * req.nPrivateLists;
+        for (uint32_t p = 0; p < req.nSnapshotRW; ++p) {
+            pr[sb + 2 * p] = double(req.snapshotRWReadIdx[p]);
+            pr[sb + 2 * p + 1] = double(req.snapshotRWWriteIdx[p]);
+        }
+        const uint32_t gb = sb + 2 * req.nSnapshotRW;
+        for (uint32_t p = 0; p < req.nGuardedSlots; ++p) {
+            pr[gb + 2 * p] = double(req.guardedSlotIdx[p]);
+            pr[gb + 2 * p + 1] = double(req.guardedSlotGlobal[p]);
+        }
+    }
 
+    pr[pr.size() - 1] = req.posStepY;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.paramsB);
     glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(paramBytes),
                  pr.data(), GL_STREAM_DRAW);
@@ -4259,6 +4298,48 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.codeB);
     glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(codeBytes),
                  req.code, GL_STREAM_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.constsB);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(constBytes),
+                 req.nConstants ? static_cast<const void*>(req.constants)
+                                : nullptr,
+                 GL_STREAM_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.listsB);
+    if (req.nListItems && c.listsCacheValid &&
+        c.listsCache.size() == size_t(req.nListItems)) {
+        const double* src = req.listItems;
+        double* cache = c.listsCache.data();
+        const size_t n = size_t(req.nListItems);
+        size_t i = 0, runs = 0;
+        bool full = false;
+        while (i < n) {
+            while (i < n && src[i] == cache[i]) ++i;
+            if (i >= n) break;
+            size_t j = i + 1;
+            while (j < n && src[j] != cache[j]) ++j;
+            if (++runs > 64) { full = true; break; }
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, GLintptr(i * 8),
+                            GLsizeiptr((j - i) * 8), src + i);
+            std::memcpy(cache + i, src + i, (j - i) * 8);
+            i = j;
+        }
+        if (full) {
+            glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(listBytes),
+                         src, GL_STREAM_DRAW);
+            std::memcpy(cache, src, n * 8);
+        }
+    } else {
+        glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(listBytes),
+                     req.nListItems
+                         ? static_cast<const void*>(req.listItems)
+                         : nullptr,
+                     GL_STREAM_DRAW);
+        if (req.nListItems)
+            c.listsCache.assign(req.listItems,
+                                req.listItems + req.nListItems);
+        else
+            c.listsCache.clear();
+        c.listsCacheValid = true;
+    }
 
     // Allocate one chunk, not the whole request. Shrink retained VM buffers
     // when chunking so an earlier large request cannot evade the chunk budget.
@@ -4284,15 +4365,35 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
         return false;
     }
 
+    if (req.nPrivateLists) {
+        const uint64_t privBytes =
+            uint64_t(chunkMax) * req.nPrivateLists *
+            (gpu::kPrivateListCap + 1) * 8;
+        const uint64_t poutBytes =
+            uint64_t(req.nPrivateLists) *
+            (gpu::kPrivateListCap + 1) * 8;
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.privB);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(privBytes), nullptr,
+                     GL_STREAM_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.poutB);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(poutBytes), nullptr,
+                     GL_STREAM_DRAW);
+        if (glGetError() != GL_NO_ERROR) {
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr, "gpu exec: private buffer alloc failed\n");
+            restore();
+            return false;
+        }
+    }
     uint64_t allRecords = 0;
     for (uint32_t base = 0; base < req.lanes;) {
         const uint32_t count = std::min(chunkMax, req.lanes - base);
         const uint32_t groups = (count + 63) / 64;
         const uint64_t cntBytes = uint64_t(count) * 4;
-        const uint64_t loutBytes = uint64_t(count) * stride * 4;
+        const uint64_t loutBytes = uint64_t(count) * stride * 8;
         const uint64_t offsBytes = cntBytes;
-        pr[15] = float(count);
-        pr[27 + req.nWb] = float(base);
+        pr[15] = double(count);
+        pr[27 + req.nWb] = double(base);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.paramsB);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, GLsizeiptr(paramBytes), pr.data());
         glUseProgram(c.cs);
@@ -4302,6 +4403,15 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, c.cntsB);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, c.loutB);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, c.globalsB);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, c.constsB);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, c.listsB);
+        if (req.nPrivateLists) {
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, c.privB);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, c.poutB);
+        } else {
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, c.listsB);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, c.listsB);
+        }
         glDispatchCompute(groups, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT |
                         GL_BUFFER_UPDATE_BARRIER_BIT);
@@ -4322,11 +4432,36 @@ bool SdlRenderer::gpuExecParallel(gpu::ExecRequest& req) {
         req.overflow = !countsOk;
         if (!countsOk && std::getenv("XYO_DEBUG"))
             std::fprintf(stderr, "gpu exec: stroke overflow/guard\n");
+        if (!countsOk && std::getenv("XYO_GPU_DEBUG")) {
+            for (uint32_t li = 0; li < count; ++li) {
+                uint32_t word = c.cntReadback[li];
+                if (word & 0x80000000u) {
+                    std::fprintf(stderr,
+                                 "gpu guard: lane=%u code=%u slot=%u recN=%u\n",
+                                 li, (word >> 24) & 0x7Fu,
+                                 (word >> 16) & 0xFFu, word & 0xFFFFu);
+                    break;
+                }
+            }
+        }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.loutB);
         glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
                            GLsizeiptr(loutBytes),
                            gpuLaneOut_.data() + size_t(base) * stride);
-        if (!countsOk || glGetError() != GL_NO_ERROR) {
+        if (req.nPrivateLists && base + count == req.lanes) {
+            const uint64_t poutBytes =
+                uint64_t(req.nPrivateLists) *
+                (gpu::kPrivateListCap + 1) * 8;
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.poutB);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
+                               GLsizeiptr(poutBytes), req.privateOut);
+        }
+        const GLenum gerr = glGetError();
+        if (!countsOk || gerr != GL_NO_ERROR) {
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr,
+                             "gpu exec: fail countsOk=%d glerr=0x%x\n",
+                             int(countsOk), unsigned(gerr));
             restore();
             return false;
         }
@@ -4590,8 +4725,9 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
     const uint64_t obBytes = uint64_t(obInts) * 4;
     const uint64_t accumBytes = uint64_t(total) * 16;
     const uint64_t paramBytes = uint64_t(gpu::kNativeParamBase + req.nVars) * 4;
-    const uint64_t metaBytes = uint64_t(req.nLists) * 8;
-    const uint64_t leBytes = uint64_t(req.listElems) * 8;
+    const uint64_t metaBytes =
+        std::max<uint64_t>(4, uint64_t(req.listNoneWords) * 4);
+    const uint64_t leBytes = uint64_t(req.listElems) * 4;
     const uint64_t totalAlloc = recBytes + obBytes + paramBytes + metaBytes +
                                 leBytes + uint64_t(std::max(drawLanes, total)) * 4 +
                                 (hasAccum ? accumBytes * 2 : 0);
@@ -4644,6 +4780,8 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
         p.uColsCap = glGetUniformLocation(p.capture, "uCols");
         p.uTotalCap = glGetUniformLocation(p.capture, "uTotal");
         p.uSeedCap = glGetUniformLocation(p.capture, "uSeed");
+        p.uMetaFast = glGetUniformLocation(p.fast, "lmeta");
+        p.uMetaCap = glGetUniformLocation(p.capture, "lmeta");
         auto r = c.nprogs.emplace(np.source, p);
         c.nprogOrder.push_back(np.source);
         return &r.first->second;
@@ -4708,10 +4846,14 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
     if (c.nSceneProg != req.program || c.nScene != req.sceneVersion) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.nMetaB);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                        GLsizeiptr(metaBytes), req.listMeta);
+                        GLsizeiptr(metaBytes),
+                        req.listNoneWords ? static_cast<const void*>(req.listNone)
+                                          : nullptr);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, c.nLeB);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0,
-                        GLsizeiptr(leBytes), req.listData);
+                        GLsizeiptr(leBytes),
+                        req.listElems ? static_cast<const void*>(req.listData)
+                                      : nullptr);
         c.nScene = req.sceneVersion;
         c.nSceneProg = req.program;
     }
@@ -4771,6 +4913,9 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
     if (timing) cpuUpload = tms(tPh, tnow());
 
     glUseProgram(progs->fast);
+    if (np.lists.size() && req.listMeta && progs->uMetaFast >= 0)
+        glUniform2uiv(progs->uMetaFast, GLsizei(np.lists.size()),
+                      reinterpret_cast<const GLuint*>(req.listMeta));
     glUniform1ui(progs->uBaseFast, 0u);
     glUniform1ui(progs->uDispFast, total);
     glUniform1ui(progs->uColsFast, req.cols);
@@ -4783,6 +4928,9 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
                     GL_BUFFER_UPDATE_BARRIER_BIT);
 
     glUseProgram(progs->capture);
+    if (np.lists.size() && req.listMeta && progs->uMetaCap >= 0)
+        glUniform2uiv(progs->uMetaCap, GLsizei(np.lists.size()),
+                      reinterpret_cast<const GLuint*>(req.listMeta));
     glUniform1ui(progs->uBaseCap, total - 1);
     glUniform1ui(progs->uDispCap, 1u);
     glUniform1ui(progs->uColsCap, req.cols);
@@ -4951,6 +5099,46 @@ bool SdlRenderer::gpuExecNative(gpu::NativeRequest& req) {
 // macOS uses FBO strokes but cannot use the GL 4.3 compute/interop upload path.
 // drawPenLayer() will call penSyncCpu() before uploading to SDL.
 bool SdlRenderer::penUploadGpu() { return false; }
+bool SdlRenderer::gpuComputeAllowed() {
+    if (gpuSwState_ == 2) return false;
+    if (gpuSwState_ == 1) return true;
+    if (!glPen_ || !glPen_->ctx) return true;   // 初回 init 時に判定
+    if (SDL_GL_MakeCurrent(window_, glPen_->ctx) != 0) return true;
+    if (const char* gr = reinterpret_cast<const char*>(
+            glGetString(GL_RENDERER))) {
+        std::string rn = gr;
+        for (char& ch : rn)
+            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        const bool software =
+            rn.find("llvmpipe") != std::string::npos ||
+            rn.find("softpipe") != std::string::npos ||
+            rn.find("swrast") != std::string::npos ||
+            rn.find("swiftshader") != std::string::npos ||
+            rn.find("software") != std::string::npos ||
+            rn.find("basic render") != std::string::npos;
+        auto envOn = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e && e[0] && e[0] != '0';
+        };
+        const bool force = envOn("XYO_GPU_SOFTWARE") ||
+                           envOn("XYO_GPU_FORCE") || envOn("XYO_TEST_GPU");
+        if (software && !force) {
+            gpuSwState_ = 2;
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr,
+                             "gpu exec: software OpenGL (%s); CPU fallback "
+                             "(set XYO_GPU_SOFTWARE=1 to force)\n",
+                             gr);
+        } else {
+            gpuSwState_ = 1;
+        }
+    } else {
+        gpuSwState_ = 1;
+    }
+    if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+    return gpuSwState_ != 2;
+}
+
 bool SdlRenderer::initGlCompute() { return false; }
 bool SdlRenderer::gpuExecParallel(gpu::ExecRequest&) { return false; }
 bool SdlRenderer::gpuExecNative(gpu::NativeRequest&) { return false; }
@@ -4984,6 +5172,46 @@ void SdlRenderer::penFlushGpu() {}
 void SdlRenderer::penSyncCpu(bool) {}
 void SdlRenderer::penStrokeGpu(const float[4], float, float, float,
                                float, float, float) {}
+bool SdlRenderer::gpuComputeAllowed() {
+    if (gpuSwState_ == 2) return false;
+    if (gpuSwState_ == 1) return true;
+    if (!glPen_ || !glPen_->ctx) return true;   // 初回 init 時に判定
+    if (SDL_GL_MakeCurrent(window_, glPen_->ctx) != 0) return true;
+    if (const char* gr = reinterpret_cast<const char*>(
+            glGetString(GL_RENDERER))) {
+        std::string rn = gr;
+        for (char& ch : rn)
+            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        const bool software =
+            rn.find("llvmpipe") != std::string::npos ||
+            rn.find("softpipe") != std::string::npos ||
+            rn.find("swrast") != std::string::npos ||
+            rn.find("swiftshader") != std::string::npos ||
+            rn.find("software") != std::string::npos ||
+            rn.find("basic render") != std::string::npos;
+        auto envOn = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e && e[0] && e[0] != '0';
+        };
+        const bool force = envOn("XYO_GPU_SOFTWARE") ||
+                           envOn("XYO_GPU_FORCE") || envOn("XYO_TEST_GPU");
+        if (software && !force) {
+            gpuSwState_ = 2;
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr,
+                             "gpu exec: software OpenGL (%s); CPU fallback "
+                             "(set XYO_GPU_SOFTWARE=1 to force)\n",
+                             gr);
+        } else {
+            gpuSwState_ = 1;
+        }
+    } else {
+        gpuSwState_ = 1;
+    }
+    if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
+    return gpuSwState_ != 2;
+}
+
 bool SdlRenderer::initGlCompute() { return false; }
 bool SdlRenderer::penUploadGpu() { return false; }
 

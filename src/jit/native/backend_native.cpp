@@ -1,0 +1,224 @@
+// xyo-cpp: LLVM 非依存の x86-64 JIT バックエンド。
+// xyo dialect（自前 SSA IR）を native::lowerNative で直接機械語化する。
+// LLVM 経路には一切触れず、環境変数 XYO_JIT_BACKEND=native でのみ選択。
+#include "../backend.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "../../engine/runtime.hpp"
+#include "../../engine/thread.hpp"
+#include "../../model/blocks.hpp"
+#include "../../model/target.hpp"
+#include "../../mlir/frontend.hpp"
+#include "../../mlir/ir.hpp"
+#include "../../mlir/scratch_build.hpp"
+#include "../../core/gc.hpp"
+#include "../../core/value.hpp"
+#include "../jit.hpp"
+#include "../aot_emit.hpp"  // JitPinned
+#include "exec_mem.hpp"
+#include "lower_native.hpp"
+#include "aot_native.hpp"
+
+namespace xyo {
+namespace {
+
+class NativeBackend final : public JitBackend {
+public:
+    NativeBackend() {
+        // コンパイルで pin した文字列リテラルを GC から守る（LLVM
+        // バックエンドと同じ契約）。
+        Gc::get().addRootProvider(this, [this](Gc& g) {
+            for (SStr* s : pinned.strings) g.markPtr(s);
+        });
+    }
+    ~NativeBackend() override { Gc::get().removeRootProvider(this); }
+
+    bool ok() const override { return true; }
+
+    std::unique_ptr<CompiledScript> compile(
+        Thread& thread, Runtime& runtime, const Block* top, uint64_t serial,
+        const ir::ScratchCompilationUnit&) override {
+        if (!thread.target || !top) return {};
+        Blocks* blocks = thread.blockContainer;
+        if (!blocks) return {};
+        // ブロック数カウント実行は既存 LLVM codegen が専用カウンタを
+        // emit するため扱わない。
+        if (runtime.blockCountEnabled) return {};
+        if (const char* guard = std::getenv("XYO_RT_GUARD_NATIVE_VAR_SLOTS");
+            guard && guard[0] == '1')
+            return {};
+
+        const std::string& topId = thread.topBlock;
+        const std::string entryName = "xyo_native_" + std::to_string(serial);
+
+        mlir::Module m;
+        m.singleSpawn = top->opcode == "event_whenflagclicked";
+        mlir::computeIntEligibilityForBackend(runtime, thread.target, blocks, m);
+        // coroMode=true だと builder が循環呼出しに rec 属性を付ける。
+        // この backend はコルーチン化できないため rec 付き呼出しは
+        // lowering が unsupported として落とし、スクリプト全体が
+        // interpreter parity を保つ fiber/interp 経路へフォールバック
+        // する（非 warp 再帰は Scratch セマンティクス上 yield する必要
+        // があり、直接ネイティブ呼出しでは再現できない）。coro 以外の
+        // IR 形状には coroMode が影響しない（rec 付与のみ）。
+        mlir::BuildOptions buildOpts;
+        buildOpts.coroMode = true;
+        buildOpts.target = thread.target;
+        const mlir::StringPinner pin = [&](const xyo::Value& lit) -> uint64_t {
+            if (lit.isString()) {
+                SStr* s = lit.asStrPtr();
+                if (s) {
+                    pinned.strings.push_back(s);
+                    return lit.bits;
+                }
+            }
+            return lit.bits;
+        };
+        // 手続き（xyo.call）は未対応。procNames は渡すが、呼出しを含む
+        // IR は lowering が unsupported op として失敗させる。
+        std::map<std::string, std::string> procNames;
+        const mlir::BuildOutcome built = mlir::buildScriptFromBlocks(
+            m, *blocks, topId, entryName, pin, &procNames, &buildOpts);
+        if (!built.ok) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native] build-fail %s: %s\n",
+                             topId.c_str(), built.reason.c_str());
+            return {};
+        }
+        mlir::computeNumericTypesForBackend(runtime, thread.target, blocks,
+                                            m);
+        std::vector<mlir::Diagnostic> errors;
+        if (!mlir::verify(m, &errors)) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1') {
+                std::fprintf(stderr, "[native] verify-fail %s: %s\n",
+                             topId.c_str(),
+                             errors.empty() ? "?" : errors.front().message.c_str());
+                if (const char* dump = std::getenv("XYO_NATIVE_DUMP");
+                    dump && dump[0] == '1')
+                    std::fprintf(stderr, "%s\n", m.print().c_str());
+            }
+            return {};
+        }
+        mlir::PassStats stats;
+        // 小さな純粋手続き（sha256 の ROTR/SHR/AND 系）を呼出し側へ
+        // inline してから標準 pipeline を回す。xyo.call は
+        // promoteNumericLoopVars の適格条件（promotableLeaf）を壊すため、
+        // 手続き呼出しを含むホットループは昇格されない。先に inline で
+        // 手続き境界を消せば昇格が効き、両方の最適化が活きる。
+        // inline+昇格を統合しても sha256 は改善しなかった（27-28ms 横ばい。
+        // lowering の mem traffic 削減だけでは regalloc 不在の差を埋められ
+        // ない）。部分 inline（デフォルト上限）は悪化させるため既定 OFF。
+        // XYO_NATIVE_INLINE=1 で有効化できる（上限は XYO_MLIR_INLINE_MAX /
+        // XYO_MLIR_INLINE_FMAX）。
+        static const bool inlineOn = [] {
+            const char* e = std::getenv("XYO_NATIVE_INLINE");
+            return e && e[0] == '1';
+        }();
+        if (inlineOn) mlir::inlineSmallProcedures(m);
+        mlir::runStandardPipeline(m, &stats);
+        if (!mlir::verify(m, &errors)) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native] verify2-fail %s: %s\n",
+                             topId.c_str(),
+                             errors.empty() ? "?" : errors.front().message.c_str());
+            if (const char* dbg = std::getenv("XYO_NATIVE_DUMP_FAIL");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "%s\n", m.print().c_str());
+            return {};
+        }
+        if (const char* dump = std::getenv("XYO_NATIVE_DUMP");
+            dump && dump[0] == '1')
+            std::fprintf(stderr, "%s\n", m.print().c_str());
+        for (SStr* s : m.pinnedStrings) pinned.strings.push_back(s);
+
+        // 生成コード用の実行メモリ。スクリプトキャッシュはエンジン寿命
+        // まで生きるので、このバックエンドが append-only で保持する。
+        auto mem = std::make_unique<native::ExecMem>();
+        native::NativeLowered lowered = native::lowerNative(m, entryName, *mem);
+        if (!lowered.ok || !lowered.entry) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native] fallback %s: %s\n",
+                             topId.c_str(), lowered.error.c_str());
+            return {};
+        }
+        mem->finalize();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            mems_.push_back(std::move(mem));
+        }
+
+        auto cs = std::make_unique<CompiledScript>();
+        cs->entry = reinterpret_cast<ScriptFn>(lowered.entry);
+        cs->mayYield = lowered.mayYield;
+        // この lowering が生成する yield は全て協調的（warp budget 検査
+        // または xyo_yield — どちらも fiber 不在では安全に no-op）。
+        // 意味論 yield（非 warp ループの毎反復 yield・wait 等）を含む
+        // スクリプトは fiber 上で実際に切り替える必要がある — Mega の
+        // fiberless 同期バッチへは参加させない。
+        cs->cooperativeOnly = !lowered.voluntaryYield;
+        cs->mainThread = false;
+        cs->shortSync = false;
+        cs->lazy = false;
+        cs->mlirFrontend = true;
+        if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+            dbg && dbg[0] == '1')
+            std::fprintf(stderr, "[native] compiled %s (mayYield=%d)\n",
+                         topId.c_str(), int(cs->mayYield));
+        if (const char* ad = std::getenv("XYO_NATIVE_ADDRS");
+            ad && ad[0] == '1')
+            std::fprintf(stderr, "[native-addr] %s %p\n", topId.c_str(),
+                         (void*)lowered.entry);
+        return cs;
+    }
+
+    bool addObjectFile(const void* object, size_t size) override {
+        // XYONAT01 オブジェクトをパースして ExecMem へロードし、
+        // relocation を適用する。loadAot は 1 度だけ呼ぶ。
+        auto obj = std::make_unique<native::NativeAotObject>();
+        if (!obj->load(object, size)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        aotObjects_.push_back(std::move(obj));
+        return true;
+    }
+    void* lookupSymbol(const std::string& name) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // AOT オブジェクトは高々 1 つ。シンボルはその中で一意。
+        for (const auto& o : aotObjects_)
+            if (void* p = o->lookup(name)) return p;
+        return nullptr;
+    }
+
+private:
+    JitPinned pinned;
+    // 生成コードの実行メモリ（エンジン寿命まで保持、解放しない）。
+    std::vector<std::unique_ptr<native::ExecMem>> mems_;
+    // ロード済み AOT オブジェクト（XYONAT01）。lookupSymbol の解決先。
+    std::vector<std::unique_ptr<native::NativeAotObject>> aotObjects_;
+    std::mutex mutex_;
+};
+
+} // namespace
+
+std::unique_ptr<JitBackend> createNativeBackend() {
+    return std::make_unique<NativeBackend>();
+}
+
+#ifdef XYO_JIT_BACKEND_NATIVE
+// LLVM 非依存ビルド構成（CMake の XYO_JIT_BACKEND=native）では
+// LLVM バックエンドが存在しないため、createJitBackend は常に
+// native を返す（XYO_JIT_BACKEND 環境変数は不要）。
+std::unique_ptr<JitBackend> createJitBackend() {
+    return createNativeBackend();
+}
+#endif
+
+} // namespace xyo

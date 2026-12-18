@@ -1,0 +1,110 @@
+---
+import ScratchBlock from './ScratchBlock.astro';
+import { blockPath, type BlockKind } from './scratchGeometry';
+
+// Extruded model: a stack of slice outlines between the front and back faces,
+// all built from the same block path. No mesh download or WebGL dependency.
+interface Props {
+  kind?: BlockKind;
+  label?: string;
+  slices?: number;
+}
+const { kind = 'stack', label = '', slices = 8 } = Astro.props;
+const count = Math.max(2, Math.min(24, Math.round(slices)));
+// Slices sit at Z -2..16 inside .b3d-body: the extrusion depth behind the
+// flat front face, which itself stays in the layout plane.
+const steps = Array.from({ length: count }, (_, i) => i * 2 - 2);
+const initialWidth = 170;
+const initialHeight = 54;
+---
+<scratch-block-3d class="b3d" aria-hidden="true" data-kind={kind} data-depth="18">
+  <div class="b3d-face b3d-face--front"><ScratchBlock kind={kind} label={label} /></div>
+  <div class="b3d-shadow"></div>
+  <div class="b3d-float"><div class="b3d-tilt"><div class="b3d-pose"><div class="b3d-body">
+    {steps.map(offset => <svg class="b3d-slice" style={`transform: translateZ(${offset}px)`} viewBox={`0 0 ${initialWidth} ${initialHeight}`} preserveAspectRatio="none" focusable="false"><path d={blockPath(kind, initialWidth, initialHeight)} /></svg>)}
+    <div class="b3d-face b3d-face--back"><ScratchBlock kind={kind} label={label} /></div>
+  </div></div></div></div>
+</scratch-block-3d>
+
+<script>
+  import { blockPath, type BlockKind } from './scratchGeometry';
+
+  // Re-draw every slice when the front face is measured, so extrusion
+  // follows real typography instead of a fixed viewBox.
+  class ScratchBlock3d extends HTMLElement {
+    private observer?: ResizeObserver;
+    private active = false;
+    connectedCallback() {
+      if (this.active) return;
+      this.active = true;
+      const front = this.querySelector<HTMLElement>('.b3d-face--front .sb');
+      if (!front) return;
+      const draw = () => {
+        if (!this.active) return;
+        const { width, height } = front.getBoundingClientRect();
+        if (width <= 0 || height <= 0) return;
+        const kind = this.dataset.kind as BlockKind;
+        const d = blockPath(kind, width, height);
+        const box = `0 0 ${width} ${height}`;
+        this.querySelectorAll('svg.b3d-slice').forEach(svg => {
+          svg.setAttribute('viewBox', box);
+          svg.querySelector('path')?.setAttribute('d', d);
+        });
+        this.dataset.ready = 'true';
+      };
+      draw();
+      if (typeof ResizeObserver === 'function') {
+        this.observer = new ResizeObserver(draw);
+        this.observer.observe(front);
+      }
+      document.fonts?.ready.then(draw);
+    }
+    disconnectedCallback() {
+      this.active = false;
+      this.observer?.disconnect();
+      this.observer = undefined;
+    }
+  }
+  if (!customElements.get('scratch-block-3d')) customElements.define('scratch-block-3d', ScratchBlock3d);
+</script>
+
+<style is:global>
+  /* A model built from real CSS planes. The runtime cube uses the same scheme. */
+  .b3d {
+    --b3d-depth: 18px;
+    --b3d-line: var(--sl-color-gray-3);
+    display: block;
+    position: relative;
+    overflow: visible;
+    perspective: 700px;
+    pointer-events: none;
+    user-select: none;
+  }
+  /* The front face lives in the layout plane, so its on-screen position is
+     identical to the original flat block no matter how the body tilts. */
+  .b3d-face--front { position: absolute; inset: 0; display: grid; place-items: center; }
+  .b3d-float, .b3d-tilt, .b3d-pose, .b3d-body { position: relative; transform-style: preserve-3d; }
+  .b3d-float, .b3d-tilt { position: absolute; inset: 0; }
+  .b3d-pose { height: 100%; transform: rotateX(-14deg) rotateY(-24deg); }
+  .b3d-tilt { transform: rotateX(var(--pointer-x, 0deg)) rotateY(var(--pointer-y, 0deg)); transition: transform .45s cubic-bezier(.22, 1, .36, 1); }
+  .b3d-body { position: absolute; inset: 0; display: grid; place-items: center; }
+  .b3d-face--back { position: absolute; inset: 0; display: grid; place-items: center; }
+  .b3d-face--back .sb { transform: translateZ(calc(var(--b3d-depth) * -1)) rotateY(180deg); backface-visibility: hidden; }
+  /* Slice outlines form the extrusion wall; per-slice translateZ is inline. */
+  .b3d-slice { position: absolute; inset: 0; overflow: visible; }
+  .b3d-slice path { fill: none; stroke: var(--b3d-line); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; opacity: .8; }
+  .b3d-shadow {
+    position: absolute;
+    left: 10%;
+    right: 10%;
+    bottom: -18%;
+    height: 22%;
+    background: radial-gradient(ellipse, currentColor, transparent 70%);
+    opacity: .12;
+    transform: scale(.9);
+  }
+  /* The 3D model only exists once the front face has been measured. */
+  .b3d:not([data-ready]) :is(.b3d-slice, .b3d-face--back, .b3d-shadow) { visibility: hidden; }
+  .b3d:not([data-ready]) .b3d-pose { transform: none; }
+  @media print { .b3d { perspective: none; } .b3d-slice, .b3d-shadow, .b3d-face--back { display: none; } .b3d-pose, .b3d-tilt { transform: none !important; } }
+</style>

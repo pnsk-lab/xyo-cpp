@@ -40,8 +40,8 @@ uniform sampler2D uSkin;
 uniform vec2 uSize;
 // color, fisheye, whirl, pixelate (converted Scratch values)
 uniform vec4 uA;
-// mosaic, brightness
-uniform vec2 uB;
+// mosaic, brightness, ghost alpha
+uniform vec3 uB;
 
 vec3 rgbToHsv(vec3 rgb) {
     float t1x, t1y, t1z, w;
@@ -98,6 +98,8 @@ void main() {
         c.rgb = hsvToRgb(hsv);
     }
     if (uB.y != 0.0) c.rgb = clamp(c.rgb + uB.y, 0.0, 1.0);
+    c.a *= uB.z;
+    c = floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     outColor = c;
 }
 )GLSL";
@@ -244,12 +246,20 @@ bool GlEffects::apply(SDL_Renderer* renderer, SDL_Texture* source,
     const bool wasDepth = glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
     const bool wasCull = glIsEnabled(GL_CULL_FACE) == GL_TRUE;
 
+    const double fisheyeRaw = effects.get("fisheye");
+    const bool spatialFx =
+        std::clamp(std::round((std::abs(effects.get("mosaic")) + 10.0) / 10.0),
+                   1.0, 512.0) > 1.0 ||
+        std::abs(effects.get("pixelate")) / 10.0 > 0.001 ||
+        effects.get("whirl") != 0.0 ||
+        std::max(0.0, (fisheyeRaw + 100.0) / 100.0) != 1.0;
+    const GLint filter = spatialFx ? GL_LINEAR : GL_NEAREST;
     glBindTexture(GL_TEXTURE_2D, input);
     GLint oldMin = 0, oldMag = 0;
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldMin);
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &oldMag);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -286,7 +296,8 @@ bool GlEffects::apply(SDL_Renderer* renderer, SDL_Texture* source,
         glUniform1i(uSource_, 0);
         glUniform2f(uSize_, float(width), float(height));
         glUniform4f(uFxA_, color, fisheye, whirl, pixelate);
-        glUniform2f(uFxB_, mosaic, brightness);
+        glUniform3f(uFxB_, mosaic, brightness,
+                    float(1.0 - std::clamp(get("ghost"), 0.0, 100.0) / 100.0));
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 

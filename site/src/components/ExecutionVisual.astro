@@ -2,6 +2,7 @@
 import RuntimeCube from './RuntimeCube.astro';
 import IRStream from './IRStream.astro';
 import ScratchBlock from './ScratchBlock.astro';
+import ScratchBlock3D from './ScratchBlock3D.astro';
 const base = import.meta.env.BASE_URL;
 ---
 <section class="execution-section" aria-labelledby="execution-title">
@@ -27,7 +28,7 @@ const base = import.meta.env.BASE_URL;
         <g class="flow-node"><rect x="766" y="19" width="160" height="44" rx="6"/><rect x="766" y="93" width="160" height="44" rx="6"/><rect x="766" y="167" width="160" height="44" rx="6"/></g>
         <g class="flow-label" text-anchor="middle"><text x="846" y="46">Interpreter</text><text x="846" y="120">LLVM JIT</text><text x="846" y="194">AOT</text></g>
       </svg>
-      <div class="flow-project" aria-hidden="true"><ScratchBlock label=".sb3 / .sb2" /></div>
+      <div class="flow-project" aria-hidden="true"><ScratchBlock3D label=".sb3 / .sb2" /></div>
       <RuntimeCube />
     </div>
     <div class="mobile-execution" aria-label="SB3 and SB2 projects run in xyo through the interpreter, LLVM JIT, or AOT">
@@ -48,8 +49,9 @@ const base = import.meta.env.BASE_URL;
   .execution-figure { padding-block: 1rem 2rem; }
   .execution-visual { width: 100%; max-width: 62.5rem; margin-inline: auto !important; }
   .execution-visual svg { margin-inline: auto; }
-  .flow-project { position: absolute; left: 16.5%; top: 50%; width: 17%; transform: translate(-50%, -50%); }
+  .flow-project { position: absolute; left: 16.5%; top: 50%; width: 17%; height: 90px; transform: translate(-50%, -50%); }
   .flow-project :global(.sb) { width: 100%; min-height: 3.375rem; justify-content: center; }
+  .flow-project :global(.b3d) { position: absolute; inset: 0; }
   .mobile-execution .mobile-project { padding: 0; border: 0; border-radius: 0; background: none; }
   @media (max-width: 700px) {
     .execution-section { margin: 3rem 1rem 0 !important; border-radius: 1rem; }

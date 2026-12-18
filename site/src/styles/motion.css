@@ -65,6 +65,12 @@ home-motion { display: none; }
 .cube-body { animation: cube-turn 9s ease-in-out infinite paused; }
 .cube-floor { animation: cube-shadow 6s ease-in-out infinite paused; }
 
+/* The extruded Scratch block shares the cube's hover, with its own slow turn. */
+@keyframes b3d-turn { 0%, 100% { transform: rotateX(-14deg) rotateY(-24deg); } 50% { transform: rotateX(-9deg) rotateY(-33deg); } }
+.b3d-float { animation: cube-hover 6s ease-in-out infinite paused; animation-delay: -2s; }
+.b3d-pose { animation: b3d-turn 11s ease-in-out infinite paused; }
+.b3d-shadow { animation: cube-shadow 6s ease-in-out infinite paused; animation-delay: -2s; }
+
 /* Paths use normalized lengths: pulses travel from the project into the runtime,
    then along the outgoing choices. This is a conceptual flow, not live telemetry. */
 .flow-beams { opacity: 0; color: var(--sl-color-gray-3); }
@@ -74,9 +80,9 @@ home-motion { display: none; }
 .flow-beams .beam-bottom { animation-delay: 1.7s; }
 @keyframes execution-pulse { 0% { stroke-dashoffset: .12; opacity: 0; } 8% { opacity: .7; } 50% { stroke-dashoffset: -1; opacity: .7; } 60%, 100% { stroke-dashoffset: -1; opacity: 0; } }
 html[data-home-motion='running'] .execution-section.motion-in-view .flow-beams { opacity: 1; }
-html[data-home-motion='running'] .execution-section.motion-in-view :is(.cube-float, .cube-body, .cube-floor, .flow-beams path) { animation-play-state: running; }
-html[data-home-hidden] .doc-home :is(.cube-float, .cube-body, .cube-floor, .flow-beams path) { animation-play-state: paused !important; }
-html[data-home-motion='paused'] .cube-tilt { transition: none; }
+html[data-home-motion='running'] .execution-section.motion-in-view :is(.cube-float, .cube-body, .cube-floor, .b3d-float, .b3d-pose, .b3d-shadow, .flow-beams path) { animation-play-state: running; }
+html[data-home-hidden] .doc-home :is(.cube-float, .cube-body, .cube-floor, .b3d-float, .b3d-pose, .b3d-shadow, .flow-beams path) { animation-play-state: paused !important; }
+html[data-home-motion='paused'] :is(.cube-tilt, .b3d-tilt) { transition: none; }
 html[data-home-motion='paused'] .motion-reveal { opacity: 1; transform: none; transition: none; }
 
 @media (max-width: 64rem) { .runtime-cube { --cube-size: 72px; --cube-half: 36px; width: 140px; height: 140px; } .cube-wordmark { font-size: 26px; } }
@@ -92,8 +98,8 @@ html[data-home-motion='paused'] .motion-reveal { opacity: 1; transform: none; tr
   .mobile-runtime .cube-top-grid { width: 16px; height: 16px; background-size: 4px 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .doc-home :is(.cube-float, .cube-body, .cube-floor, .flow-beams path, .hero-title-line, .hero-description, .home-actions, .hero-footnote, .release-link) { animation: none !important; }
-  .doc-home .cube-tilt { transform: none; transition: none; }
+  .doc-home :is(.cube-float, .cube-body, .cube-floor, .b3d-float, .b3d-pose, .b3d-shadow, .flow-beams path, .hero-title-line, .hero-description, .home-actions, .hero-footnote, .release-link) { animation: none !important; }
+  .doc-home :is(.cube-tilt, .b3d-tilt) { transform: none; transition: none; }
   .motion-reveal { opacity: 1 !important; transform: none !important; transition: none !important; }
   .flow-beams { display: none; }
 }

@@ -554,6 +554,11 @@ struct Lowerer {
     /// i64 bits → f64 の inline toNum fast/slow（numberShadow 末尾と
     /// numCache 初期化で共用。挿入位置に fast/slow/join を生成する）。
     LValue* emitToNumInline(LValue* bits);
+    /// letterof(idx, str) == <1 文字定数> の inline fast path。
+    /// flat 文字列かつ範囲内なら char16 を直接比較し、端ケースは
+    /// xyo_letter_eq(_i) helper へ落とす。idxIsI32 で index 表現を切替。
+    llvm::Value* emitLetterEqFast(LValue* idxRaw, LValue* strBits,
+                                  int32_t ch, bool idxIsI32);
     /// 値 bits が「数値化キャッシュを持つ SStr」なら inline で数値を
     /// 読む（legacy と同形: タグ==0x7FF9 → numState(acquire)!=0 →
     /// state==2 ? 0 : numCache）。strBits は SStr* を指す生ビット。
@@ -1913,20 +1918,23 @@ void Lowerer::emitParForTry(Op& op) {
     // "id\x1fname\x1e..." を分解する。
     std::vector<std::pair<std::string, std::string>> lists;
     {
+        // "id\x1fname\x1eid\x1fname..." — 区切りは id/name 間も
+        // ペア間も同じ \x1e。トークンにばらして 2 個ずつ (id, name)
+        // として読む（native lowering と同じ解釈）。
         std::string raw(op.attrStr("lists"));
+        std::vector<std::string> tokens;
         size_t pos = 0;
         while (pos <= raw.size()) {
             const size_t sep = raw.find('\x1e', pos);
-            const std::string part = raw.substr(
+            std::string tok = raw.substr(
                 pos, sep == std::string::npos ? std::string::npos
                                               : sep - pos);
-            if (part.empty()) break;
-            const size_t mid = part.find('\x1e');
-            if (mid == std::string::npos) break;
-            lists.emplace_back(part.substr(0, mid), part.substr(mid + 1));
+            if (!tok.empty()) tokens.push_back(std::move(tok));
             if (sep == std::string::npos) break;
             pos = sep + 1;
         }
+        for (size_t t = 0; t + 1 < tokens.size(); t += 2)
+            lists.emplace_back(tokens[t], tokens[t + 1]);
     }
     const uint32_t k = uint32_t(lists.size());
     llvm::AllocaInst* listsArr = entryAlloca(ptr(), "pf.lists", k);
@@ -2430,8 +2438,18 @@ bool Lowerer::emitCoroBlockingDirect(std::string_view sym, Op& op) {
         return true;
     }
     if (sym == "xyo_snd_playwait") {
-        callVoid("xyo_snd_playbegin", {ptr(), i64()}, {ctx, arg(0)});
+        LValue* waiting =
+            b.CreateCall(callee("xyo_snd_playbegin", {ptr(), i64()}, i32()),
+                         {ctx, arg(0)});
+        BasicBlock* yieldBB = BasicBlock::Create(lc, "snd.yield", fn);
+        BasicBlock* cont = BasicBlock::Create(lc, "snd.cont", fn);
+        b.CreateCondBr(
+            b.CreateICmpNE(waiting, llvm::ConstantInt::get(i32(), 0)),
+            yieldBB, cont);
+        b.SetInsertPoint(yieldBB);
         emitCoroYield();
+        b.CreateBr(cont);
+        b.SetInsertPoint(cont);
         return true;
     }
     // sound の effect/volume: legacy は *_begin の戻り値が非 0 のときだけ
@@ -3679,6 +3697,85 @@ void Lowerer::emitCompat(Op& op, bool asValue) {
     if (asValue) vals[k0] = r;
 }
 
+llvm::Value* Lowerer::emitLetterEqFast(LValue* idxRaw, LValue* strBits,
+                                       int32_t ch, bool idxIsI32) {
+    // letterof(idx, str) == <ch>。flat 文字列 + 範囲内なら char16 を
+    // 直接比較（helper 呼出しを省く）。端ケースは helper へ落とす。
+    auto ci = [&](uint64_t v) {
+        return llvm::ConstantInt::get(i64(), static_cast<int64_t>(v));
+    };
+    BasicBlock* slowBB = BasicBlock::Create(lc, "leq.slow", fn);
+    BasicBlock* joinBB = BasicBlock::Create(lc, "leq.join", fn);
+    // i0 = 0-based index（i64）。i32 版は sext-1、value 版は toNumber 連鎖。
+    LValue* i0;
+    if (idxIsI32) {
+        i0 = b.CreateSub(b.CreateSExt(idxRaw, i64()), ci(1));
+    } else {
+        LValue* raw = b.CreateBitCast(idxRaw, f64());
+        LValue* lf = b.CreateSelect(
+            b.CreateFCmpUNO(raw, raw),
+            llvm::ConstantFP::get(f64(), 0.0), raw);
+        LValue* lo = llvm::ConstantFP::get(f64(), -1e18);
+        LValue* hi2 = llvm::ConstantFP::get(f64(), 1e18);
+        LValue* lc2 = b.CreateSelect(
+            b.CreateFCmpOLT(lf, lo), lo,
+            b.CreateSelect(b.CreateFCmpOGT(lf, hi2), hi2, lf));
+        i0 = b.CreateSub(b.CreateFPToSI(lc2, i64()), ci(1));
+    }
+    // isStr(strBits): (>>48)==0x7FF9（kEmptyStr は 0x7FF8 系で除外）
+    LValue* shi = b.CreateLShr(strBits, ci(48));
+    LValue* isStr = b.CreateICmpEQ(shi, ci(0x7FF9));
+    BasicBlock* spBB = BasicBlock::Create(lc, "leq.sp", fn);
+    b.CreateCondBr(isStr, spBB, slowBB);
+    b.SetInsertPoint(spBB);
+    LValue* sp = b.CreateIntToPtr(
+        b.CreateAnd(strBits, ci(val::kPtrMask)), ptr());
+    // composite（cons/append/latin1）は inline body を持たない
+    auto* flagsLoad = llvm::cast<llvm::LoadInst>(b.CreateLoad(
+        i32(), b.CreateConstGEP1_32(
+            i8(), sp, uint32_t(offsetof(SStr, flags)))));
+    flagsLoad->setAtomic(llvm::AtomicOrdering::Monotonic);
+    LValue* compMask = llvm::ConstantInt::get(
+        i32(), SStr::kConsFlag | SStr::kAppendFlag | SStr::kLatin1Flag);
+    LValue* isComp = b.CreateICmpNE(
+        b.CreateAnd(flagsLoad, compMask), llvm::ConstantInt::get(i32(), 0));
+    BasicBlock* bndBB = BasicBlock::Create(lc, "leq.bnd", fn);
+    b.CreateCondBr(isComp, slowBB, bndBB);
+    b.SetInsertPoint(bndBB);
+    LValue* len = b.CreateZExt(b.CreateLoad(
+        i32(), b.CreateConstGEP1_32(
+            i8(), sp, uint32_t(offsetof(SStr, len)))), i64());
+    LValue* inb = b.CreateICmpULT(i0, len);
+    BasicBlock* chrBB = BasicBlock::Create(lc, "leq.chr", fn);
+    b.CreateCondBr(inb, chrBB, slowBB);
+    b.SetInsertPoint(chrBB);
+    // char16 at sp + sizeof(SStr) + i0*2（flat の inline body）
+    LValue* off = b.CreateAdd(ci(sizeof(SStr)), b.CreateShl(i0, ci(1)));
+    LValue* cp16 = b.CreateZExt(b.CreateLoad(
+        b.getInt16Ty(), b.CreateGEP(i8(), sp, off)), i64());
+    LValue* eq = b.CreateICmpEQ(cp16, ci(static_cast<uint64_t>(
+        static_cast<uint16_t>(ch))));
+    b.CreateBr(joinBB);
+    b.SetInsertPoint(slowBB);
+    LValue* hr;
+    if (idxIsI32) {
+        hr = b.CreateCall(
+            callee("xyo_letter_eq_i", {i32(), i64(), i32()}, i32()),
+            {idxRaw, strBits, llvm::ConstantInt::get(i32(), ch)});
+    } else {
+        hr = b.CreateCall(
+            callee("xyo_letter_eq", {i64(), i64(), i32()}, i32()),
+            {idxRaw, strBits, llvm::ConstantInt::get(i32(), ch)});
+    }
+    LValue* hres = b.CreateICmpNE(hr, llvm::ConstantInt::get(i32(), 0));
+    b.CreateBr(joinBB);
+    b.SetInsertPoint(joinBB);
+    llvm::PHINode* phi = b.CreatePHI(i1(), 2);
+    phi->addIncoming(eq, chrBB);
+    phi->addIncoming(hres, slowBB);
+    return phi;
+}
+
 void Lowerer::emitOp(Op& op) {
     const std::string& n = op.name;
     // 変数値を書き得る op は varMemo の epoch を進めて全域を無効化する
@@ -4101,19 +4198,11 @@ void Lowerer::emitOp(Op& op) {
                                  idx0.op->resultTypes.size())
                                     ? idx0.op->resultTypes[idx0.index]
                                     : idx0.type;
-                LValue* r = nullptr;
-                if (it == Type::i32()) {
-                    r = b.CreateCall(
-                        callee("xyo_letter_eq_i", {i32(), i64(), i32()}, i32()),
-                        {value(idx0), value(a0.op->operands[1]),
-                         llvm::ConstantInt::get(i32(), ch)});
-                } else {
-                    r = b.CreateCall(
-                        callee("xyo_letter_eq", {i64(), i64(), i32()}, i32()),
-                        {value(idx0), value(a0.op->operands[1]),
-                         llvm::ConstantInt::get(i32(), ch)});
-                }
-                vals[k0] = b.CreateICmpNE(r, llvm::ConstantInt::get(i32(), 0));
+                // flat 文字列 + 範囲内なら char16 を直接比較する inline
+                // fast path。端ケースは xyo_letter_eq(_i) helper へ落ちる。
+                vals[k0] = emitLetterEqFast(
+                    value(idx0), value(a0.op->operands[1]), ch,
+                    it == Type::i32());
                 return;
             }
         }
@@ -4831,6 +4920,157 @@ void Lowerer::emitOp(Op& op) {
                     {value(op.operands[0]), value(rhs)});
                 return;
             }
+        }
+        if (n == "xyo.letterof") {
+            // ASCII fast path（legacy emitLetterOf と同形）:
+            //   num index && flat str && 1<=idx<=len && unit<0x80
+            //   → g_asciiCache を直接返す。helper 呼出しを省く。
+            // 端ケース（非数値 index・cons/append/latin1・範囲外・非 ASCII）
+            // は全て xyo_letterof helper へ落とすので意味論は不変。
+            LValue* lb = value(op.operands[0]);
+            LValue* sb = value(op.operands[1]);
+            auto ci = [&](uint64_t v) {
+                return llvm::ConstantInt::get(i64(), static_cast<int64_t>(v));
+            };
+            BasicBlock* slowBB = BasicBlock::Create(lc, "lof.slow", fn);
+            BasicBlock* joinBB = BasicBlock::Create(lc, "lof.join", fn);
+            // isNum(lb): ((lb>>48)&0xFFF8)!=0x7FF8 || lb==kNan
+            {
+                LValue* hi = b.CreateLShr(lb, ci(48));
+                LValue* masked = b.CreateAnd(hi, ci(0xFFF8));
+                LValue* notTag = b.CreateICmpNE(masked, ci(0x7FF8));
+                LValue* isNan = b.CreateICmpEQ(lb, ci(val::kNan));
+                LValue* isNum = b.CreateOr(notTag, isNan);
+                BasicBlock* strBB = BasicBlock::Create(lc, "lof.str", fn);
+                b.CreateCondBr(isNum, strBB, slowBB);
+                b.SetInsertPoint(strBB);
+                // isStr(sb): (sb>>48)==0x7FF9（kEmptyStr は 0x7FF8 系で除外）
+                LValue* shi = b.CreateLShr(sb, ci(48));
+                LValue* isStr = b.CreateICmpEQ(shi, ci(0x7FF9));
+                BasicBlock* spBB = BasicBlock::Create(lc, "lof.sp", fn);
+                b.CreateCondBr(isStr, spBB, slowBB);
+                b.SetInsertPoint(spBB);
+                LValue* sp = b.CreateIntToPtr(
+                    b.CreateAnd(sb, ci(val::kPtrMask)), ptr());
+                // composite（cons/append/latin1）は inline body を持たない
+                auto* flagsLoad = llvm::cast<llvm::LoadInst>(b.CreateLoad(
+                    i32(), b.CreateConstGEP1_32(
+                        i8(), sp, uint32_t(offsetof(SStr, flags)))));
+                flagsLoad->setAtomic(llvm::AtomicOrdering::Monotonic);
+                LValue* flags = flagsLoad;
+                LValue* compMask = llvm::ConstantInt::get(
+                    i32(), SStr::kConsFlag | SStr::kAppendFlag |
+                              SStr::kLatin1Flag);
+                LValue* isComp = b.CreateICmpNE(
+                    b.CreateAnd(flags, compMask),
+                    llvm::ConstantInt::get(i32(), 0));
+                BasicBlock* numBB = BasicBlock::Create(lc, "lof.num", fn);
+                b.CreateCondBr(isComp, slowBB, numBB);
+                b.SetInsertPoint(numBB);
+                // lf = toNumber-as-f64（数値なので bitcast）、NaN→0
+                LValue* raw = b.CreateBitCast(lb, f64());
+                LValue* lf = b.CreateSelect(
+                    b.CreateFCmpUNO(raw, raw),
+                    llvm::ConstantFP::get(f64(), 0.0), raw);
+                LValue* lo = llvm::ConstantFP::get(f64(), -1e18);
+                LValue* hi2 = llvm::ConstantFP::get(f64(), 1e18);
+                LValue* lc2 = b.CreateSelect(
+                    b.CreateFCmpOLT(lf, lo), lo,
+                    b.CreateSelect(b.CreateFCmpOGT(lf, hi2), hi2, lf));
+                LValue* i0 = b.CreateSub(b.CreateFPToSI(lc2, i64()), ci(1));
+                LValue* len = b.CreateZExt(b.CreateLoad(
+                    i32(), b.CreateConstGEP1_32(
+                        i8(), sp, uint32_t(offsetof(SStr, len)))), i64());
+                LValue* inb = b.CreateICmpULT(i0, len);
+                BasicBlock* chrBB = BasicBlock::Create(lc, "lof.chr", fn);
+                b.CreateCondBr(inb, chrBB, slowBB);
+                b.SetInsertPoint(chrBB);
+                // char16 at sp + sizeof(SStr) + i0*2（flat の inline body）
+                LValue* off = b.CreateAdd(
+                    ci(sizeof(SStr)), b.CreateShl(i0, ci(1)));
+                LValue* cp16 = b.CreateZExt(b.CreateLoad(
+                    b.getInt16Ty(), b.CreateGEP(i8(), sp, off)), i64());
+                LValue* isAsc = b.CreateICmpULT(cp16, ci(128));
+                BasicBlock* cacheBB = BasicBlock::Create(lc, "lof.cache", fn);
+                b.CreateCondBr(isAsc, cacheBB, slowBB);
+                b.SetInsertPoint(cacheBB);
+                auto fc = callee("xyo_ascii_cache", {}, ptr());
+                if (auto* f = llvm::dyn_cast<llvm::Function>(fc.getCallee())) {
+                    f->setDoesNotThrow();
+                    f->setWillReturn();
+                    f->setOnlyReadsMemory();
+                }
+                LValue* cache = b.CreateCall(fc, {});
+                LValue* ent = b.CreateLoad(i64(), b.CreateGEP(i64(), cache, cp16));
+                LValue* fast = b.CreateOr(ent, ci(val::kTagStr));
+                b.CreateBr(joinBB);
+                b.SetInsertPoint(slowBB);
+                LValue* hv = b.CreateCall(
+                    callee("xyo_letterof", {i64(), i64()}, i64()), {lb, sb});
+                b.CreateBr(joinBB);
+                b.SetInsertPoint(joinBB);
+                llvm::PHINode* phi = b.CreatePHI(i64(), 2);
+                phi->addIncoming(fast, cacheBB);
+                phi->addIncoming(hv, slowBB);
+                vals[k0] = phi;
+                return;
+            }
+        }
+        if (n == "xyo.strlen") {
+            // flat 文字列なら SStr::len を直接返す（helper 呼出しを省く）。
+            // 数値・cons/append/latin1・empty は xyo_strlen helper へ。
+            LValue* sb = value(op.operands[0]);
+            auto ci = [&](uint64_t v) {
+                return llvm::ConstantInt::get(i64(), static_cast<int64_t>(v));
+            };
+            BasicBlock* slowBB = BasicBlock::Create(lc, "slen.slow", fn);
+            BasicBlock* joinBB = BasicBlock::Create(lc, "slen.join", fn);
+            LValue* shi = b.CreateLShr(sb, ci(48));
+            LValue* isStr = b.CreateICmpEQ(shi, ci(0x7FF9));
+            BasicBlock* spBB = BasicBlock::Create(lc, "slen.sp", fn);
+            b.CreateCondBr(isStr, spBB, slowBB);
+            b.SetInsertPoint(spBB);
+            LValue* sp = b.CreateIntToPtr(
+                b.CreateAnd(sb, ci(val::kPtrMask)), ptr());
+            auto* flagsLoad = llvm::cast<llvm::LoadInst>(b.CreateLoad(
+                i32(), b.CreateConstGEP1_32(
+                    i8(), sp, uint32_t(offsetof(SStr, flags)))));
+            flagsLoad->setAtomic(llvm::AtomicOrdering::Monotonic);
+            LValue* compMask = llvm::ConstantInt::get(
+                i32(), SStr::kConsFlag | SStr::kAppendFlag |
+                          SStr::kLatin1Flag);
+            LValue* isComp = b.CreateICmpNE(
+                b.CreateAnd(flagsLoad, compMask),
+                llvm::ConstantInt::get(i32(), 0));
+            BasicBlock* lenBB = BasicBlock::Create(lc, "slen.len", fn);
+            b.CreateCondBr(isComp, slowBB, lenBB);
+            b.SetInsertPoint(lenBB);
+            LValue* len = b.CreateLoad(
+                i32(), b.CreateConstGEP1_32(
+                    i8(), sp, uint32_t(offsetof(SStr, len))));
+            // len は u32 由来で NaN に成り得ない — bitcast で十分
+            // （list.length と同じ boxing）。
+            LValue* lenF64 = b.CreateUIToFP(len, f64());
+            LValue* boxed = b.CreateBitCast(lenF64, i64());
+            b.CreateBr(joinBB);
+            b.SetInsertPoint(slowBB);
+            LValue* hv = b.CreateCall(
+                callee("xyo_strlen", {i64()}, i64()), {sb});
+            LValue* hvF64 = b.CreateCall(
+                callee("xyo_to_num", {i64()}, f64()), {hv});
+            BasicBlock* slowEnd = b.GetInsertBlock();
+            b.CreateBr(joinBB);
+            b.SetInsertPoint(joinBB);
+            llvm::PHINode* phi = b.CreatePHI(i64(), 2);
+            phi->addIncoming(boxed, lenBB);
+            phi->addIncoming(hv, slowEnd);
+            vals[k0] = phi;
+            // f64 影を join で合流させ、後続の to_num 往復を消す。
+            auto* fphi = b.CreatePHI(f64(), 2);
+            fphi->addIncoming(lenF64, lenBB);
+            fphi->addIncoming(hvF64, slowEnd);
+            numShadow_[k0] = NumShadowEntry{fphi, joinBB};
+            return;
         }
         const char* sym = n == "xyo.join" ? "xyo_join"
                         : n == "xyo.letterof" ? "xyo_letterof"
@@ -5617,18 +5857,28 @@ void Lowerer::emitOp(Op& op) {
         return;
     }
     if (n == "xyo.procret") {
-        LValue* out = fn->getArg(1);
+        // reporter 手続きの戻り値。ただし procedures_return は手続き外
+        // （トップレベルスクリプト）にも現れ得る — Scratch ではその場合
+        // スクリプト全体を停止させる意味論（tw-procedure-return-stops-
+        // scripts）。エントリ関数は引数が ctx 1 個だけなので fn->getArg(1)
+        // は範囲外アクセス（UB/SEGV）になる。legacy codegen と同じく、
+        // 値は副作用評価だけ行い、out 引数を持たない関数では保存を
+        // スキップして共通出口（retBlock＝スクリプト終了）へ分岐する。
+        // reporter 手続きだけが (ctx, out, args...) 形で argBase=2。
         LValue* v = value(op.operands[0]);
-        BasicBlock* store = BasicBlock::Create(lc, "ret.store", fn);
-        BasicBlock* done = BasicBlock::Create(lc, "ret.done", fn);
-        b.CreateCondBr(
-            b.CreateICmpNE(out, llvm::ConstantPointerNull::get(
-                                    llvm::PointerType::getUnqual(lc))),
-            store, done);
-        b.SetInsertPoint(store);
-        b.CreateStore(v, out);
-        b.CreateBr(done);
-        b.SetInsertPoint(done);
+        if (argBase == 2) {
+            LValue* out = fn->getArg(1);
+            BasicBlock* store = BasicBlock::Create(lc, "ret.store", fn);
+            BasicBlock* done = BasicBlock::Create(lc, "ret.done", fn);
+            b.CreateCondBr(
+                b.CreateICmpNE(out, llvm::ConstantPointerNull::get(
+                                        llvm::PointerType::getUnqual(lc))),
+                store, done);
+            b.SetInsertPoint(store);
+            b.CreateStore(v, out);
+            b.CreateBr(done);
+            b.SetInsertPoint(done);
+        }
         b.CreateBr(retBlock());
         // 終端済みブロックへ以後の op/region 終端 br を足さないよう
         // dead ブロックへ挿入点を移す（call.stop と同じ形）。
@@ -5707,9 +5957,14 @@ void Lowerer::emitOp(Op& op) {
         b.SetInsertPoint(head);
         LValue* more = b.CreateCall(
             callee("xyo_wait_poll", {ptr()}, i32()), {ctx});
+        BasicBlock* busyBB = BasicBlock::Create(lc, "wait.busy", fn);
         b.CreateCondBr(
-            b.CreateICmpNE(more, llvm::ConstantInt::get(i32(), 0)),
-            yieldBB, doneBB);
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 0)),
+            doneBB, busyBB);
+        b.SetInsertPoint(busyBB);
+        b.CreateCondBr(
+            b.CreateICmpEQ(more, llvm::ConstantInt::get(i32(), 1)),
+            yieldBB, head);
         b.SetInsertPoint(yieldBB);
         b.CreateCall(callee("xyo_yield", {ptr()}, b.getVoidTy()), {ctx});
         b.CreateBr(head);

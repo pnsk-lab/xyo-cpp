@@ -480,6 +480,18 @@ bool plainNestedLoop(Op* op, std::unordered_set<std::string>* writes) {
                         for (auto& bp : r->blocks) walk(*bp);
                 continue;
             }
+            // さらに深い入れ子ループ: 再帰的に plain 判定し、内部の書き込み
+            // 変数を合流させる。中断点（call/compat/待機）を含まない plain
+            // ループなら、各段の spill/reload が自分の境界で memory/SSA を
+            // 一致させるので、深さに関わらず安全に包める。
+            if (o->name == "xyo.while" || o->name == "xyo.repeat" ||
+                o->name == "xyo.forever") {
+                if (!plainNestedLoop(o, writes)) {
+                    ok = false;
+                    return;
+                }
+                continue;
+            }
             if (dialect::isRegionOp(o->name) || !promotableLeaf(o->name)) {
                 ok = false;
                 return;
@@ -490,6 +502,78 @@ bool plainNestedLoop(Op* op, std::unordered_set<std::string>* writes) {
         if (r)
             for (auto& bp : r->blocks) walk(*bp);
     return ok;
+}
+
+/// setvar の被演算子を透過 op（from_int/to_int/to_num/box.f/from_num）
+/// を潜って block 引数まで還元する。spill/reload は「変数の運搬値
+/// （block 引数）をそのまま書き戻す」だけで値を変えないので、実書き込み
+/// と区別するために使う。
+inline const Value* stripToBlockArg(const Value* v) {
+    while (v && v->op) {
+        const std::string& n = v->op->name;
+        if ((n == "xyo.from_int" || n == "xyo.to_int" || n == "xyo.to_num" ||
+             n == "xyo.box.f" || n == "xyo.from_num") &&
+            v->op->operands.size() == 1)
+            v = &v->op->operands[0];
+        else
+            break;
+    }
+    return v;
+}
+
+/// setvar op が spill/reload 由来（被演算子が「同じ変数 id の運搬
+/// block 引数」に還元される）か。blockArgVar が nullptr なら判定しない
+/// （昇格前の本体には spill が無いので全 setvar を実書き込みとみなす）。
+inline bool isSpillSetvar(
+    Op* op,
+    const std::map<std::pair<const Block*, uint32_t>, std::string>*
+        blockArgVar) {
+    if (!blockArgVar || op->operands.empty()) return false;
+    const Value* leaf = stripToBlockArg(&op->operands[0]);
+    if (!leaf || !leaf->isBlockArg()) return false;
+    auto it = blockArgVar->find({leaf->block, leaf->argIndex});
+    if (it == blockArgVar->end()) return false;
+    return it->second == std::string(op->attrStr("id"));
+}
+
+/// op の全 region を再帰的に走査し、現れる setvar の変数 id を out へ
+/// 集める（if・入れ子ループ等あらゆる深さ）。祖先ループが「この変数を
+/// 書き換えるか」を昇格の成否に依らず判定するために使う。
+/// blockArgVar を渡すと spill/reload の setvar（値を変えない書き戻し）
+/// を実書き込みから除外する。nullptr なら全 setvar を数える。
+inline void collectAllSetvars(
+    Op* op, std::unordered_set<std::string>& out,
+    const std::map<std::pair<const Block*, uint32_t>, std::string>*
+        blockArgVar = nullptr) {
+    for (auto& r : op->regions) {
+        if (!r) continue;
+        for (auto& b : r->blocks) {
+            for (Op* o : b->ops) {
+                if (o->name == "xyo.setvar" && !o->operands.empty() &&
+                    !isSpillSetvar(o, blockArgVar))
+                    out.insert(std::string(o->attrStr("id")));
+                collectAllSetvars(o, out, blockArgVar);
+            }
+        }
+    }
+}
+
+/// op を字句的に囲む最も近いループ op（while/repeat/forever/for_each）。
+/// region 所有の親を辿る。無ければ nullptr。入れ子ループの外側変数を
+/// 「字句スコープで有効な i32 範囲」として引くために使う。
+inline Op* enclosingLoopOp(Op* op) {
+    if (!op) return nullptr;
+    Block* b = op->parent;
+    while (b) {
+        Region* r = b->parent;
+        Op* owner = r ? r->owner : nullptr;
+        if (!owner) return nullptr;
+        if (owner->name == "xyo.while" || owner->name == "xyo.repeat" ||
+            owner->name == "xyo.forever" || owner->name == "xyo.for_each")
+            return owner;
+        b = owner->parent;
+    }
+    return nullptr;
 }
 
 /// 本体（if の奥も含む）に「昇格前の入れ子ループ」があるか。
@@ -760,6 +844,26 @@ struct Promoter {
     /// 本体にある昇格前の入れ子ループ（spill/reload の対象）。
     std::vector<Op*> nestedOps_;
     std::unordered_set<std::string> nestedWrites_;
+    /// このループの i32 block 引数（c.iv が body->args[aoff] のもの）→
+    /// 値の区間。evalIntValue が block 引数を整数証明するときに引く。
+    /// rewriteBlock が本体を書く前に埋める（字句スコープ = このループ本体）。
+    std::map<std::pair<const Block*, uint32_t>,
+             std::pair<int64_t, int64_t>> argRanges_;
+    /// このループが運ぶ全 block 引数（i32/f64/value の別なく）→ 変数 id。
+    /// 読み取り専用の外側変数は i32 でなく f64/value の block 引数として
+    /// 運ばれるため、argRanges_ では拾えない。それらを変数 id 経由で
+    /// outerRanges_ の区間へ結び付ける。
+    std::map<std::pair<const Block*, uint32_t>, std::string> argVar_;
+    /// 祖先ループが i32 昇格した「このループでは変更しない」変数 id →
+    /// 区間。evalIntValue の getvar が iv/intConsts の後に引く。
+    /// tryPromote で祖先ループを辿って埋める（字句スコープ）。
+    std::unordered_map<std::string, std::pair<int64_t, int64_t>>
+        outerRanges_;
+    /// このループ本体（if 領域・入れ子ループを含む）で書き込まれる変数
+    /// id の集合。outerRanges_ を適用してよいのは「書かれない」変数だけ
+    /// なので、getvar がこれを見て除外する。cands は読み取りも含むため
+    /// 書き込み判定には使えない。
+    std::unordered_set<std::string> loopWrites_;
     bool isNestedOp(Op* op) const {
         for (Op* o : nestedOps_)
             if (o == op) return true;
@@ -816,6 +920,30 @@ struct Promoter {
                                      it->second.c_str());
                     return c.iv;
                 }
+                // isInt でないが祖先ループが i32 証明した読み取り専用変数
+                // （入れ子ループの index 式で f64 運搬される外側 i32 変数）。
+                // 運搬 f64 を to_int で i32 化する。呼び出し側は intOkOf が
+                // outerRanges_ 経由で証明済み。書き込みのある変数は外側区間が
+                // stale なので対象外（evalIntValue の getvar と同じ条件）。
+                const std::string& oid = it->second;
+                static const bool noIofOuter = [] {
+                    const char* e = std::getenv("XYO_MLIR_NOIOFOUTER");
+                    return e && e[0] == '1';
+                }();
+                if (!noIofOuter && !loopWrites_.count(oid) &&
+                    outerRanges_.count(oid) &&
+                    (c.d.op || c.d.isBlockArg())) {
+                    Op* t = make("xyo.to_int", {c.d}, {Type::i32()});
+                    push(b, out, t);
+                    return t->result(0);
+                }
+                if (!noIofOuter && !loopWrites_.count(oid) &&
+                    outerRanges_.count(oid) &&
+                    (c.bits.op || c.bits.isBlockArg())) {
+                    Op* t = make("xyo.to_int", {c.bits}, {Type::i32()});
+                    push(b, out, t);
+                    return t->result(0);
+                }
                 return Value{};
             }
             const std::string& n = v.op->name;
@@ -848,6 +976,15 @@ struct Promoter {
             if (n == "xyo.list.item" || n == "xyo.list.item.i") {
                 // 要素整数リストの読みは to_int で i32 にする（内容証明に
                 // より正確。範囲外は空文字列→ 0 になる）。
+                Op* t = make("xyo.to_int", {v}, {Type::i32()});
+                push(b, out, t);
+                return t->result(0);
+            }
+            // box.f(f64) が整数 i32 と証明済み（evalIntValue が ok を返し
+            // intProvenOps に記録した）なら to_int で i32 化する。入れ子
+            // ループの index 式（外側 i32 変数 + 内側 i32 変数の f64 算術を
+            // box したもの）を .i index へ運ぶために使う。
+            if (n == "xyo.box.f" && intProvenOps.count(v.op)) {
                 Op* t = make("xyo.to_int", {v}, {Type::i32()});
                 push(b, out, t);
                 return t->result(0);
@@ -1252,7 +1389,25 @@ struct Promoter {
         const std::unordered_map<std::string, std::pair<int64_t, int64_t>>& iv,
         std::unordered_map<Op*, IntVal>& memo) {
         if (!v.op) {
-            // block 引数（書き換え前の本体には無い）は未知・非汚染。
+            // i32 block 引数（昇格ループが運ぶ整数値）は argRanges_ に
+            // 区間があれば整数として証明できる。
+            if (v.isBlockArg()) {
+                auto ait = argRanges_.find({v.block, v.argIndex});
+                if (ait != argRanges_.end())
+                    return intRange(ait->second.first, ait->second.second,
+                                    true);
+                // f64/value の運搬 block 引数は変数 id 経由で外側範囲を
+                // 引く。読み取り専用の外側 i32 変数が f64 で運ばれる
+                // 入れ子ループの index 式を証明するために使う。
+                auto vit = argVar_.find({v.block, v.argIndex});
+                if (vit != argVar_.end() &&
+                    !loopWrites_.count(vit->second)) {
+                    auto oit = outerRanges_.find(vit->second);
+                    if (oit != outerRanges_.end())
+                        return intRange(oit->second.first,
+                                        oit->second.second, true);
+                }
+            }
             return intUnknown(false);
         }
         Op* op = v.op;
@@ -1269,6 +1424,15 @@ struct Promoter {
                 auto cit = intConsts.find(id);
                 if (cit != intConsts.end())
                     return intRange(cit->second, cit->second, false);
+                // 祖先ループが i32 昇格したループ不変変数: このループで
+                // 書き込まれないものだけ、その区間を引く（書き込まれる
+                // 変数は値が変わるので外側の区間は使えない）。
+                if (!loopWrites_.count(id)) {
+                    auto oit = outerRanges_.find(id);
+                    if (oit != outerRanges_.end())
+                        return intRange(oit->second.first,
+                                        oit->second.second, true);
+                }
                 return intUnknown(false);
             }
             // 本体外（preheader 等）: 位置依存の定数のみ信用する。
@@ -1281,14 +1445,45 @@ struct Promoter {
             if (intConstValue(v, &c)) return intRange(c, c, false);
             return intUnknown(false);
         }
-        if (n == "xyo.add" || n == "xyo.sub" || n == "xyo.mul") {
+        if (n == "xyo.const.i") {
+            // i32 定数（{v} attr）。i32 範囲なのでそのまま整数。
+            const Attr* a = op->attr("v");
+            if (a && a->isInt())
+                return intRange(a->i, a->i, false);
+            return intUnknown(false);
+        }
+        // 値を保存する変換: box.f(f64→value) / to_num(value→f64) /
+        // from_int(i32→value) は整数値をそのまま運ぶ。to_int(value→i32)
+        // は入力が i32 範囲の整数と証明できたときだけ恒等。
+        if (n == "xyo.box.f" || n == "xyo.to_num" || n == "xyo.from_int") {
+            if (op->operands.empty()) return intUnknown(false);
+            return evalIntValue(op->operands[0], iv, memo);
+        }
+        if (n == "xyo.to_int") {
+            if (op->operands.empty()) return intUnknown(false);
+            IntVal a = evalIntValue(op->operands[0], iv, memo);
+            if (!a.ok) return intUnknown(a.tainted);
+            if (a.lo < INT32_MIN || a.hi > INT32_MAX)
+                return intUnknown(a.tainted);
+            return a;
+        }
+        if (n == "xyo.add" || n == "xyo.sub" || n == "xyo.mul" ||
+            n == "xyo.add.f" || n == "xyo.sub.f" || n == "xyo.mul.f" ||
+            n == "xyo.add.i" || n == "xyo.sub.i" || n == "xyo.mul.i") {
             if (op->operands.size() != 2)
                 return intUnknown(false);
+            // .f/.i 変種を基底名へ正規化（整数値なら範囲算術は同一。
+            // 結果が i32 に収まることを下で検査するので f64 精度も安全）。
+            std::string base = n;
+            if (base.size() > 2 &&
+                (base.compare(base.size() - 2, 2, ".f") == 0 ||
+                 base.compare(base.size() - 2, 2, ".i") == 0))
+                base.resize(base.size() - 2);
             IntVal a = evalIntValue(op->operands[0], iv, memo);
             IntVal b = evalIntValue(op->operands[1], iv, memo);
             if (!a.ok || !b.ok)
                 return intUnknown(a.tainted || b.tainted);
-            if (n == "xyo.mul") {
+            if (base == "xyo.mul") {
                 // -0.0 の生成を避ける（i32 輸送で +0 になり 1/x の符号が
                 // 変わる）。+0 と負数の積だけが -0 になり得る。
                 const bool aHasZero = a.lo <= 0 && 0 <= a.hi;
@@ -1297,10 +1492,10 @@ struct Promoter {
                     return intUnknown(a.tainted || b.tainted);
             }
             __int128 lo, hi;
-            if (n == "xyo.add") {
+            if (base == "xyo.add") {
                 lo = (__int128)a.lo + b.lo;
                 hi = (__int128)a.hi + b.hi;
-            } else if (n == "xyo.sub") {
+            } else if (base == "xyo.sub") {
                 lo = (__int128)a.lo - b.hi;
                 hi = (__int128)a.hi - b.lo;
             } else {
@@ -1947,6 +2142,49 @@ struct Promoter {
     /// ループ全体の整数証明。成功時は「整数で持ち回れる変数」だけに
     /// isInt/intEntry/intLo/intHi を立てる（部分整数化）。整数化できない
     /// 変数は従来どおり (bits, f64) の対で持ち回る。
+    /// 祖先ループが i32 昇格した変数の区間を outerRanges_ へ集める。
+    /// 字句スコープ: このループを囲むループだけが有効（無関係な場所の
+    /// 同名変数へ誤った範囲を適用しない）。近い祖先を優先（emplace で
+    /// 先勝ち）。収集自体は全祖先分行い、実際に使うかは evalIntValue が
+    /// 「このループで変更されない」ことを確認してから決める。
+    void collectOuterRanges() {
+        outerRanges_.clear();
+        // このループが書き込む変数 = 全 region（cond・body・if・入れ子
+        // ループ全て）の setvar。外側範囲を適用してよいのは「書かれない」
+        // 変数だけなので、ここで全書き込みを保守的に集める。
+        loopWrites_.clear();
+        collectAllSetvars(loop, loopWrites_);
+        // 祖先を近い順に辿る。blocked = 現在ループと祖先の「間」にある
+        // ループが書き込む変数。祖先 X の区間 v は、X..現在 の間のどの
+        // ループも v を書かず、現在ループも書かないときだけ有効。
+        // 祖先の書き込みは昇格の成否に依らず全 setvar を走査して集める
+        // （非昇格の中間ループが変数を変えると祖先の区間は stale になる）。
+        static const bool noOuter = [] {
+            const char* e = std::getenv("XYO_MLIR_NOOUTERRANGE");
+            return e && e[0] == '1';
+        }();
+        if (noOuter) return;
+        std::unordered_set<std::string> blocked;
+        for (Op* anc = enclosingLoopOp(loop); anc;
+             anc = enclosingLoopOp(anc)) {
+            auto ait = m.loopIntRanges.find(anc);
+            if (ait != m.loopIntRanges.end()) {
+                for (const auto& [vid, rg] : ait->second) {
+                    if (blocked.count(vid) || loopWrites_.count(vid))
+                        continue;
+                    outerRanges_.emplace(vid, rg);
+                }
+            }
+            // 祖先は昇格済みで spill/reload の setvar を含むため、
+            // blockArgVar で「値を変えない書き戻し」を除外して実書き込み
+            // だけを集める（spill が外側変数を実書き込みと誤認して範囲を
+            // 塞ぐのを防ぐ）。
+            std::unordered_set<std::string> aw;
+            collectAllSetvars(anc, aw, &m.blockArgVar);
+            for (const std::string& vid : aw) blocked.insert(vid);
+        }
+    }
+
     bool analyzeIntLoop(const std::map<std::string,
                          std::pair<int64_t, int64_t>>* guardEntries = nullptr,
                          bool clampToBox = false,
@@ -1954,6 +2192,7 @@ struct Promoter {
         guardEntries_ = guardEntries;
         clampToBox_ = clampToBox;
         relaxClean_ = relaxClean;
+        collectOuterRanges();
         // 試行ごとに証明セットを清める（失敗時の残留が rewrite の
         // 判定に混ざらないようにする）。
         intProvenOps.clear();
@@ -2730,9 +2969,42 @@ struct Promoter {
             c.intLo = headIv[id].first;
             c.intHi = headIv[id].second;
         }
+        // 入れ子ループが外側変数を i32 として読めるよう、確定した区間を
+        // このループ op へ記録する（字句スコープでのみ参照される）。
+        {
+            auto& dst = m.loopIntRanges[loop];
+            for (auto& [id, c] : cands) {
+                if (!active.count(id) || !c.isInt) continue;
+                dst[id] = {c.intLo, c.intHi};
+            }
+        }
         recordIntOps();
         intTrace("int loop: %s", std::to_string(active.size()) + " vars");
         return true;
+    }
+
+    /// c.iv が block 引数に割り当てられた i32 変数の区間を argRanges_ へ
+    /// 記録する。rewriteBlock(body) が index 式等を評価する前に呼ぶ。
+    /// block 引数は op を持たず evalIntValue が範囲を引けないため、
+    /// ここで (block, argIndex) → 区間 を用意する。
+    void noteArgRanges() {
+        argRanges_.clear();
+        argVar_.clear();
+        for (auto& [id, c] : cands) {
+            // i32 block 引数は直接区間を持つ。
+            if (c.isInt && c.iv.isBlockArg())
+                argRanges_[{c.iv.block, c.iv.argIndex}] = {c.intLo,
+                                                         c.intHi};
+            // 全運搬表現（i32/f64/value）の block 引数を変数 id へ結ぶ。
+            // f64/value の block 引数は evalIntValue が変数 id 経由で
+            // outerRanges_ の区間を引くために使う。
+            for (const Value* pv : {&c.iv, &c.d, &c.bits}) {
+                if (pv->isBlockArg()) {
+                    argVar_[{pv->block, pv->argIndex}] = id;
+                    m.blockArgVar[{pv->block, pv->argIndex}] = id;
+                }
+            }
+        }
     }
 
     /// 書き換え時の整数判定（解析と同じ evalInt を最終区間で再評価）。
@@ -3693,6 +3965,7 @@ struct Promoter {
             c.bits = body->args[aoff++];
             c.d = body->args[aoff++];
         }
+        noteArgRanges();
         rewriteBlock(*body);
         // 脱出時の書き戻し（while の結果 = cond 側の phi）。
         // 整数ループは from_int で Value に戻す。
@@ -4223,6 +4496,7 @@ struct Promoter {
             c.d = ad;
         }
         // 2) 本体を書き換える。
+        noteArgRanges();
         rewriteBlock(body);
         commitRepeat(loop);
         if (stats) {
@@ -6094,6 +6368,219 @@ void dce(Module& m, PassStats* stats) {
     if (stats) stats->dce += removed;
 }
 
+// ---------------- 小手続きのインライン化（native backend 用） -----------
+//
+// xyo.call の callee が「平坦・純粋・小さい」（region op・yield・
+// compat/direct・call・reporter 戻りなし）なら、本体を呼出し側へ
+// 複製して call を消す。native lowering は手続き呼出しごとに引数
+// スロット退避・stopped 検査・call/ret を払うが、LLVM の O2 相当の
+// 最適化が効かないため、sha256 系（ROTR/SHR/AND 等の小手続き）では
+// この呼出しコストが支配的になる。
+//
+// 保守的な条件:
+//   * callee は単一平坦 block（region op を含まない）で終端は
+//     func.return だけ。procret（reporter）は対象外 — 戻り値の代入
+//     への変換は複雑なので切り分ける。
+//   * 本体に xyo.yield / xyo.condition / xyo.loop_yield / xyo.warp_yield /
+//     xyo.call / xyo.compat / xyo.direct / xyo.procret が無い。
+//     これにより「isWarp 継承・非 warp yield・rec 再帰・stopped 検査」
+//     の意味論差分が起きない（本体に stop 系へ到達する経路が無い）。
+//   * call は結果を持たない（void 手続き — 返値は res 変数経由の
+//     Scratch 慣用形）。
+//   * rec 属性付きの call は対象外（再帰 yield 意味論が付く）。
+//   * xyo.arg の index は call の operands 内でなければならない。
+//   * 爆発抑制: callee ≤ 200 op、関数全体は 2500 op まで。
+// callee 自身が call を含むものは不適格だが、内側から inline が進むと
+// 次の round で適格になる（再帰は 1 round も進まず自然に残る）。
+
+namespace {
+
+bool inlineSafeCalleeOp(const Op* op) {
+    const std::string& n = op->name;
+    if (!op->regions.empty()) return false;
+    if (n == "func.return") return true;
+    if (n == "xyo.yield" || n == "xyo.condition" || n == "xyo.loop_yield" ||
+        n == "xyo.warp_yield" || n == "xyo.call" || n == "xyo.procret" ||
+        n == "xyo.compat" || n == "xyo.direct" || n == "xyo.direct.get" ||
+        n == "xyo.stop_all" || n == "xyo.stop_script" ||
+        n.rfind("xyo.wait", 0) == 0 || n.rfind("xyo.bcast", 0) == 0)
+        return false;
+    if (dialect::isPure(n)) return true;
+    if (dialect::isReadOnly(n)) return true;
+    if (n == "xyo.setvar") return true;
+    if (n.rfind("xyo.list.", 0) == 0) return true;
+    return false;
+}
+
+/// callee が inline 適格か。適格なら本体 op 数を out に返す。
+bool inlinableCallee(const Module::Function& f, size_t* opsOut) {
+    if (!f.body) return false;
+    size_t n = 0;
+    for (Op* op : f.body->ops) {
+        ++n;
+        if (!inlineSafeCalleeOp(op)) return false;
+    }
+    static const size_t kMaxCalleeOps = [] {
+        const char* e = std::getenv("XYO_MLIR_INLINE_MAX");
+        return e ? static_cast<size_t>(std::atoi(e)) : size_t{200};
+    }();
+    if (n == 0 || n > kMaxCalleeOps) return false;
+    // 関数の形参は entry block の block argument として現れるのが
+    // この IR の普通の形（ctx + 引数列）。本体はそれを直接参照せず
+    // xyo.arg 経由で読む — 仮に直接参照する op があっても
+    // inlineOneCall 側の検証で弾くので、ここでは個数を問わない。
+    *opsOut = n;
+    return true;
+}
+
+size_t countOpsInBlockTree(Block& b) {
+    size_t n = b.ops.size();
+    for (Op* op : b.ops)
+        for (auto& r : op->regions)
+            if (r)
+                for (auto& rb : r->blocks) n += countOpsInBlockTree(*rb);
+    return n;
+}
+
+/// モジュール内の全 block（関数本体＋ネストした region）を列挙。
+void collectBlocks(Module& m, std::vector<Block*>* out) {
+    std::function<void(Block&)> walk = [&](Block& b) {
+        out->push_back(&b);
+        for (Op* op : b.ops)
+            for (auto& r : op->regions)
+                if (r)
+                    for (auto& rb : r->blocks) walk(*rb);
+    };
+    for (auto& f : m.functions())
+        if (f.body) walk(*f.body);
+}
+
+/// 1 つの callsite を inline する。事前検証が通っている前提。
+/// b の op 列で callIdx の位置に callee 本体の複製を挿入し、call を消す。
+bool inlineOneCall(Module& m, Block& b, size_t callIdx,
+                   Module::Function& callee) {
+    Op* call = b.ops[callIdx];
+    // callee 本体の各 op を複製する。xyo.arg は call の operand へ
+    // 写像し、それ以外は複製した新しい SSA 値へ写像する。
+    std::unordered_map<const Op*, Value> clonedResult;
+    std::vector<Op*> inserted;
+    inserted.reserve(callee.body->ops.size());
+    bool failed = false;
+    for (Op* src : callee.body->ops) {
+        if (src->name == "func.return") continue;  // 平坦末尾はそのまま落とす
+        if (src->name == "xyo.arg") {
+            const int64_t idx = src->attrInt("index", -1);
+            if (idx < 0 || static_cast<size_t>(idx) >= call->operands.size()) {
+                failed = true;
+                break;
+            }
+            // xyo.arg は結果だけの op。call の対応 operand へ写像する
+            // ため「複製しない」が、後続の remap で解決できるよう記録。
+            clonedResult[src] = call->operands[static_cast<size_t>(idx)];
+            continue;
+        }
+        Op* c = m.create(src->name, {}, src->resultTypes, src->attrs);
+        for (const Value& v : src->operands) {
+            Value nv;
+            if (v.isBlockArg() || !v.op) {
+                // 形参の block argument 等を直接掴む op は inline しない
+                // （支配関係が保てない）。本体は xyo.arg 経由のはず。
+                failed = true;
+                break;
+            }
+            auto it = clonedResult.find(v.op);
+            if (it == clonedResult.end()) {
+                // callee 外で定義された値を掴んでいる = 支配関係が
+                // 壊れる可能性があるので inline しない。
+                failed = true;
+                break;
+            }
+            nv = it->second;
+            c->operands.push_back(nv);
+        }
+        if (failed) break;
+        c->parent = &b;
+        inserted.push_back(c);
+        if (!src->resultTypes.empty()) clonedResult[src] = c->result(0);
+    }
+    if (failed) return false;  // 複製した op は arena 残りだが未挿入なので無害
+    // call の位置へ挿入して call を除去。
+    std::vector<Op*> out;
+    out.reserve(b.ops.size() + inserted.size());
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        if (i == callIdx) {
+            for (Op* c : inserted) out.push_back(c);
+            continue;  // call 自体は落とす
+        }
+        out.push_back(b.ops[i]);
+    }
+    b.ops = std::move(out);
+    return true;
+}
+
+} // namespace
+
+uint64_t inlineSmallProcedures(Module& m) {
+    uint64_t total = 0;
+    for (int round = 0; round < 32; ++round) {
+        // 適格 callee 表を作り直す（inline で形状が変わる）。
+        std::unordered_map<std::string, size_t> eligible;
+        for (auto& f : m.functions()) {
+            size_t n = 0;
+            if (inlinableCallee(f, &n)) eligible.emplace(f.name, n);
+        }
+        bool progress = false;
+        std::vector<Block*> blocks;
+        collectBlocks(m, &blocks);
+        for (Block* b : blocks) {
+            for (size_t i = 0; i < b->ops.size(); ++i) {
+                Op* op = b->ops[i];
+                if (op->name != "xyo.call") continue;
+                if (!op->resultTypes.empty()) continue;  // reporter は対象外
+                if (op->attrInt("rec") != 0) continue;
+                const std::string calleeName(op->attrStr("callee"));
+                auto it = eligible.find(calleeName);
+                if (it == eligible.end()) continue;
+                Module::Function* callee = m.function(calleeName);
+                if (!callee) continue;
+                // 関数サイズの爆発抑制: callsite を含む関数の op 総数が
+                // 閾値を超えていたらそれ以上は膨らませない。
+                Module::Function* ownerFn = nullptr;
+                for (auto& f : m.functions()) {
+                    if (!f.body) continue;
+                    bool hit = false;
+                    std::function<void(Block&)> find = [&](Block& fb) {
+                        if (hit) return;
+                        if (&fb == b) { hit = true; return; }
+                        for (Op* fo : fb.ops) {
+                            if (hit) return;
+                            for (auto& r : fo->regions)
+                                if (r)
+                                    for (auto& rb : r->blocks) find(*rb);
+                        }
+                    };
+                    find(*f.body);
+                    if (hit) { ownerFn = &f; break; }
+                }
+                if (!ownerFn) continue;
+                static const size_t kMaxFnOps = [] {
+                    const char* e = std::getenv("XYO_MLIR_INLINE_FMAX");
+                    return e ? static_cast<size_t>(std::atoi(e)) : size_t{2500};
+                }();
+                if (countOpsInBlockTree(*ownerFn->body) + it->second > kMaxFnOps)
+                    continue;
+                if (!inlineOneCall(m, *b, i, *callee)) continue;
+                // 複製された本体は call を含まない（callee 適格条件）
+                // ので index を巻き戻す必要はない。
+                progress = true;
+                ++total;
+            }
+        }
+        if (!progress) break;
+    }
+    return total;
+}
+
 void promoteNumericLoopVars(Module& m, PassStats* stats) {
     // ループ op を見つけたら、その本体を書き換える。書き換えは同じ
     // block の op 列を変更するので、いったん対象を集めてから処理する。
@@ -6175,6 +6662,9 @@ bool interpOp(const Op& op) {
         "xyo.cmp.f",   "xyo.box.f",     "xyo.boolval", "xyo.num_ok",
         "xyo.loop_yield", "xyo.yield",  "xyo.warp_yield",
         "xyo.condition",  "xyo.for_each", "xyo.join", "xyo.if",
+        // matpow.try はコンパイル時評価では常に「未適用（false）」とみなし、
+        // 同じ意味論の逐次フォールバック側を解釈して定数畳み込みする。
+        "xyo.matpow.try",
     };
     return kOk.count(op.name) != 0;
 }
@@ -6366,6 +6856,12 @@ struct ConstInterp {
             }
             return r;
         }
+        if (n == "xyo.matpow.try") {
+            // Choose the sequential fallback during compile-time evaluation.
+            // The fallback is always semantically equivalent and lets the
+            // surrounding constant loop / matpow wrapper fold completely.
+            return xyo::val::kFalse;
+        }
         if (n == "xyo.loop_yield" || n == "xyo.warp_yield" ||
             n == "xyo.yield" || n == "xyo.condition")
             return 0;  // 値に影響しない
@@ -6524,6 +7020,111 @@ uint64_t foldConstantRepeatLoops(Module& m) {
                     known.erase(id);
                 ++i;
                 continue;
+            }
+            // scratch_build の matpow ラッパ:
+            //   %t = xyo.matpow.try(args...)
+            //   xyo.if(%t) { empty } else { 元の逐次ループ }
+            // コンパイル時評価では matpow 未適用（false）を選び、else 側の
+            // 逐次ループを現在の known で畳み込む。畳めるなら matpow 呼び出し
+            // ごと定数代入へ置換し、畳めない（状態が動的）なら残して
+            // ランタイムの matpow に任せる。
+            if (op->name == "xyo.matpow.try" && i + 1 < top.ops.size() &&
+                top.ops[i + 1]->name == "xyo.if") {
+                Op* ifop = top.ops[i + 1];
+                Block* th = nullptr;
+                Block* el = nullptr;
+                if (ifop->regions.size() == 2 && ifop->region(0) &&
+                    ifop->region(1) &&
+                    ifop->region(0)->entry() && ifop->region(1)->entry()) {
+                    th = ifop->region(0)->entry();
+                    el = ifop->region(1)->entry();
+                }
+                bool thenEmpty = th != nullptr;
+                if (th) {
+                    for (Op* o : th->ops) {
+                        if (o->name != "xyo.yield" &&
+                            o->name != "xyo.condition" &&
+                            o->name != "func.return") {
+                            thenEmpty = false;
+                            break;
+                        }
+                    }
+                }
+                const bool consumesTry =
+                    ifop->operands.size() >= 1 &&
+                    ifop->operands[0].op == op;
+                if (el && thenEmpty && consumesTry) {
+                    std::unordered_set<std::string> wreads, writes;
+                    if (scanInterpBody(*el, &wreads, &writes)) {
+                        bool allKnown = true;
+                        for (const std::string& id : wreads)
+                            if (!known.count(id)) {
+                                allKnown = false;
+                                break;
+                            }
+                        if (allKnown) {
+                            ConstInterp win;
+                            win.vars = known;
+                            uint64_t wbudget = 4000000;
+                            win.runBlock(*el, &wbudget);
+                            bool emitOk = win.ok;
+                            if (emitOk) {
+                                for (const std::string& id : writes) {
+                                    auto it = win.vars.find(id);
+                                    if (it == win.vars.end()) continue;
+                                    const xyo::Value v{it->second};
+                                    if (v.isNumber() || v.isBool()) continue;
+                                    if (v.isString() &&
+                                        v.bits != xyo::val::kEmptyStr &&
+                                        v.asStrPtr())
+                                        continue;
+                                    emitOk = false;
+                                    break;
+                                }
+                            }
+                            if (emitOk) {
+                                std::vector<Op*> repl;
+                                for (const std::string& id : writes) {
+                                    auto it = win.vars.find(id);
+                                    if (it == win.vars.end()) continue;
+                                    const xyo::Value cv{it->second};
+                                    if (cv.isString() &&
+                                        cv.bits != xyo::val::kEmptyStr &&
+                                        cv.asStrPtr())
+                                        m.pinnedStrings.push_back(cv.asStrPtr());
+                                    Op* c = m.create(
+                                        "xyo.const", {}, {Type::value()},
+                                        {{"bits", Attr::integer(
+                                              static_cast<int64_t>(it->second))}});
+                                    c->parent = &top;
+                                    Op* st = m.create(
+                                        "xyo.setvar", {c->result(0)}, {},
+                                        {{"id", Attr::str(id)},
+                                         {"name", Attr::str(id)}});
+                                    st->parent = &top;
+                                    repl.push_back(c);
+                                    repl.push_back(st);
+                                    known[id] = it->second;
+                                }
+                                top.ops.erase(top.ops.begin() +
+                                              static_cast<ptrdiff_t>(i),
+                                              top.ops.begin() +
+                                              static_cast<ptrdiff_t>(i + 2));
+                                for (size_t k = 0; k < repl.size(); ++k)
+                                    top.ops.insert(
+                                        top.ops.begin() +
+                                            static_cast<ptrdiff_t>(i + k),
+                                        repl[k]);
+                                i += repl.size();
+                                ++folded;
+                                continue;
+                            }
+                        }
+                    }
+                    known.clear();
+                    i += 2;
+                    continue;
+                }
             }
             const bool harmless = dialect::isPure(op->name) ||
                                   dialect::isReadOnly(op->name) ||

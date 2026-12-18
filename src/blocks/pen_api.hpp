@@ -12,6 +12,7 @@ namespace xyo {
 struct Target;
 struct Runtime;
 struct PenState;
+class Thread;
 
 namespace penrt {
 void up(Target* t, Runtime* rt);
@@ -21,6 +22,8 @@ void stamp(Target* t, Runtime* rt);
 void setColorToColor(Target* t, Value color);
 void colorParam(Target* t, std::u16string_view param, Value v, bool change);
 void size(Target* t, Runtime* rt, Value v, bool change);
+// Fixed semantic modes: set/change legacy hue, set/change legacy shade.
+void legacy(Thread& thread, Runtime& runtime, Value value, int mode);
 
 // --- JIT inline 用 -------------------------------------------------------
 /// penDownCore が Target::onTargetMoved に設定するフックのアドレス。

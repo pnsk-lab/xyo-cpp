@@ -396,6 +396,21 @@ void colorParam(Target* t, std::u16string_view param, Value v, bool change) {
 void size(Target* t, Runtime* rt, Value v, bool change) {
     penSizeCore(t, rt, v, change);
 }
+void legacy(Thread& thread, Runtime& runtime, Value value, int mode) {
+    ArgValues args;
+    args.ref(mode < 2 ? "HUE" : "SHADE") = value;
+    BlockUtility util;
+    util.thread = &thread;
+    util.sequencer = runtime.sequencer.get();
+    // Direct calls to the canonical primitive implementations, not an
+    // opcode lookup, interpreter execution, or duplicate color algorithm.
+    switch (mode) {
+    case 0: penSetHueToNumber(args, util); break;
+    case 1: penChangeHueBy(args, util); break;
+    case 2: penSetShadeToNumber(args, util); break;
+    case 3: penChangeShadeBy(args, util); break;
+    }
+}
 
 MovedHook movedHook() { return &penOnTargetMoved; }
 void recolor(Target* t) { updatePenColor(*t->penState); }

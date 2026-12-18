@@ -209,6 +209,24 @@ extern "C" void xyo_yield_fast_direct(Fiber* f) {
 }
 
 extern "C" void xyo_yield_fast(Fiber* f) {
+    {
+        static const bool on = [] {
+            const char* s = std::getenv("XYO_YIELD_STAT");
+            return s && s[0] == '1';
+        }();
+        if (on) {
+            static uint64_t n = 0;
+            static const bool reg = [] {
+                std::atexit([] {
+                    std::fprintf(stderr, "[yieldstat-fast] n=%llu\n",
+                                 (unsigned long long)n);
+                });
+                return true;
+            }();
+            (void)reg;
+            ++n;
+        }
+    }
 #if !defined(XYO_ASAN)
     static const bool directYieldNoChain = [] {
         const char* opt = std::getenv("XYO_FIBER_DIRECT_YIELD");

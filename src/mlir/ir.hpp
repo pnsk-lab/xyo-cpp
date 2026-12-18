@@ -246,6 +246,20 @@ public:
     /// 同一関数内の外書きを入口ガードのカバー範囲とみなせる。
     /// broadcast/clone/key 等（多重起動し得る）は false のまま。
     bool singleSpawn = false;
+    /// i32 昇格が証明できたループ op → そのループが運ぶ変数 id → 値の
+    /// 区間。入れ子ループが外側の i32 変数を「ループ不変の整数」として
+    /// 読めるよう、字句スコープ（祖先ループ）でだけ参照する。
+    /// promoteNumericLoopVars が各ループの analyzeIntLoop 成功後に埋める。
+    std::unordered_map<const Op*,
+                       std::unordered_map<std::string,
+                                          std::pair<int64_t, int64_t>>>
+        loopIntRanges;
+    /// 昇格ループが運ぶ block 引数 (Block*, argIndex) → 変数 id。
+    /// spill/reload が書く setvar の被演算子が「同じ変数の運搬値」かを
+    /// 判定し、値を変えない spill を「実書き込み」から除外するために使う。
+    /// noteArgRanges が各ループについて追記する（block は一意なので
+    /// 全ループ分をひとつの map に併合してよい）。
+    std::map<std::pair<const Block*, uint32_t>, std::string> blockArgVar;
 
     /// MLIR generic syntax 風のテキスト。
     std::string print() const;
@@ -355,5 +369,11 @@ void promoteNumericLoopVars(Module& m, PassStats* stats = nullptr);
 /// canonicalize → cse → dce → numeric promotion → canonicalize の
 /// 標準パイプライン。
 void runStandardPipeline(Module& m, PassStats* stats = nullptr);
+
+/// 小さく純粋な非再帰手続き（平坦・yield/compat/direct/call なし・
+/// 非 reporter）を呼出し側へ inline する。native backend 用 —
+/// LLVM 経路は InlineFunction が別途行う。インライン化した call の
+/// 個数を返す。
+uint64_t inlineSmallProcedures(Module& m);
 
 } // namespace xyo::mlir

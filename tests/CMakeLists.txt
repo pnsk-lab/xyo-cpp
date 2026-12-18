@@ -642,6 +642,15 @@ set_tests_properties(xyo-extensions-unit PROPERTIES TIMEOUT 60)
 # xyo-tests has one main() (unit/test_cast.cpp). Standalone smoke tests
 # also live in unit/ and supply their own main(), so do not glob them.
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS unit/test_*.cpp)
+if(XYO_JIT AND NOT XYO_JIT_BACKEND STREQUAL "llvm")
+  # LLVM 型・LLVM IR ビルダへ直接依存するユニットテストは LLVM
+  # バックエンド構成でのみビルドする（native では libLLVM をリンクしない）。
+  list(REMOVE_ITEM TEST_SOURCES
+       "${CMAKE_CURRENT_SOURCE_DIR}/unit/jit_guard_fallback_instrument_test.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/unit/jit_guard_fallback_native_test.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/unit/test_mlir.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/unit/test_scheduler.cpp")
+endif()
 # MockRenderer subclasses the runtime's no-RTTI RendererAPI.
 set_source_files_properties(unit/test_scheduler.cpp unit/test_motion_numeric.cpp PROPERTIES
   COMPILE_OPTIONS "-fno-rtti;-fno-exceptions")
@@ -1789,24 +1798,32 @@ if(NOT EMSCRIPTEN)
   # IR-001: compiler-origin SSA argument aliases, native generated
   # string temporaries, and independent rooted source CallFrame.
   # Diagnostic only: no source-local mapping or executable deopt.
-  add_executable(xyo-ir001-ssa-location-bridge-smoke
-    platform/source_ssa_location_bridge_smoke.cpp)
-  target_link_libraries(xyo-ir001-ssa-location-bridge-smoke PRIVATE xyo)
-  target_compile_options(xyo-ir001-ssa-location-bridge-smoke
-    PRIVATE -fno-exceptions -fno-rtti)
-  add_test(NAME xyo-ir001-ssa-location-bridge-smoke
-    COMMAND xyo-ir001-ssa-location-bridge-smoke)
+  # LLVM IR 上の実 instruction 同一性を直接検査するため LLVM
+  # バックエンド構成のみ（native ビルドでは libLLVM をリンクしない）。
+  if(XYO_JIT_BACKEND STREQUAL "llvm")
+    add_executable(xyo-ir001-ssa-location-bridge-smoke
+      platform/source_ssa_location_bridge_smoke.cpp)
+    target_link_libraries(xyo-ir001-ssa-location-bridge-smoke PRIVATE xyo)
+    target_compile_options(xyo-ir001-ssa-location-bridge-smoke
+      PRIVATE -fno-exceptions -fno-rtti)
+    add_test(NAME xyo-ir001-ssa-location-bridge-smoke
+      COMMAND xyo-ir001-ssa-location-bridge-smoke)
+  endif()
 
   # IR-001: actual LLVM live instruction identity to frozen source
   # numeric slot IDs; source variables and GC state remain unproven.
-  add_executable(xyo-ir001-source-numeric-coverage-smoke
-    platform/source_numeric_resume_coverage_smoke.cpp)
-  target_link_libraries(xyo-ir001-source-numeric-coverage-smoke
-    PRIVATE xyo)
-  target_compile_options(xyo-ir001-source-numeric-coverage-smoke
-    PRIVATE -fno-exceptions -fno-rtti -Wno-error=unused-parameter)
-  add_test(NAME xyo-ir001-source-numeric-coverage-smoke
-    COMMAND xyo-ir001-source-numeric-coverage-smoke)
+  # LLVM 型（SourceReporterValueObservation 等）を要求するため
+  # LLVM バックエンド構成でのみビルドする。
+  if(XYO_JIT_BACKEND STREQUAL "llvm")
+    add_executable(xyo-ir001-source-numeric-coverage-smoke
+      platform/source_numeric_resume_coverage_smoke.cpp)
+    target_link_libraries(xyo-ir001-source-numeric-coverage-smoke
+      PRIVATE xyo)
+    target_compile_options(xyo-ir001-source-numeric-coverage-smoke
+      PRIVATE -fno-exceptions -fno-rtti -Wno-error=unused-parameter)
+    add_test(NAME xyo-ir001-source-numeric-coverage-smoke
+      COMMAND xyo-ir001-source-numeric-coverage-smoke)
+  endif()
 endif()
 
 # IR-001: fail-closed source effect frontier bookkeeping and replay guards.

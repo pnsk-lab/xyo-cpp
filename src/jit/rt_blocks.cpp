@@ -40,12 +40,20 @@
 #include "../ir/source_list_read_index_trace.hpp"
 #include "../ir/source_scalar_read_events.hpp"
 
+#include <chrono>
+
 using namespace xyo;
 
 namespace {
 
 Value toV(uint64_t bits) { Value v; v.bits = bits; return v; }
 uint64_t toB(Value v) { return v.bits; }
+
+namespace { double sndTraceMs() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+} }
 Value V(double n) { return Value::num(n); }
 Value V(bool b) { return Value::boolean(b); }
 Value VS(std::u16string_view s) {
@@ -246,7 +254,15 @@ void xyo_ir001_list_content_write_end() {
     ir::endSourceListContentWrite();
 }
 
+void xyo_list_add_impl(JitCtx* c, Variable* v, uint64_t item);
 void xyo_list_add(JitCtx* c, Variable* v, uint64_t item) {
+    if (std::getenv("XYO_SND_TRACE"))
+        std::fprintf(stderr, "[snd] list_add th=%p var=%p bits=%llx @%.1fms",
+                     (void*)(c ? c->thread : nullptr), (void*)v,
+                     (unsigned long long)item, sndTraceMs());
+    xyo_list_add_impl(c, v, item);
+}
+void xyo_list_add_impl(JitCtx* c, Variable* v, uint64_t item) {
     XYO_RT_PROF(kList);
     if (SList* l = listOfVar(v)) {
         l->push(toV(item));
@@ -552,7 +568,11 @@ void xyo_mot_glidebegin_xy(JitCtx* c, uint64_t secs, uint64_t x, uint64_t y) {
         c->target->setXY(ex, ey);
         return;
     }
-    c->glideStartMs = c->runtime->currentMSecs;
+    // glide は reference (scratch3_motion.glide) と同じく実時計
+    // (new Timer() = steady clock) で測る。currentMSecs は headless では
+    // 1ms/step 合成されるのでこれより速く進み、glide が実時間より早く
+    // 終わってしまう。
+    c->glideStartMs = Timer::stdNow();
     c->glideDurationMs = s * 1000.0;
     c->glideInfinite = std::isfinite(s) ? 0 : 1;
     c->glideStartX = c->target->x;
@@ -582,7 +602,7 @@ int32_t xyo_mot_glidestep(JitCtx* c) {
             return 1;
         }
     }
-    const double elapsed = c->runtime->currentMSecs - c->glideStartMs;
+    const double elapsed = Timer::stdNow() - c->glideStartMs;
     if (elapsed >= c->glideDurationMs) {
         t->setXY(c->glideEndX, c->glideEndY);
         c->glideActive = 0;
@@ -1044,15 +1064,22 @@ void xyo_snd_play(JitCtx* c, uint64_t menu) {
     if (idx >= 0)
         startSoundPlayback(t, t->sprite->sounds[idx].soundId, nullptr);
 }
-void xyo_snd_playbegin(JitCtx* c, uint64_t menu) {
+int32_t xyo_snd_playbegin(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);
     Target* t = c->target;
-    if (!t->sprite || !t->sprite->soundBank) return;
+    if (!t->sprite || !t->sprite->soundBank) return 0;
     int idx = getSoundIndex(toV(menu), t);
     if (idx >= 0) {
         c->runtime->transitionThread(*c->thread, STATUS_PROMISE_WAIT);
         startSoundPlayback(t, t->sprite->sounds[idx].soundId, c->thread);
+        return 1;
     }
+    // scratch-vm: play-until-done with an unresolvable sound does not wait.
+    return 0;
+}
+static bool sndTrace() {
+    static const bool on = std::getenv("XYO_SND_TRACE") != nullptr;
+    return on;
 }
 void xyo_snd_playwait(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);
@@ -1060,9 +1087,15 @@ void xyo_snd_playwait(JitCtx* c, uint64_t menu) {
     if (!t->sprite || !t->sprite->soundBank) return;
     int idx = getSoundIndex(toV(menu), t);
     if (idx >= 0) {
+        if (sndTrace())
+            std::fprintf(stderr, "[snd] playwait start th=%p fiber=%p status=%d @%.1fms",
+                         (void*)c->thread, (void*)c->fiber, c->thread ? c->thread->status : -1, sndTraceMs());
         c->runtime->transitionThread(*c->thread, STATUS_PROMISE_WAIT);
         startSoundPlayback(t, t->sprite->sounds[idx].soundId, c->thread);
         xyo_yield(c);
+        if (sndTrace())
+            std::fprintf(stderr, "[snd] playwait resumed th=%p status=%d @%.1fms",
+                         (void*)c->thread, c->thread ? c->thread->status : -1, sndTraceMs());
     }
 }
 void xyo_snd_stopall(JitCtx* c) {

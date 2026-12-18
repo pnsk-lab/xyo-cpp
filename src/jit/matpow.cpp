@@ -17,6 +17,7 @@
 #include "matpow.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -157,8 +158,27 @@ struct Analyzer {
             if (it == b->fields.end()) return bad("numeric shadow w/o field");
             const double d = cast::toNumber(it->second.value);
             // 整数でないリテラルは拒否（逐次の丸めは行列累乗で再現不可）。
-            // 文字列リテラルは cast::toNumber 経由 — "3" は 3、
-            // "abc"/"" は 0 として厳密に扱える。
+            // text リテラルは型・比較・数値化の意味が数値と異なり得る。
+            // 正準数値表記（"3" など）だけを数値として扱い、"bwah"/""/
+            // "3.0"/" 1" のような文字列は拒否する（set x to "bwah" を
+            // 数値 0 とみなす誤コンパイルを防ぐ）。
+            if (op == "text") {
+                SStr* ts = it->second.value.isString()
+                               ? it->second.value.asStrPtr()
+                               : nullptr;
+                if (!ts) return bad("empty text literal");
+                char* endp = nullptr;
+                const std::string lit = SStr::toUtf8(ts->view());
+                const double nd = std::strtod(lit.c_str(), &endp);
+                if (!endp || endp == lit.c_str() || *endp != '\0' ||
+                    !std::isfinite(nd))
+                    return bad("non-numeric string literal");
+                SStr* canon = cast::toString(Value::num(nd));
+                const std::string can = canon ? SStr::toUtf8(canon->view())
+                                              : std::string();
+                if (can != lit)
+                    return bad("non-canonical numeric text literal");
+            }
             if (!std::isfinite(d) || d != std::floor(d) ||
                 d > double(kCap) || d < -double(kCap))
                 return bad("non-integer literal");

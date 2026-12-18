@@ -43,7 +43,7 @@ void Clock::resume() {
 
 std::u16string Keyboard::keyStringToScratchKey(std::u16string key) {
     static const std::unordered_map<std::u16string, std::u16string> kMap = {
-        {u" ", u"space"},
+        {u" ", u"space"}, {u"Space", u"space"},
         {u"ArrowLeft", u"left arrow"}, {u"Left", u"left arrow"},
         {u"ArrowUp", u"up arrow"}, {u"Up", u"up arrow"},
         {u"ArrowRight", u"right arrow"}, {u"Right", u"right arrow"},

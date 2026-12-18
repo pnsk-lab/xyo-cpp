@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xyo Web AOT</title>
+<style>
+body{margin:0;background:#18191c;color:#eee;font:15px system-ui;text-align:center}header{padding:16px}button{font:inherit;padding:8px 20px;cursor:pointer}canvas{display:block;margin:12px auto;max-width:100%;background:white;touch-action:none}#status{white-space:pre-wrap;padding:12px}a{color:#9cf}
+</style>
+</head>
+<body>
+<header><strong>xyo Web AOT</strong> <button id="start" disabled>起動</button> <a href="build.json">ビルド情報</a></header>
+<div id="status" role="status">読み込み中…</div>
+<canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+<script src="player.js" defer></script>
+</body>
+</html>

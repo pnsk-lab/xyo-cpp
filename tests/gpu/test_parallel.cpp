@@ -128,7 +128,8 @@ struct Env {
             {"isStage":false,"name":"S",
              "variables":{"vi":["i",0],"vv":["v",0],"vn":["n",0],
                           "vb":["bound",0],"vw":["w",0],"vj":["j",0]},
-             "lists":{},"broadcasts":{},"blocks":{},"comments":{},
+             "lists":{"ll":["L",[]],"lm":["M",[1,2,3]]},
+             "broadcasts":{},"blocks":{},"comments":{},
              "costumes":[],"sounds":[],"currentCostume":0,"x":0,"y":0,
              "size":100,"direction":90,"rotationStyle":"all around",
              "visible":true,"layerOrder":1}
@@ -253,7 +254,9 @@ void test_cfg_recurrence() {
         b.lit(c2, "VALUE", 2);
         b.inp(cond, "SUBSTACK", c1);
         b.inp(cond, "SUBSTACK2", c2);
-        CHECK(!compileRepeat(b, b.chain({cond})));
+        auto p = compileRepeat(b, b.chain({cond}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     {
         BB b{e.bs};
@@ -265,7 +268,9 @@ void test_cfg_recurrence() {
         Block* c1 = b.changeVar("i", "vi");
         b.lit(c1, "VALUE", 1);
         b.inp(cond, "SUBSTACK", c1);
-        CHECK(!compileRepeat(b, b.chain({cond})));
+        auto p = compileRepeat(b, b.chain({cond}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     {
         BB b{e.bs};   // i *= 2 — 非線形
@@ -274,7 +279,9 @@ void test_cfg_recurrence() {
         b.varInp(m, "NUM1", "i", "vi");
         b.lit(m, "NUM2", 2);
         b.inp(s, "VALUE", m);
-        CHECK(!compileRepeat(b, b.chain({s})));
+        auto p = compileRepeat(b, b.chain({s}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     {
         BB b{e.bs};   // v += i（蓄積 — i も v も両方 carried）
@@ -282,7 +289,9 @@ void test_cfg_recurrence() {
         b.lit(c1, "VALUE", 1);
         Block* c2 = b.changeVar("v", "vv");
         b.varInp(c2, "VALUE", "i", "vi");
-        CHECK(!compileRepeat(b, b.chain({c1, c2})));
+        auto p = compileRepeat(b, b.chain({c1, c2}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     // 読み取り前に書かれない非再帰変数 → 拒否
     {
@@ -305,7 +314,9 @@ void test_cfg_recurrence() {
         b.inp(inner, "SUBSTACK", sw);
         Block* rd = b.setVar("n", "vn");
         b.varInp(rd, "VALUE", "w", "vw");
-        CHECK(!compileRepeat(b, b.chain({inner, rd})));
+        auto p = compileRepeat(b, b.chain({inner, rd}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
 }
 
@@ -485,8 +496,14 @@ void test_cfg_proc() {
     c->next = inc2->id;
     Block* call2 = b2.add("procedures_call");
     call2->mutation = m2;
-    // if が早期 return で i+=1 を飛ばす → 反復毎の step が不定 → 拒否
-    CHECK(!compileRepeat(b2, b2.chain({call2})).has_value());
+    // if が早期 return で i+=1 を飛ばす → 反復毎の step が不定。
+    // コンパイルは guarded slot として受理し、実行時に全区間の終端値が
+    // 初期値と一致しなければ CPU へフォールバックする。
+    {
+        auto p = compileRepeat(b2, b2.chain({call2}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
+    }
     // return なしの逐次 proc は受理されること（上と対照）
     BB b3{e.bs};
     Block* def3 = b3.add("procedures_definition");
@@ -515,6 +532,247 @@ void test_cfg_proc() {
     call4->inputs.set("a0", BlockInput{"", ""});
     auto p4 = compileRepeat(b4, b4.chain({call4}));
     CHECK(p4.has_value());
+}
+
+// motion_movesteps / direction blocks: must prove per-iteration position and
+// heading before moving, because both normally carry across iterations.
+
+// List reporters / append: read-only lists are snapshotted, append lists are
+// written back in lane order. A list read and written in the same loop is
+// rejected because later iterations would observe earlier appends.
+void test_cfg_lists() {
+    using namespace gpu;
+    Env e;
+    CHECK(e.ok);
+    auto listField = [](Block* b, const char* name, const char* id) {
+        BlockField f;
+        f.value = Value::string(SStr::create(utf8ToU16(name)));
+        f.id = id;
+        b->fields["LIST"] = f;
+    };
+    auto itemOf = [&](BB& b, const char* listName, const char* listId,
+                      double index) {
+        Block* it = b.add("data_itemoflist");
+        listField(it, listName, listId);
+        b.lit(it, "INDEX", index);
+        return it;
+    };
+    // append only
+    {
+        BB b{e.bs};
+        Block* add = b.add("data_addtolist");
+        listField(add, "L", "ll");
+        b.lit(add, "ITEM", 1);
+        auto p = compileRepeat(b, add);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK_EQ(p->writeLists.size(), 1u);
+            CHECK_EQ(p->readLists.size(), 0u);
+            CHECK(p->maxListEvents >= 1u);
+        }
+    }
+    // read-only list length / item / contains / item # of
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* len = b.add("data_lengthoflist");
+        listField(len, "M", "lm");
+        b.inp(s, "VALUE", len);
+        auto p = compileRepeat(b, s);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK_EQ(p->readLists.size(), 1u);
+            CHECK_EQ(p->writeLists.size(), 0u);
+        }
+    }
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* it = itemOf(b, "M", "lm", 2);
+        b.inp(s, "VALUE", it);
+        CHECK(compileRepeat(b, s).has_value());
+    }
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* q = b.add("data_itemnumoflist");
+        listField(q, "M", "lm");
+        b.lit(q, "ITEM", 2);
+        b.inp(s, "VALUE", q);
+        CHECK(compileRepeat(b, s).has_value());
+    }
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* q = b.add("data_listcontainsitem");
+        listField(q, "M", "lm");
+        b.lit(q, "ITEM", 2);
+        b.inp(s, "VALUE", q);
+        CHECK(compileRepeat(b, s).has_value());
+    }
+    // read L, append to M -> 2 different lists are fine
+    {
+        BB b{e.bs};
+        Block* add = b.add("data_addtolist");
+        listField(add, "M", "lm");
+        b.inp(add, "ITEM", itemOf(b, "L", "ll", 1));
+        auto p = compileRepeat(b, add);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK_EQ(p->readLists.size(), 1u);
+            CHECK_EQ(p->writeLists.size(), 1u);
+        }
+    }
+    // read and write the same list: classified as snapshot-RW / private
+    {
+        BB b{e.bs};
+        Block* add = b.add("data_addtolist");
+        listField(add, "L", "ll");
+        b.inp(add, "ITEM", itemOf(b, "L", "ll", 1));
+        auto p = compileRepeat(b, add);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK_EQ(p->privateLists.size() + p->snapshotRWLists.size(), 1u);
+            CHECK_EQ(p->snapshotRWLists.size(), 1u);
+        }
+    }
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* len = b.add("data_lengthoflist");
+        listField(len, "L", "ll");
+        b.inp(s, "VALUE", len);
+        Block* add = b.add("data_addtolist");
+        listField(add, "L", "ll");
+        b.lit(add, "ITEM", 1);
+        auto p = compileRepeat(b, b.chain({s, add}));
+        CHECK(p.has_value());
+        if (p) CHECK_EQ(p->snapshotRWLists.size(), 1u);
+    }
+    // all list mutations are recorded as lane events and applied on the CPU
+    for (const char* op : {"data_replaceitemoflist", "data_insertatlist",
+                           "data_deleteoflist", "data_deletealloflist"}) {
+        BB b{e.bs};
+        Block* m = b.add(op);
+        listField(m, "L", "ll");
+        if (std::strcmp(op, "data_deletealloflist") != 0)
+            b.lit(m, "INDEX", 1);
+        if (std::strcmp(op, "data_replaceitemoflist") == 0 ||
+            std::strcmp(op, "data_insertatlist") == 0)
+            b.lit(m, "ITEM", 2);
+        auto p = compileRepeat(b, m);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK_EQ(p->writeLists.size(), 1u);
+            CHECK(p->maxListEvents >= 1u);
+        }
+    }
+    // mutating a list that is also read in the loop uses snapshot-RW
+    {
+        BB b{e.bs};
+        Block* m = b.add("data_replaceitemoflist");
+        listField(m, "L", "ll");
+        b.lit(m, "INDEX", 1);
+        b.inp(m, "ITEM", itemOf(b, "L", "ll", 1));
+        auto p = compileRepeat(b, m);
+        CHECK(p.has_value());
+        if (p) CHECK_EQ(p->snapshotRWLists.size(), 1u);
+    }
+    // operand bounds for raw bytecode
+    {
+        uint32_t code[] = {OP_LIST_LEN, 0, OP_HALT, 0};
+        CHECK(!validateBytecode(code, 2, 0, 0, 0, nullptr, UINT32_MAX,
+                                0, 0));
+        CHECK(validateBytecode(code, 2, 0, 0, 0, nullptr, UINT32_MAX,
+                               1, 0));
+        uint32_t app[] = {OP_PUSH, 0, OP_LIST_APPEND, 0, OP_HALT, 0};
+        CHECK(!validateBytecode(app, 3, 0, 0, 0, nullptr, UINT32_MAX,
+                                0, 0));
+        CHECK(validateBytecode(app, 3, 0, 0, 0, nullptr, UINT32_MAX,
+                               0, 1));
+    }
+}
+
+void test_cfg_motion() {
+    Env e;
+    CHECK(e.ok);
+    auto setX = [](BB& b, double v) {
+        Block* s = b.add("motion_setx"); b.lit(s, "X", v); return s;
+    };
+    auto setY = [](BB& b, double v) {
+        Block* s = b.add("motion_sety"); b.lit(s, "Y", v); return s;
+    };
+    auto point = [](BB& b, double d) {
+        Block* p = b.add("motion_pointindirection");
+        b.lit(p, "DIRECTION", d);
+        return p;
+    };
+    auto move = [](BB& b, double s) {
+        Block* m = b.add("motion_movesteps");
+        b.lit(m, "STEPS", s);
+        return m;
+    };
+    // set x/y; point in direction; move -> accepted
+    {
+        BB b{e.bs};
+        Block* head = b.chain({setX(b, 0), setY(b, 0), point(b, 45),
+                               move(b, 10)});
+        auto pl = compileRepeat(b, head);
+        CHECK(pl.has_value());
+        if (pl) CHECK(pl->hasMotionOps);
+    }
+    // move only -> position/heading carried -> rejected
+    {
+        BB b{e.bs};
+        CHECK(!compileRepeat(b, move(b, 10)).has_value());
+    }
+    // turn only (accumulating heading) -> rejected
+    {
+        BB b{e.bs};
+        Block* t = b.add("motion_turnright");
+        b.lit(t, "DEGREES", 90);
+        CHECK(!compileRepeat(b, t).has_value());
+    }
+    // set x/y; turn 90 -> heading carried accumulation -> rejected
+    {
+        BB b{e.bs};
+        Block* t = b.add("motion_turnright");
+        b.lit(t, "DEGREES", 90);
+        Block* head = b.chain({setX(b, 0), setY(b, 0), t});
+        CHECK(!compileRepeat(b, head).has_value());
+    }
+    // set x/y; point in direction; turn 90; move -> accepted
+    {
+        BB b{e.bs};
+        Block* t = b.add("motion_turnright");
+        b.lit(t, "DEGREES", 90);
+        Block* head = b.chain({setX(b, 0), setY(b, 0), point(b, 45), t,
+                               move(b, 10)});
+        auto pl = compileRepeat(b, head);
+        CHECK(pl.has_value());
+    }
+    // motion_direction reporter without direction writes: uniform snapshot
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        Block* d = b.add("motion_direction");
+        b.inp(s, "VALUE", d);
+        auto pl = compileRepeat(b, s);
+        CHECK(pl.has_value());
+    }
+    // direction reporter after conditional direction write -> rejected
+    {
+        BB b{e.bs};
+        Block* c = b.add("control_if");
+        b.lit(c, "CONDITION", 1);
+        Block* p = point(b, 90);
+        b.inp(c, "SUBSTACK", p);
+        Block* s = b.setVar("v", "vv");
+        Block* d = b.add("motion_direction");
+        b.inp(s, "VALUE", d);
+        auto pl = compileRepeat(b, b.chain({c, s}));
+        CHECK(!pl.has_value());
+    }
 }
 
 void test_cfg_pen() {
@@ -599,8 +857,8 @@ void test_bounds() {
     using namespace gpu;
     {
         uint32_t code[] = {OP_HALT, 0};
-        CHECK(!validateBytecode(code, 1, 97, 0, 0, nullptr));
-        CHECK(!validateBytecode(code, 1, 0, 0, 129, nullptr));
+        CHECK(!validateBytecode(code, 1, 257, 0, 0, nullptr));
+        CHECK(!validateBytecode(code, 1, 0, 0, 257, nullptr));
         CHECK(validateBytecode(code, 1, 0, 0, 0, nullptr));
     }
     for (double step : {1.0000000000000002, 0.9999999999999999}) {
@@ -608,7 +866,9 @@ void test_bounds() {
         BB b{e.bs};
         Block* cv = b.changeVar("i", "vi");
         b.lit(cv, "VALUE", step);
-        CHECK(!compileRepeat(b, cv).has_value());
+        auto p = compileRepeat(b, cv);
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     // 末尾が HALT でない直進/JMPIF0 fallthrough → 拒否
     {
@@ -650,7 +910,7 @@ void test_bounds() {
         BodyScan scan;
         CHECK(!analyzeCfg(nullptr, 0, 0, scan).ok);
         uint32_t code[] = {OP_HALT, 0};
-        CHECK(!analyzeCfg(code, 1, 200, scan).ok);
+        CHECK(!analyzeCfg(code, 1, 257, scan).ok);
     }
     // recurrence の slot ガード
     CHECK(!analyzeRecurrence(nullptr, 0, 4, 0).proven);
@@ -671,7 +931,9 @@ void test_bounds() {
         b.lit(sq, "NUM", 4);
         Block* cv = b.changeVar("i", "vi");
         b.inp(cv, "VALUE", sq);
-        CHECK(!compileRepeat(b, b.chain({cv})).has_value());
+        auto p = compileRepeat(b, b.chain({cv}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     // mod 由来の step → 拒否
     {
@@ -682,16 +944,20 @@ void test_bounds() {
         b.lit(md, "NUM2", 3);
         Block* sv = b.setVar("i", "vi");
         b.inp(sv, "VALUE", md);
-        CHECK(!compileRepeat(b, b.chain({sv})).has_value());
+        auto p = compileRepeat(b, b.chain({sv}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
-    // ソースが f32 に丸められる小数 step（0.1 等は f32 非整数）→
+    // 非整数 step（0.1 等）は反復加算と iter*step が一致しない →
     // 再帰証明しない → carried 読みで拒否
     {
         Env e;
         BB b{e.bs};
         Block* cv = b.changeVar("i", "vi");
         b.lit(cv, "VALUE", 0.1);
-        CHECK(!compileRepeat(b, b.chain({cv})).has_value());
+        auto p = compileRepeat(b, b.chain({cv}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
     // 中間 +2^24 打ち消し: i = (i + 16777216) - 16777216 は step0 →
     // repeat では step0 再帰（snapshot）として受理される場合がある。
@@ -771,7 +1037,7 @@ void test_bounds() {
         CHECK(p.has_value());
         if (p) CHECK(p->nSlots >= 2);
     }
-    // >96 スロット（distinct 変数 100 個 set）→ 拒否
+    // 100 スロットは受理、>256 は拒否
     {
         Env e;
         BB b{e.bs};
@@ -786,15 +1052,30 @@ void test_bounds() {
         }
         Block* h = l[0];
         for (size_t i = 1; i < l.size(); ++i) l[i-1]->next = l[i]->id;
-        CHECK(!compileRepeat(b, h).has_value());
+        CHECK(compileRepeat(b, h).has_value());
     }
-    // >128 wb — 129 個の再帰（affine）変数は slot 上限で先に落ちるか
-    // wb 上限で落ちるか — どちらでも拒否されればよい。
     {
         Env e;
         BB b{e.bs};
         std::vector<Block*> l;
-        for (int i = 0; i < 129; ++i) {
+        for (int i = 0; i < 260; ++i) {
+            char nm[16], id[16];
+            snprintf(nm, 16, "x%d", i);
+            snprintf(id, 16, "vx%d", i);
+            Block* sv = b.setVar(nm, id);
+            b.lit(sv, "VALUE", 1);
+            l.push_back(sv);
+        }
+        Block* h = l[0];
+        for (size_t i = 1; i < l.size(); ++i) l[i-1]->next = l[i]->id;
+        CHECK(!compileRepeat(b, h).has_value());
+    }
+    // >256 wb/slot の carried 変数群 → 拒否
+    {
+        Env e;
+        BB b{e.bs};
+        std::vector<Block*> l;
+        for (int i = 0; i < 260; ++i) {
             char nm[16], id[16];
             snprintf(nm, 16, "y%d", i);
             snprintf(id, 16, "vy%d", i);
@@ -916,6 +1197,7 @@ void test_domains_compile() {
         b.inp(w, "SUBSTACK", b.chain({inc, sn}));
         CHECK(!gpu::compileParallelLoop(b.bs, w));
     }
+    // while i == 10: 反復カウンタの等号条件も counted while として受理
     {
         BB b{e.bs};
         Block* w = b.add("control_while");
@@ -926,7 +1208,9 @@ void test_domains_compile() {
         Block* inc = b.changeVar("i", "vi");
         b.lit(inc, "VALUE", 1);
         b.inp(w, "SUBSTACK", inc);
-        CHECK(!gpu::compileParallelLoop(b.bs, w));
+        auto pl = gpu::compileParallelLoop(b.bs, w);
+        CHECK(pl.has_value());
+        if (pl) CHECK_EQ(pl->program.whileCmp, 5u);
     }
     {
         BB b{e.bs};
@@ -979,25 +1263,19 @@ struct CapRen : RendererAPI {
     uint32_t lanes = 0, nWb = 0, nSlots = 0;
     bool failExec = false;
     bool fillOut = false;
-    std::vector<float> out;        // 偽 laneOut（呼出し側が充填可）
+    std::vector<double> out;       // 偽 laneOut（呼出し側が充填可）
     std::vector<uint32_t> codeCopy;
     const uint32_t* codeSeen = nullptr;
     size_t codeLenSeen = 0;
     void setFlags(uint32_t lane, uint32_t stride, uint32_t bits) {
-        float f;
-        std::memcpy(&f, &bits, 4);
-        out[size_t(lane) * stride] = f;
+        out[size_t(lane) * stride] = double(bits);
     }
     void setWb(uint32_t lane, uint32_t stride, uint32_t nwb,
-               uint32_t wi, float v) {
+               uint32_t wi, double v) {
         uint32_t mw = (nwb + 31) / 32;
-        uint32_t u;
-        std::memcpy(&u,
-                    &out[size_t(lane) * stride + 8 + wi / 32], 4);
+        uint32_t u = uint32_t(out[size_t(lane) * stride + 8 + wi / 32]);
         u |= 1u << (wi % 32);
-        float mf;
-        std::memcpy(&mf, &u, 4);
-        out[size_t(lane) * stride + 8 + wi / 32] = mf;
+        out[size_t(lane) * stride + 8 + wi / 32] = double(u);
         out[size_t(lane) * stride + 8 + mw + wi] = v;
     }
     bool gpuExecParallel(gpu::ExecRequest& req) override {
@@ -1011,7 +1289,7 @@ struct CapRen : RendererAPI {
         if (failExec) return false;
         size_t stride = gpu::laneOutStride(req.nWb);
         if (!fillOut || out.size() < size_t(req.lanes) * stride)
-            out.assign(size_t(req.lanes) * stride, 0.0f);
+            out.assign(size_t(req.lanes) * stride, 0.0);
         req.laneOut = out.data();
         req.executed = true;
         req.nRecords = 0;
@@ -1101,11 +1379,11 @@ void test_helper_while() {
         CHECK(pl.has_value());
         if (!pl) return;
         e.var("vi")->value = Value::num(0);
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 1);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
         CHECK_EQ(ren.lanes, 10u);
         // i0=10 → 0 ターン（dispatch なし）
         e.var("vi")->value = Value::num(10);
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
         // 逆方向 step=-1 + while i<bound → 拒否
         BB b2{e.bs};
         Block* w2 = mkWhile(b2, "operator_lt", false, false, -1);
@@ -1126,7 +1404,7 @@ void test_helper_while() {
         CHECK(pl.has_value());
         if (pl) {
             e.var("vi")->value = Value::num(0);
-            CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 1);
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
             CHECK_EQ(ren.lanes, 11u);
         }
     }
@@ -1138,7 +1416,7 @@ void test_helper_while() {
         CHECK(pl.has_value());
         if (pl) {
             e.var("vi")->value = Value::num(0);
-            CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 1);
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
             CHECK_EQ(ren.lanes, 10u);
         }
     }
@@ -1154,6 +1432,40 @@ void test_helper_while() {
             CHECK_EQ(ren.lanes, 11u);
         }
     }
+    // while i == bound: 一致時のみ 1 反復
+    {
+        BB b{e.bs};
+        Block* w = mkWhile(b, "operator_equals", false, false, 1);
+        auto pl = gpu::compileParallelLoop(b.bs, w);
+        CHECK(pl.has_value());
+        if (pl) {
+            e.var("vi")->value = Value::num(10);
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
+            CHECK_EQ(ren.lanes, 1u);
+            e.var("vi")->value = Value::num(9);
+            int before = ren.calls;
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
+            CHECK_EQ(ren.calls, before);
+        }
+    }
+    // repeat until <i == bound> = while i != bound: 0→10 で 10 レーン
+    {
+        BB b{e.bs};
+        Block* w = mkWhile(b, "operator_equals", true, false, 1);
+        auto pl = gpu::compileParallelLoop(b.bs, w);
+        CHECK(pl.has_value());
+        if (pl) {
+            CHECK_EQ(pl->program.whileCmp, 6u);
+            e.var("vi")->value = Value::num(0);
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
+            CHECK_EQ(ren.lanes, 10u);
+            // 割り切れない終端は無限ループ扱い → CPU
+            int before = ren.calls;
+            CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.5), 0);
+            CHECK_EQ(ren.calls, before);
+        }
+    }
+
     // 非数値/NaN/Inf/非整数開始 → 全て拒否
     {
         BB b{e.bs};
@@ -1163,18 +1475,18 @@ void test_helper_while() {
         if (!pl) return;
         int before = ren.calls;
         e.var("vi")->value = Value::string(SStr::create(u"abc"));
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
         e.var("vi")->value = Value::nan();
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
         e.var("vi")->value = Value::num(
             std::numeric_limits<double>::infinity());
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
         e.var("vi")->value = Value::num(0.5);
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 10.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 0);
         CHECK_EQ(ren.calls, before);
-        // exactness: 2^24 超の範囲 → 拒否
+        // exactness: 2^53 超の範囲 → 拒否（f64 の整数厳密範囲外）
         e.var("vi")->value = Value::num(0);
-        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 20000000.0), 0);
+        CHECK_EQ(xyo_gpu_repeat(&c, &pl->program, 9007199254740994.0), 0);
         CHECK_EQ(ren.calls, before);
         // 非数値境界 → 拒否（helper limit は double だが NaN で）
         e.var("vi")->value = Value::num(0);
@@ -1220,8 +1532,8 @@ void test_helper_writeback() {
     // 偽 laneOut を構築: lane3 が X・size・shade(PENCOLN)、
     // lane2 が Y、hue、penDown の最終ライタ、lane0 が v の最終ライタ
     // （それぞれ独立に最終ライタを持てるか）。
-    ren.out.assign(4 * stride, 0.0f);
-    auto setF = [&](uint32_t lane, size_t off, float v) {
+    ren.out.assign(4 * stride, 0.0);
+    auto setF = [&](uint32_t lane, size_t off, double v) {
         ren.out[lane * stride + off] = v;
     };
     // lane1: X=111
@@ -1238,7 +1550,7 @@ void test_helper_writeback() {
     // lane2: penDown writer
     ren.setFlags(2, stride, 4u | 8u);   // pdDirty + penDown
     // lane0: v の wb（wbIdx 0）
-    ren.setWb(0, stride, nWb, 0, 77.5f);
+    ren.setWb(0, stride, nWb, 0, 77.5);
 
     // gpuExecParallel をもう一度通すには laneOut を差し替える —
     // stub は out.assign で上書きするので、代わりに fillOut モードで
@@ -1282,6 +1594,91 @@ void test_helper_writeback() {
 }
 
 // 未解決変数（globals 参照）/ エイリアス → 拒否・非破壊
+
+// f64 VM: non-f32 literals use the constant table, and integer recurrences
+// remain eligible above the old f32-exact bound (2^24).
+void test_f64_literals() {
+    using namespace gpu;
+    {
+        uint32_t code[] = {OP_PUSH64, 0, OP_HALT, 0};
+        CHECK(!validateBytecode(code, 2, 0, 0, 0, nullptr, 0));
+        CHECK(validateBytecode(code, 2, 0, 0, 0, nullptr, 1));
+    }
+    Env e;
+    CHECK(e.ok);
+    {
+        BB b{e.bs};
+        Block* s = b.setVar("v", "vv");
+        b.lit(s, "VALUE", 0.1);
+        auto p = compileRepeat(b, s);
+        CHECK(p.has_value());
+        if (p) {
+            bool found = false;
+            for (double d : p->constants) if (d == 0.1) found = true;
+            CHECK(found);
+        }
+    }
+    {
+        BB b{e.bs};
+        Block* cv = b.changeVar("i", "vi");
+        b.lit(cv, "VALUE", 33554433.0);   // 2^25 + 1, not exact in f32
+        auto p = compileRepeat(b, cv);
+        CHECK(p.has_value());
+        if (p) {
+            CHECK(!p->induction.empty());
+            if (!p->induction.empty())
+                CHECK_EQ(p->induction[0].step, 33554433.0);
+            bool found = false;
+            for (double d : p->constants)
+                if (d == 33554433.0) found = true;
+            CHECK(found);
+        }
+    }
+}
+
+// A pen-down loop without penDown/penUp can only be offloaded when it does
+// not move (moving with the pen down depends on the previous lane's end
+// position). The runtime rejects the moving case and keeps the CPU path.
+void test_helper_pen_initial_down() {
+    Env e;
+    CHECK(e.ok);
+    CapRen ren;
+    e.rt.renderer = &ren;
+    JitCtx c = makeCtx(e.rt, e.sp);
+    e.sp->penState = std::make_unique<PenState>();
+    e.sp->penState->penDown = true;
+
+    BB b{e.bs};
+    Block* s = b.setVar("v", "vv");
+    b.lit(s, "VALUE", 1);
+    auto pl = compileRepeat(b, s);
+    CHECK(pl.has_value());
+    if (pl) {
+        CHECK(!pl->hasPenOps);
+        CHECK(!pl->hasMotionOps);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pl, 10.0), 1);
+        CHECK_EQ(ren.calls, 1);
+    }
+
+    BB b2{e.bs};
+    Block* g = b2.add("motion_gotoxy");
+    b2.varInp(g, "X", "i", "vi");
+    b2.lit(g, "Y", 0);
+    auto pg = compileRepeat(b2, g);
+    CHECK(pg.has_value());
+    if (pg) {
+        CHECK(!pg->hasPenOps);
+        CHECK(pg->hasMotionOps);
+        int before = ren.calls;
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pg, 10.0), 0);
+        CHECK_EQ(ren.calls, before);
+        e.sp->penState->penDown = false;
+        CHECK_EQ(xyo_gpu_repeat(&c, &*pg, 10.0), 1);
+        CHECK_EQ(ren.calls, before + 1);
+    }
+    e.rt.renderer = nullptr;
+}
+
 void test_helper_unresolved() {
     Env e;
     CHECK(e.ok);
@@ -1317,12 +1714,17 @@ void test_helper_unresolved() {
     auto snapshots = compileRepeat(b, ro);
     CHECK(snapshots.has_value());
     if (snapshots) {
+        // f64 の有限全域をスナップショットできる。非有限だけ拒否する。
         e.var("vb")->value = Value::num(1e300);
-        CHECK_EQ(xyo_gpu_repeat(&c, &*snapshots, 10.0), 0);
-        CHECK_EQ(ren.calls, 0);
-        e.var("vb")->value = Value::num(1);
         CHECK_EQ(xyo_gpu_repeat(&c, &*snapshots, 10.0), 1);
         CHECK_EQ(ren.calls, 1);
+        e.var("vb")->value = Value::num(
+            std::numeric_limits<double>::infinity());
+        CHECK_EQ(xyo_gpu_repeat(&c, &*snapshots, 10.0), 0);
+        CHECK_EQ(ren.calls, 1);
+        e.var("vb")->value = Value::num(1);
+        CHECK_EQ(xyo_gpu_repeat(&c, &*snapshots, 10.0), 1);
+        CHECK_EQ(ren.calls, 2);
     }
     e.rt.renderer = nullptr;
 }
@@ -1699,7 +2101,7 @@ void test_live_vm_chunks() {
     prototype.endAttr[2] = 80; prototype.endAttr[3] = 70;
     prototype.endAttr[4] = 50;
     const size_t stride = gpu::laneOutStride(prototype.nWb);
-    std::vector<float> reference;
+    std::vector<double> reference;
     std::vector<uint8_t> referencePixels;
     uint32_t referenceRecords = 0;
     // Unforced, 7+...+5, and 65+65+1: includes entirely partial workgroups,
@@ -1715,13 +2117,14 @@ void test_live_vm_chunks() {
         CHECK(req.laneOut != nullptr);
         if (!ok || !req.executed || !req.laneOut) return;
         CHECK_EQ(TA::chunks(ren), chunk ? (chunk[0] == '7' ? 19u : 3u) : 1u);
-        // GL PENDOWN emits only on an up-to-down transition: lane zero's
-        // incoming-down movement replaces the other lanes' initial dot.
-        CHECK_EQ(req.nRecords, 3u * req.lanes);
+        // Scratch penDown always draws a dot (even when already down):
+        // lane zero starts down and emits one extra stroke (the incoming
+        // movement), while every other lane starts up.
+        CHECK_EQ(req.nRecords, 3u * req.lanes + 1u);
         Rng expected = before, actual = Rng::global();
         for (int i = 0; i < 4; ++i) CHECK_EQ(actual.next(), expected.next());
         for (uint32_t lane = 0; lane < req.lanes; ++lane)
-            CHECK_EQ(req.laneOut[size_t(lane) * stride + 9], float(lane));
+            CHECK_EQ(req.laneOut[size_t(lane) * stride + 9], double(lane));
         std::vector<uint8_t> pixels = livePenPixels(ren);
         CHECK(!pixels.empty());
         CHECK(pixels != initialPixels);
@@ -1733,7 +2136,7 @@ void test_live_vm_chunks() {
         } else {
             CHECK_EQ(req.nRecords, referenceRecords);
             CHECK(std::memcmp(reference.data(), req.laneOut,
-                              reference.size() * sizeof(float)) == 0);
+                              reference.size() * sizeof(double)) == 0);
             CHECK(pixels == referencePixels);
         }
     }
@@ -1925,6 +2328,66 @@ void test_live_vm() {
         }
     }
 }
+
+void test_live_vm_lists() {
+    if (!liveGpu()) return;
+    Env e;
+    CHECK(e.ok);
+    if (!e.ok) return;
+    SdlRenderer ren;
+    const bool initialized = ren.init(e.rt, 1);
+    CHECK(initialized);
+    if (!initialized) return;
+    std::vector<uint32_t> c;
+    auto op = [&](uint32_t o, uint32_t a = 0) {
+        c.push_back(o); c.push_back(a);
+    };
+    auto pushf = [&](float f) {
+        uint32_t u; std::memcpy(&u, &f, 4); op(gpu::OP_PUSH, u);
+    };
+    auto store = [&](uint32_t slot, uint32_t wb) {
+        op(gpu::OP_STOREVM, slot | (wb << 16));
+    };
+    op(gpu::OP_LIST_LEN, 0); store(0, 0);
+    pushf(2.0f); op(gpu::OP_LIST_ITEM, 0); store(1, 1);
+    pushf(20.0f); op(gpu::OP_LIST_INDEXOF, 0); store(2, 2);
+    pushf(20.0f); op(gpu::OP_LIST_CONTAINS, 0); store(3, 3);
+    op(gpu::OP_ITER); pushf(100.0f); op(gpu::OP_ADD);
+    op(gpu::OP_LIST_APPEND, 0);
+    op(gpu::OP_HALT);
+    const double items[3] = {10, 20, 30};
+    const uint32_t offs[2] = {0, 3};
+    uint32_t wbSlots[4] = {0, 1, 2, 3};
+    gpu::ExecRequest req;
+    req.code = c.data(); req.codeLen = c.size();
+    req.nSlots = 4; req.nWb = 4; req.wbSlots = wbSlots;
+    req.listItems = items; req.nListItems = 3;
+    req.nReadLists = 1; req.listOffsets = offs;
+    req.maxListEvents = 1; req.nWriteLists = 1;
+    req.lanes = 4; req.maxPerLane = 8;
+    req.fenceL = req.fenceB = -1e30;
+    req.fenceR = req.fenceT = 1e30;
+    const bool ok = ren.gpuExecParallel(req);
+    CHECK(ok);
+    if (!ok || !req.executed || !req.laneOut) return;
+    CHECK(!req.overflow);
+    const uint32_t stride = gpu::laneOutStride(4, 1);
+    const uint32_t wbOff = 8 + 1;
+    const uint32_t lcOff = gpu::laneOutListCountOffset(4);
+    const uint32_t leOff = gpu::laneOutListEventsOffset(4);
+    for (uint32_t lane = 0; lane < req.lanes; ++lane) {
+        const double* p = req.laneOut + size_t(lane) * stride;
+        CHECK_EQ(p[wbOff + 0], 3.0);
+        CHECK_EQ(p[wbOff + 1], 20.0);
+        CHECK_EQ(p[wbOff + 2], 2.0);
+        CHECK_EQ(p[wbOff + 3], 1.0);
+        CHECK_EQ(p[lcOff], 1.0);
+        CHECK_EQ(p[leOff], 0.0);          // kind append
+        CHECK_EQ(p[leOff + 1], 0.0);      // write list index
+        CHECK_EQ(p[leOff + 2], 0.0);      // index
+        CHECK_EQ(p[leOff + 3], double(lane + 100));
+    }
+}
 #endif // XYO_JIT
 
 } // namespace
@@ -1951,19 +2414,26 @@ void test_random_numeric_precision() {
         return compileRepeat(b, b.chain({set}));
     };
 
-    // Small, exact integer literals remain eligible for GPU rendering.
+    // The f64 VM handles small, large, fractional and compound endpoints.
     CHECK(make(0, 10).has_value());
     CHECK(make(-100, 100).has_value());
     CHECK(make(0, 8388607).has_value());
+    CHECK(make(0, 3000000000.0).has_value());
+    CHECK(make(0, 3000000000.0, true).has_value());
+    CHECK(make(0, 8388608.0).has_value());
+    CHECK(make(1.5, 10).has_value());
 
-    // Regression: Scratch pick random(0, 3e9) must produce an integer,
-    // but the f32 GPU VM uses the float branch for endpoints >= 2^31.
-    CHECK(!make(0, 3000000000.0).has_value());
-    CHECK(!make(0, 3000000000.0, true).has_value());
-    CHECK(!make(0, 8388608.0).has_value());
-    CHECK(!make(1.5, 10).has_value());
-
-    // Unknown/dynamic endpoints must not be assumed f32-exact.
+    // A read-only (global snapshot) dynamic endpoint is accepted; a variable
+    // written in the body is still a carried read and remains ineligible.
+    {
+        BB b{e.bs};
+        Block* rnd = b.add("operator_random");
+        b.varInp(rnd, "FROM", "n", "vn");
+        b.lit(rnd, "TO", 10);
+        Block* set = b.setVar("v", "vv");
+        b.inp(set, "VALUE", rnd);
+        CHECK(compileRepeat(b, b.chain({set})).has_value());
+    }
     {
         BB b{e.bs};
         Block* rnd = b.add("operator_random");
@@ -1971,7 +2441,9 @@ void test_random_numeric_precision() {
         b.lit(rnd, "TO", 10);
         Block* set = b.setVar("v", "vv");
         b.inp(set, "VALUE", rnd);
-        CHECK(!compileRepeat(b, b.chain({set})).has_value());
+        auto p = compileRepeat(b, b.chain({set}));
+        CHECK(p.has_value());
+        if (p) CHECK(!p->guardedSlots.empty());
     }
 }
 
@@ -1986,6 +2458,8 @@ int test_parallel_gpu() {
     test_cfg_rejects();
     test_cfg_proc();
     test_cfg_pen();
+    test_cfg_motion();
+    test_cfg_lists();
     test_bounds();
     test_domains_compile();
 #if defined(XYO_JIT)
@@ -1993,9 +2467,12 @@ int test_parallel_gpu() {
     test_helper_while();
     test_helper_writeback();
     test_helper_unresolved();
+    test_f64_literals();
+    test_helper_pen_initial_down();
     test_jit_nonfinite_bound();
     test_live_vm();
     test_live_vm_chunks();
+    test_live_vm_lists();
 #endif
     std::printf("parallel gpu tests: %d checks, %d failures\n",
                 p_checks, p_fail);

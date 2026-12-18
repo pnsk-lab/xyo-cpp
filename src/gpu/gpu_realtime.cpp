@@ -159,6 +159,7 @@ struct RealtimePlayer::Impl {
     std::vector<uint64_t> accumBits;
     bool accumBitsValid = false;
     std::vector<float> listData;
+    std::vector<uint32_t> listNone;
     std::vector<uint32_t> listMeta;
     bool listsPacked = false;
     uint64_t sceneVer = 0;
@@ -187,6 +188,12 @@ struct RealtimePlayer::Impl {
     bool accumInit = false;
     bool accumReset = false;
     std::vector<float> accumData;
+    Variable* resVar = nullptr;
+    double userRes = 1.0;
+    bool rayClean = false;
+    double rayX = 0, rayY = 0, rayPenSize = 0;
+    float rayRGBA[4] = {0, 0, 0, 0};
+    bool rayPenDown = false;
 
     const gpu::NativeProgram& curProg() const {
         return prog[mode == gpu::RealtimeMode::Path ? 1 : 0];
@@ -506,17 +513,18 @@ struct RealtimePlayer::Impl {
         if (listsPacked) return true;
         const gpu::NativeProgram& p = curProg();
         listData.clear();
+        listNone.clear();
         listMeta.clear();
         for (const gpu::GlobalVar& g : p.lists) {
             Variable* v = varOf(g.id);
             SList* l = v ? v->list : nullptr;
             uint32_t n = l ? l->len : 0;
-            listMeta.push_back(uint32_t(listData.size() / 2));
+            listMeta.push_back(uint32_t(listData.size()));
             listMeta.push_back(n);
             for (uint32_t i = 0; i < n; ++i) {
                 Value e = l->get0(i);
                 double d = cast::toNumberOrNaN(e);
-                float none = 0.0f;
+                bool none = false;
                 if (std::isnan(d)) {
                     if (e.isString()) {
                         SStr* s = e.asStrPtr();
@@ -525,17 +533,17 @@ struct RealtimePlayer::Impl {
                         for (auto& c : u8)
                             c = char(std::tolower((unsigned char)c));
                         if (u8 == "none") {
-                            none = 1.0f;
-                            listData.push_back(
-                                std::numeric_limits<float>::quiet_NaN());
-                            listData.push_back(none);
-                            continue;
+                            none = true;
+                        } else {
+                            return false;
                         }
-                        return false;
                     }
                 }
-                listData.push_back(float(d));
-                listData.push_back(none);
+                const size_t pos = listData.size();
+                listData.push_back(
+                    (none || std::isnan(d)) ? 0.0f : float(d));
+                while (listNone.size() <= pos / 32u) listNone.push_back(0u);
+                if (none) listNone[pos / 32u] |= 1u << (pos & 31u);
             }
         }
         listsPacked = true;
@@ -568,16 +576,36 @@ struct RealtimePlayer::Impl {
         bumpScene();
     }
 
+    void applyAutoRes(gpu::RealtimeMode m) {
+        if (!resVar) return;
+        double r = userRes;
+        if (m == gpu::RealtimeMode::Ray &&
+            (std::getenv("XYO_GPU_REALTIME_AUTO") ||
+             std::getenv("XYO_GPU_REALTIME_PIXELS"))) {
+            double target = 16384.0;
+            if (const char* e = std::getenv("XYO_GPU_REALTIME_PIXELS")) {
+                const double t = std::atof(e);
+                if (t > 0.0) target = t;
+            }
+            const double area = double(rt->stageWidth) * double(rt->stageHeight);
+            if (area > target)
+                r = std::max(r, std::sqrt(area / target));
+        }
+        resVar->value = Value::numCanonical(r);
+    }
+
     void startSetup() {
         const Block* body = wantMode == gpu::RealtimeMode::Ray
                                 ? bodyTex : bodyReset;
         active = false;
         gpuOk = false;
         mode = wantMode;
+        rayClean = false;
         if (!wantCompiled()) {
             std::string w;
             compileFor(wantMode, &w);
         }
+        applyAutoRes(mode);
         if (body) {
             setupThread =
                 rt->pushThread(body->id, bvh, false, false, body);
@@ -756,6 +784,23 @@ struct RealtimePlayer::Impl {
         bool listCh = listsChanged();
         bool varCh = fpVarsChanged();
         bool accCh = mode == gpu::RealtimeMode::Path && accumChanged();
+        if (mode == gpu::RealtimeMode::Ray && rayClean && !listCh && !varCh) {
+            bool inputCh = bvh->x != rayX || bvh->y != rayY;
+            if (bvh->penState) {
+                const PenState& ps = *bvh->penState;
+                inputCh = inputCh || double(ps.penSize) != rayPenSize ||
+                          ps.rgba[0] != rayRGBA[0] ||
+                          ps.rgba[1] != rayRGBA[1] ||
+                          ps.rgba[2] != rayRGBA[2] ||
+                          ps.rgba[3] != rayRGBA[3] ||
+                          ps.penDown != rayPenDown;
+            }
+            if (!inputCh) {
+                ++completed;
+                return true;
+            }
+            rayClean = false;
+        }
         if (listCh) {
             bumpScene();
             listsPacked = false;
@@ -806,7 +851,9 @@ struct RealtimePlayer::Impl {
         req.vars = varVals.data();
         req.nVars = uint32_t(p.vars.size());
         req.listData = listData.data();
-        req.listElems = listData.size() / 2;
+        req.listElems = listData.size();
+        req.listNone = listNone.data();
+        req.listNoneWords = listNone.size();
         req.listMeta = listMeta.data();
         req.nLists = uint32_t(p.lists.size());
         req.sceneVersion = sceneVer;
@@ -862,6 +909,18 @@ struct RealtimePlayer::Impl {
         gpuOk = true;
         const auto ht3 = hnow();
         writeBack(p, req, varVals, total, cols, rows);
+        snapshotFpVars();
+        if (mode == gpu::RealtimeMode::Ray) {
+            rayClean = true;
+            rayX = bvh->x;
+            rayY = bvh->y;
+            if (bvh->penState) {
+                const PenState& ps = *bvh->penState;
+                rayPenSize = ps.penSize;
+                for (int i = 0; i < 4; ++i) rayRGBA[i] = ps.rgba[i];
+                rayPenDown = ps.penDown;
+            }
+        }
         const double hCommit = htim ? hms(ht3, hnow()) : 0.0;
         if (hasAccum) accumInit = true;
         accumReset = false;
@@ -880,6 +939,8 @@ struct RealtimePlayer::Impl {
         const Block* body = mode == gpu::RealtimeMode::Path
                                 ? bodyPath : bodyRay;
         if (!body) { report("no fallback procedure body"); return false; }
+        rayClean = false;
+        if (resVar) resVar->value = Value::numCanonical(userRes);
         fbThread = rt->pushThread(body->id, bvh, false, false, body);
         fbCounted = false;
         gpuOk = false;
@@ -927,6 +988,15 @@ bool RealtimePlayer::init(Runtime& rt, RealtimeMode mode,
     }
     if (!im.bvh)
         return fail("no supported render target: " + cw);
+    {
+        const gpu::NativeProgram& p0 =
+            im.prog[mode == gpu::RealtimeMode::Path ? 1 : 0];
+        if (p0.slotRes >= 0 && p0.slotRes < int32_t(p0.vars.size())) {
+            im.resVar = im.varOf(p0.vars[p0.slotRes].id);
+            if (im.resVar)
+                im.userRes = cast::toNumber(im.resVar->value);
+        }
+    }
     im.bodyRay = im.procBody(kProcRay);
     im.bodyPath = im.procBody(kProcPath);
     im.bodyTex = im.procBody(kProcTex);
@@ -976,6 +1046,7 @@ bool RealtimePlayer::init(Runtime& rt, RealtimeMode mode,
         self->accumBitsValid = false;
         self->accumInit = false;
         self->accumReset = false;
+        self->rayClean = false;
         self->boundLists.clear();
         self->accumVars.clear();
         self->bumpScene();
@@ -1002,6 +1073,8 @@ void RealtimePlayer::uninstall() {
     if (!impl_ || !impl_->installed || !impl_->rt) return;
     Runtime& rt = *impl_->rt;
     rt.stopAll();
+    if (impl_->resVar)
+        impl_->resVar->value = Value::numCanonical(impl_->userRes);
 #ifdef XYO_JIT
     if (rt.jit) rt.jit->invalidate();
 #endif

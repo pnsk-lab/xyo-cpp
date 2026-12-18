@@ -13,7 +13,7 @@
       const abort = new AbortController();
       const { signal } = abort;
       if (CSS.supports('transform-style', 'preserve-3d')) home.dataset.cubeReady = 'true';
-      const cubes = [...home.querySelectorAll<HTMLElement>('.cube-tilt')];
+      const cubes = [...home.querySelectorAll<HTMLElement>('.cube-tilt, .b3d-tilt')];
       const resetTilt = () => cubes.forEach(cube => {
         cube.style.removeProperty('--pointer-x');
         cube.style.removeProperty('--pointer-y');

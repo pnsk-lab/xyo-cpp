@@ -10,6 +10,8 @@
 #include "aot_emit.hpp"
 #include "parfor.hpp"
 #include "matpow.hpp"
+#include "closedform.hpp"
+#include "saikyo_bridge.hpp"
 #include "../ir/numeric.hpp"
 #include "../ir/diamond.hpp"
 #include "../ir/loop.hpp"
@@ -397,6 +399,31 @@ struct Codegen {
         if (!sub || sub->block.empty()) return nullptr;
         std::string why;
         if (auto p = gpu::compileParallelLoop(blocks, blk, &why)) {
+            if (verbose)
+                std::fprintf(stderr,
+                             "xyo-jit: gpu loop compiled (%s %s) slots=%u "
+                             "wb=%zu rl=%zu wl=%zu priv=%zu snap=%zu ev=%u "
+                             "grd=%zu\n",
+                             blk->id.c_str(), blk->opcode.c_str(),
+                             p->program.nSlots, p->program.wbVars.size(),
+                             p->program.readLists.size(),
+                             p->program.writeLists.size(),
+                             p->program.privateLists.size(),
+                             p->program.snapshotRWLists.size(),
+                             p->program.maxListEvents,
+                             p->program.guardedSlots.size());
+            if (verbose) {
+                for (const auto& pl : p->program.privateLists)
+                    std::fprintf(stderr,
+                                 "xyo-jit:   private list r=%s w=%s\n",
+                                 p->program.readLists[pl.readIdx].id.c_str(),
+                                 p->program.writeLists[pl.writeIdx].id.c_str());
+                for (const auto& pl : p->program.snapshotRWLists)
+                    std::fprintf(stderr,
+                                 "xyo-jit:   snapRW list r=%s w=%s\n",
+                                 p->program.readLists[pl.readIdx].id.c_str(),
+                                 p->program.writeLists[pl.writeIdx].id.c_str());
+            }
             gpuProgs->push_back(
                 std::make_unique<gpu::ParallelLoop>(std::move(*p)));
             return gpuProgs->back().get();
@@ -685,6 +712,112 @@ struct Codegen {
         emitMatPowPlan(*planOpt, cf64(0.0), fb, merge, nullptr);
         return fb;
     }
+
+    /// SAIKYO の閉形式ループ: `control_repeat` の多項式本体を証明して
+    /// 最終値を直接評価する。matpow が落とす変数×変数系が対象。
+    /// xyo_saikyo_eval は「書き戻す変数ごとに 1 回」呼び、全て成功した
+    /// 時だけ applyBB で書き戻す。warp 中のみ試す。
+    bool tryEmitClosedForm(Block* blk, llvm::Value* n, BasicBlock* fallback,
+                           BasicBlock* merge) {
+#ifdef XYO_SAIKYO
+        if (captureReporterListReadEvaluation || matPowDisabled || aot ||
+            runtime.blockCountEnabled || !blocks ||
+            !jit::saikyo::available())
+            return false;
+        std::string why;
+        auto planOpt = jit::analyzeClosedForm(*blocks, blk, &why);
+        if (!planOpt) {
+            if (verbose)
+                std::fprintf(stderr, "xyo-jit: closedform skip (%s): %s\n",
+                             blk->id.c_str(), why.c_str());
+            return false;
+        }
+        return emitClosedFormPlan(*planOpt, n, fallback, merge);
+#else
+        (void)blk; (void)n; (void)fallback; (void)merge;
+        return false;
+#endif
+    }
+
+#ifdef XYO_SAIKYO
+    bool emitClosedFormPlan(jit::ClosedFormPlan& plan, llvm::Value* n,
+                            BasicBlock* fallback, BasicBlock* merge) {
+        const int64_t k = int64_t(plan.vars.size());
+        if (k <= 0 || k > 4) return false;
+
+        // 状態変数の Value* 配列。
+        AllocaInst* varsArr = entryAlloca(ptrt, uint32_t(k), "cf_vars");
+        for (int64_t i = 0; i < k; ++i)
+            b.CreateStore(varValuePtr(plan.vars[size_t(i)]),
+                          b.CreateGEP(ptrt, varsArr, ci64(uint64_t(i))));
+
+        // trip = floor(n + 0.5)（matpow と同じ TIMES 意味論）。
+        // constTimes >= 0 のとき実行時の n と一致するかも確認する。
+        llvm::Value* cond = b.CreateICmpNE(loadIsWarp(), ci32(0));
+        BasicBlock* callBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* applyBB = BasicBlock::Create(lc, "", fn);
+        b.CreateCondBr(cond, callBB, fallback);
+        b.SetInsertPoint(callBB);
+
+        // trip = floor(n+0.5)。bound 変数は vars[] から読むのでここでは
+        // wSlot として添字だけ渡す（定数なら -1）。
+        llvm::Value* tripV = b.CreateFPToSI(
+            b.CreateFAdd(n, cf64(0.5)), i64t);
+
+        AllocaInst* wrArr = entryAlloca(i8t, uint32_t(k), "cf_wr");
+        for (int64_t i = 0; i < k; ++i)
+            b.CreateStore(ci8(uint8_t(plan.written[size_t(i)])),
+                          b.CreateGEP(i8t, wrArr, ci64(uint64_t(i))));
+        AllocaInst* postArr = entryAlloca(i32t, uint32_t(k), "cf_post");
+        for (int64_t i = 0; i < k; ++i)
+            b.CreateStore(ci32(uint32_t(plan.postSrc[size_t(i)])),
+                          b.CreateGEP(i32t, postArr, ci64(uint64_t(i))));
+        AllocaInst* outArr = entryAlloca(f64t, 1, "cf_out");
+
+        // 書き戻す変数ごとに xyo_saikyo_eval を呼ぶ。評価は書き戻さず
+        // 結果を一時 alloca へ保持し、全て ret==1 のときだけ applyBB で
+        // まとめて書き戻す（途中で fallback へ行くと未評価のまま残る）。
+        AllocaInst* resArr = entryAlloca(f64t, uint32_t(k), "cf_res");
+        llvm::Value* allOk = nullptr;
+        bool any = false;
+        for (int64_t i = 0; i < k; ++i) {
+            if (!plan.written[size_t(i)]) continue;
+            any = true;
+            const auto& blob = plan.blobs[size_t(i)];
+            if (blob.empty()) return false;
+            auto* blobTy = ArrayType::get(Type::getInt8Ty(lc),
+                                          uint64_t(blob.size()));
+            auto* g = new GlobalVariable(
+                mod, blobTy, true, GlobalValue::PrivateLinkage,
+                ConstantDataArray::get(lc, blob),
+                prefix + "_saikyo_" + std::to_string(procCounter++));
+            llvm::Value* r = callN(
+                "xyo_saikyo_eval", i32t,
+                {ctxArg, b.CreatePointerCast(g, ptrt),
+                 ci64(uint64_t(blob.size())), varsArr, ci64(uint64_t(k)),
+                 ci64(uint64_t(int64_t(plan.boundVar))), tripV, wrArr,
+                 postArr, outArr});
+            llvm::Value* ok = b.CreateICmpEQ(r, ci32(1));
+            allOk = allOk ? b.CreateAnd(allOk, ok) : ok;
+            llvm::Value* d = b.CreateLoad(f64t, outArr);
+            b.CreateStore(d, b.CreateGEP(f64t, resArr, ci64(uint64_t(i))));
+        }
+        if (!any) {
+            b.CreateBr(merge);
+            return true;
+        }
+        b.CreateCondBr(allOk, applyBB, fallback);
+        b.SetInsertPoint(applyBB);
+        for (int64_t i = 0; i < k; ++i) {
+            if (!plan.written[size_t(i)]) continue;
+            llvm::Value* d = b.CreateLoad(
+                f64t, b.CreateGEP(f64t, resArr, ci64(uint64_t(i))));
+            emitVarSet(plan.vars[size_t(i)], emitCanon(d));
+        }
+        b.CreateBr(merge);
+        return true;
+    }
+#endif // XYO_SAIKYO
 
     bool emitMatPowPlan(jit::MatPowPlan& plan, llvm::Value* n,
                         BasicBlock* fallback, BasicBlock* merge,
@@ -1323,7 +1456,17 @@ struct Codegen {
         layqPollEpoch = epoch;
         llvm::Value* obs = b.CreateLoad(
             i64t, b.CreateConstGEP1_32(i8t, ctxArg, kObservedStopEpochOff));
-        return b.CreateICmpNE(epoch, obs);
+        // The epoch is global: any thread's stop bumps it. Only a victim
+        // thread (Runtime::stopThread published ctx->stopped = 1) may take
+        // the handoff; an unrelated warp loop MUST stay atomic — yielding
+        // here advances currentMSecs/the project timer mid-procedure and
+        // breaks run-without-screen-refresh semantics (the parity
+        // date/timer test measures exactly that).
+        llvm::Value* stopped = b.CreateLoad(
+            i32t, b.CreateConstGEP1_32(
+                      i8t, ctxArg, uint32_t(offsetof(JitCtx, stopped))));
+        return b.CreateAnd(b.CreateICmpNE(epoch, obs),
+                           b.CreateICmpNE(stopped, ci32(0)));
     }
 
     /// ループ末尾の yield 点。non-warp は直接 xyo_yield(_fast)。
@@ -3133,6 +3276,9 @@ struct Codegen {
             "data_variable", "data_setvariableto", "data_changevariableby",
             "data_itemoflist", "data_replaceitemoflist",
             "data_lengthoflist", "data_listcontainsitem",
+            "data_itemnumoflist", "data_listcontents",
+            "data_addtolist", "data_insertatlist",
+            "data_deleteoflist", "data_deletealloflist",
             "operator_add", "operator_subtract", "operator_multiply",
             "operator_divide", "operator_mod", "operator_round",
             "operator_mathop", "operator_lt", "operator_gt",
@@ -3152,6 +3298,10 @@ struct Codegen {
     /// しまい、連結ループが O(n²) に戻る）。影は最適化なので、疑わしければ
     /// 付けない（意味論は tagged 経路で常に正しい）。
     std::unordered_set<std::string> nonNumericVars;
+    /// ループ内で長さを変えるリスト書き込み（add/insert/delete/deleteall）の
+    /// 対象リスト id。これらは PromotedList の len/items キャッシュを無効化
+    /// するため、昇格対象の `lists` からは除外する（変数昇格は維持）。
+    std::unordered_set<std::string> mutatedListIds;
     // Unknown-typed set-variable writes, keyed by the exact block ID.
     // The CFG type-flow pass may prove an entire set of writes numeric.
     // This controls only numeric-shadow profitability, not guard elision.
@@ -3227,7 +3377,14 @@ struct Codegen {
                 trigHoistAllowed = false;
             // No list mutation anywhere in the loop, including aliases by
             // another id/name. A cached string remains rooted by its list.
+            // 長さ変更書き込み（add/insert/delete/deleteall）も同様に
+            // 読み取りメモ化を無効化する — 変更後の読みが古い値を返さない
+            // ようにするため。
             if (b2->opcode == "data_replaceitemoflist" ||
+                b2->opcode == "data_addtolist" ||
+                b2->opcode == "data_insertatlist" ||
+                b2->opcode == "data_deleteoflist" ||
+                b2->opcode == "data_deletealloflist" ||
                 b2->opcode == "control_repeat" || b2->opcode == "control_forever" ||
                 b2->opcode == "control_while" || b2->opcode == "control_repeat_until" ||
                 b2->opcode == "control_for_each") readMemoAllowed = false;
@@ -3285,6 +3442,16 @@ struct Codegen {
                 if (!f) return false;
                 if (listIds.insert(f->id).second) lists.push_back(f);
             }
+            // 長さを変えるリスト書き込みは対象リストを昇格から外す
+            // （PromotedList の len/items を信用できない）。replaceitemoflist
+            // は長さ不変で fast path が items を直接更新するため対象外。
+            if (b2->opcode == "data_addtolist" ||
+                b2->opcode == "data_insertatlist" ||
+                b2->opcode == "data_deleteoflist" ||
+                b2->opcode == "data_deletealloflist") {
+                if (const BlockField* f = findField(b2, "LIST"))
+                    mutatedListIds.insert(f->id);
+            }
             if (!b2->next.empty()) stack.push_back(b2->next);
             for (const auto& [n, in] : b2->inputs.items) {
                 (void)n;
@@ -3307,6 +3474,7 @@ struct Codegen {
         std::vector<const BlockField*> vars;
         std::vector<const BlockField*> lists;
         nonNumericVars.clear();
+        mutatedListIds.clear();
         dynamicWriteSites.clear();
         localVarFacts.clear();
         promotionReads.clear();
@@ -3354,6 +3522,17 @@ struct Codegen {
         for (const BlockField* f : vars)
             if (!f->id.empty() && seenVar.insert(f->id).second)
                 uniq.push_back(f);
+        // 長さ変更書き込みを受けるリストは PromotedList にしない
+        // （len/items のキャッシュが書き込みで陳腐化する）。変数昇格は維持。
+        if (!mutatedListIds.empty()) {
+            std::vector<const BlockField*> kept;
+            kept.reserve(lists.size());
+            for (const BlockField* f : lists)
+                if (f->id.empty() || !mutatedListIds.count(f->id))
+                    kept.push_back(f);
+            lists = std::move(kept);
+        }
+        if (uniq.empty() && lists.empty()) return false;
         // A malformed/name-aliased project may address the same Variable
         // through different IDs. Never forward local SSA values in that
         // case: a store through an alternate ID can invalidate the fact.
@@ -4898,7 +5077,7 @@ struct Codegen {
             auto ok = knownNumOk.find(bits);
             *okOut = ok != knownNumOk.end()
                          ? ok->second
-                         : numericCmpOk(bits, it->second);
+                         : numericCmpOk(bits, it->second, true);
             return it->second;
         }
         if (foldLiteral) {
@@ -7011,6 +7190,98 @@ struct Codegen {
         b.SetInsertPoint(slowBB);
         callN("xyo_list_replace", voidt,
               {ctxArg, varSlot(f, true), idx, item});
+        b.CreateBr(merge);
+        b.SetInsertPoint(merge);
+    }
+
+    void emitListDelete(Block* blk, const BlockField* f) {
+        notePossibleNativeVmWrite();
+        if (xyo_list_storage_mode >= 4 && xyo_list_storage_mode <= 6) {
+            llvm::Value* idx = emitInputOf(blk, "INDEX");
+            callN("xyo_list_delete", voidt,
+                  {ctxArg, varSlot(f, true), idx});
+            return;
+        }
+        llvm::Value* idx = emitInputOf(blk, "INDEX");
+        llvm::Value* l = varListPtr(f);
+        const PromotedList* pl = findPromotedList(f->id);
+        llvm::Value* nonNull = b.CreateICmpNE(
+            b.CreatePtrToInt(l, i64t), ci64(0));
+        BasicBlock* haveBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* fastBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* slowBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* merge = BasicBlock::Create(lc, "", fn);
+        const Variable* knownList = target && !f->id.empty()
+            ? target->lookupVariableById(f->id) : nullptr;
+        const bool alreadyList = knownList &&
+            knownList->type == Variable::kListType && knownList->list;
+        if (pl && (xyo_list_storage_mode == 7 || alreadyList))
+            b.CreateBr(haveBB);
+        else
+            b.CreateCondBr(nonNull, haveBB, slowBB);
+        b.SetInsertPoint(haveBB);
+        guardAdaptiveContiguous(l, pl, slowBB);
+        auto [dBB, d] = emitListIdxAsF64(idx, slowBB);
+        b.SetInsertPoint(dBB);
+        llvm::Value* len = pl ? b.CreateLoad(i32t, pl->len) : b.CreateLoad(
+            i32t, b.CreateConstGEP1_32(i8t, l, kListLenOff));
+        auto [inb, i0] = emitListBounds(d, len);
+        // Numeric out-of-range delete is a no-op; only nonnumeric/special
+        // index strings and adaptive/non-list fallbacks reach slowBB.
+        hotBr(inb, fastBB, merge);
+        b.SetInsertPoint(fastBB);
+        if (!i0) i0 = b.CreateSub(b.CreateFPToSI(d, i64t), ci64(1));
+        llvm::Value* isLast = b.CreateICmpEQ(
+            b.CreateAdd(i0, ci64(1)), b.CreateZExt(len, i64t));
+        BasicBlock* popBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* midBB = BasicBlock::Create(lc, "", fn);
+        b.CreateCondBr(isLast, popBB, midBB);
+        b.SetInsertPoint(popBB);
+        beginListContentWrite();
+        b.CreateStore(
+            b.CreateSub(len, ci32(1)),
+            pl ? pl->len
+               : b.CreateConstGEP1_32(i8t, l, kListLenOff));
+        endListContentWrite();
+        b.CreateBr(merge);
+        b.SetInsertPoint(midBB);
+        callN("xyo_list_delete", voidt,
+              {ctxArg, varSlot(f, true), idx});
+        b.CreateBr(merge);
+        b.SetInsertPoint(slowBB);
+        callN("xyo_list_delete", voidt,
+              {ctxArg, varSlot(f, true), idx});
+        b.CreateBr(merge);
+        b.SetInsertPoint(merge);
+    }
+
+    void emitListDeleteAll(Block* blk, const BlockField* f) {
+        (void)blk;
+        notePossibleNativeVmWrite();
+        if (xyo_list_storage_mode >= 4 && xyo_list_storage_mode <= 6) {
+            callN("xyo_list_deleteall", voidt,
+                  {ctxArg, varSlot(f, true)});
+            return;
+        }
+        llvm::Value* l = varListPtr(f);
+        llvm::Value* nonNull = b.CreateICmpNE(
+            b.CreatePtrToInt(l, i64t), ci64(0));
+        BasicBlock* haveBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* slowBB = BasicBlock::Create(lc, "", fn);
+        BasicBlock* merge = BasicBlock::Create(lc, "", fn);
+        b.CreateCondBr(nonNull, haveBB, merge);
+        b.SetInsertPoint(haveBB);
+        const PromotedList* pl = findPromotedList(f->id);
+        guardAdaptiveContiguous(l, pl, slowBB);
+        beginListContentWrite();
+        b.CreateStore(ci32(0),
+                      pl ? pl->len
+                         : b.CreateConstGEP1_32(i8t, l, kListLenOff));
+        endListContentWrite();
+        b.CreateBr(merge);
+        b.SetInsertPoint(slowBB);
+        callN("xyo_list_deleteall", voidt,
+              {ctxArg, varSlot(f, true)});
         b.CreateBr(merge);
         b.SetInsertPoint(merge);
     }
@@ -10285,10 +10556,14 @@ struct Codegen {
             const bool triedMatPow =
                 osrProtected ? false
                              : tryEmitMatPow(blk, n, head, merge);
-            const bool triedParFor =
+            const bool triedClosedForm =
                 osrProtected || triedMatPow
+                    ? false
+                    : tryEmitClosedForm(blk, n, head, merge);
+            const bool triedParFor =
+                osrProtected || triedMatPow || triedClosedForm
                     ? false : tryEmitParFor(blk, n, head, merge);
-            if (!triedParFor && !triedMatPow) {
+            if (!triedParFor && !triedMatPow && !triedClosedForm) {
                 if (gp) {
                     llvm::Value* done =
                         callN("xyo_gpu_repeat", i32t,
@@ -10762,9 +11037,16 @@ struct Codegen {
                 call1("xyo_yield", voidt, ctxArg);
                 return;
             }
-            call2("xyo_snd_playbegin", voidt, ctxArg,
-                  emitInputOf(blk, "SOUND_MENU"));
+            llvm::Value* waiting = call2("xyo_snd_playbegin", i32t,
+                                         ctxArg, emitInputOf(blk, "SOUND_MENU"));
+            BasicBlock* sndYield = BasicBlock::Create(lc, "", fn);
+            BasicBlock* sndCont = BasicBlock::Create(lc, "", fn);
+            b.CreateCondBr(b.CreateICmpNE(waiting, ci32(0)),
+                           sndYield, sndCont);
+            b.SetInsertPoint(sndYield);
             call1("xyo_yield", voidt, ctxArg);
+            b.CreateBr(sndCont);
+            b.SetInsertPoint(sndCont);
             return;
         }
 
@@ -10844,7 +11126,10 @@ struct Codegen {
             b.CreateBr(waitHead);
             b.SetInsertPoint(waitHead);
             llvm::Value* more = call1("xyo_wait_poll", i32t, ctxArg);
-            b.CreateCondBr(b.CreateICmpNE(more, ci32(0)), waitYield, waitDone);
+            BasicBlock* waitBusy = BasicBlock::Create(lc, "", fn);
+            b.CreateCondBr(b.CreateICmpEQ(more, ci32(0)), waitDone, waitBusy);
+            b.SetInsertPoint(waitBusy);
+            b.CreateCondBr(b.CreateICmpEQ(more, ci32(1)), waitYield, waitHead);
             b.SetInsertPoint(waitYield);
             call1("xyo_yield", voidt, ctxArg);
             b.CreateBr(waitHead);
@@ -11071,16 +11356,17 @@ struct Codegen {
                 emitListAdd(blk, f);
                 return;
             }
-            llvm::Value* v = varSlot(f, true);
-            if (op == "data_deleteoflist")
-                callN("xyo_list_delete", voidt,
-                      {ctxArg, v, emitInputOf(blk, "INDEX")});
-            else if (op == "data_deletealloflist")
-                callN("xyo_list_deleteall", voidt, {ctxArg, v});
-            else
-                callN("xyo_list_insert", voidt,
-                      {ctxArg, v, emitInputOf(blk, "INDEX"),
-                       emitInputOf(blk, "ITEM")});
+            if (op == "data_deleteoflist") {
+                emitListDelete(blk, f);
+                return;
+            }
+            if (op == "data_deletealloflist") {
+                emitListDeleteAll(blk, f);
+                return;
+            }
+            callN("xyo_list_insert", voidt,
+                  {ctxArg, varSlot(f, true), emitInputOf(blk, "INDEX"),
+                   emitInputOf(blk, "ITEM")});
             return;
         }
 
@@ -11359,6 +11645,13 @@ struct Codegen {
             // These do not yield, use interpreter frames, or mutate warpMode.
             "data_addtolist", "data_deletealloflist", "data_itemoflist",
             "data_lengthoflist", "data_replaceitemoflist",
+            // Same class: pure list index/delete and string/math reporters.
+            // They lower to yield-free helpers (xyo_list_itemnum /
+            // xyo_list_delete / xyo_join / the mathop f64 table) with no
+            // interpreter frame or warpMode write, so a warp recursion that
+            // only uses them can still elide its procedure frames.
+            "data_itemnumoflist", "data_deleteoflist",
+            "operator_join", "operator_mathop",
             "operator_letter_of", "operator_length", "operator_contains",
             // A warp loop may trigger the stuck-thread timer, but that
             // suspends the native fiber rather than entering the interpreter.

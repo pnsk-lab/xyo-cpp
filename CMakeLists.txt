@@ -16,12 +16,21 @@ if(EMSCRIPTEN)
   # ブラウザでは WebAssembly を JS 側で使う。wasm3 はネイティブ専用。
   set(XYO_WASM_EXT OFF)
 endif()
-set(XYO_JIT_BACKEND "llvm" CACHE STRING "JIT backend implementation: llvm | wasm | none")
-set_property(CACHE XYO_JIT_BACKEND PROPERTY STRINGS llvm wasm none)
+# x86-64 System V では LLVM 非依存の native バックエンドを既定にする。
+# LLVM が必要な場合だけ明示的に -DXYO_JIT_BACKEND=llvm を指定する。
+set(_xyo_default_jit_backend "llvm")
+if(NOT EMSCRIPTEN AND NOT WIN32 AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  set(_xyo_default_jit_backend "native")
+endif()
+set(XYO_JIT_BACKEND "${_xyo_default_jit_backend}" CACHE STRING "JIT backend implementation: llvm | native | wasm | none")
+set_property(CACHE XYO_JIT_BACKEND PROPERTY STRINGS llvm native wasm none)
+unset(_xyo_default_jit_backend)
 if(NOT XYO_JIT_BACKEND STREQUAL "llvm" AND
+   NOT XYO_JIT_BACKEND STREQUAL "native" AND
    NOT XYO_JIT_BACKEND STREQUAL "none" AND
    NOT XYO_JIT_BACKEND STREQUAL "wasm")
-  message(FATAL_ERROR "Unsupported XYO_JIT_BACKEND=${XYO_JIT_BACKEND} (llvm|wasm|none)")
+  message(FATAL_ERROR "Unsupported XYO_JIT_BACKEND=${XYO_JIT_BACKEND} (llvm|native|wasm|none)")
 endif()
 option(XYO_BUILD_SHELL "Build xyo CLI shell" ON)
 option(XYO_BUILD_TESTS "Build tests" ON)
@@ -205,15 +214,28 @@ if(NOT XYO_NUM_TO_STR_DRAGONBOX)
   list(REMOVE_ITEM XYO_CORE_SOURCES
        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/v8_decimal.cpp")
 endif()
+# LLVM 非依存バックエンドでは MLIR の LLVM lowering 層（frontend.cpp /
+# lower_llvm.cpp）をコンパイルしない。frontend_analysis.cpp /
+# scratch_build.cpp / ir.cpp / passes.cpp は LLVM フリーで残る。
+if(XYO_JIT AND NOT XYO_JIT_BACKEND STREQUAL "llvm")
+  list(REMOVE_ITEM XYO_CORE_SOURCES
+       "${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/frontend.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/lower_llvm.cpp")
+endif()
 if(XYO_JIT)
   file(GLOB_RECURSE XYO_JIT_SOURCES CONFIGURE_DEPENDS src/jit/*.cpp)
   list(REMOVE_ITEM XYO_JIT_SOURCES
-       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/nojit_stub.cpp)
+       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/nojit_stub.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/saikyo_bridge.cpp)
   if(XYO_JIT_BACKEND STREQUAL "llvm")
     list(REMOVE_ITEM XYO_JIT_SOURCES
          ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_none.cpp
          ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_wasm.cpp)
     list(APPEND XYO_CORE_SOURCES src/aot/aot.cpp)
+    # rt_symbols.cpp のうち backend_llvm.cpp 内で定義される診断
+    # シンボル（xyo_jit_guard_slow / xyo_ir001_*）のエントリを有効化。
+    set_property(SOURCE src/jit/rt_symbols.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS XYO_JIT_LLVM_BACKEND=1)
   else()
     list(REMOVE_ITEM XYO_JIT_SOURCES
          ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/codegen.cpp
@@ -225,12 +247,28 @@ if(XYO_JIT)
       list(REMOVE_ITEM XYO_JIT_SOURCES
            ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_wasm.cpp)
     endif()
+    if(XYO_JIT_BACKEND STREQUAL "native")
+      # LLVM を一切リンクしない x86-64 直接 lowering 構成。
+      # backend_none.cpp の NullJitBackend は使わず、createJitBackend は
+      # backend_native.cpp 側が提供する。
+      list(REMOVE_ITEM XYO_JIT_SOURCES
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_none.cpp)
+    endif()
     list(APPEND XYO_CORE_SOURCES src/aot/aot_stub.cpp)
   endif()
   list(APPEND XYO_CORE_SOURCES ${XYO_JIT_SOURCES})
 else()
   # Existing interpreter-only build without JIT runtime helpers.
   list(APPEND XYO_CORE_SOURCES src/jit/nojit_stub.cpp)
+endif()
+
+# LLVM-free native x86-64 JIT backend primitives: pure machine-code encoder
+# and executable-memory management. These are dependency-free and must build
+# in every configuration (LLVM on/off, XYO_JIT off).
+if(NOT XYO_JIT)
+  list(APPEND XYO_CORE_SOURCES
+       src/jit/native/x86_emit.cpp
+       src/jit/native/exec_mem.cpp)
 endif()
 
 # Integer decimal formatter: SysV calling convention, ELF syntax.
@@ -278,9 +316,60 @@ target_compile_definitions(xyo PUBLIC
   XYO_APP_VERSION="${PROJECT_VERSION}"
   XYO_BUILD_TYPE="$<CONFIG>")
 
+# The GL compute executor compiles the same shader source as the Vulkan
+# executor (gpu_vm.comp). Embed it as a raw C++ string at build time so the
+# f64 VM/math implementation has a single source of truth.
+set(XYO_GPU_VM_GL_INC ${CMAKE_CURRENT_BINARY_DIR}/gpu_vm_gl_src.inc)
+add_custom_command(
+  OUTPUT ${XYO_GPU_VM_GL_INC}
+  COMMAND ${CMAKE_COMMAND}
+          -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/gpu_vm.comp
+          -DDST=${XYO_GPU_VM_GL_INC}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_glsl.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/shaders/gpu_vm.comp
+          ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_glsl.cmake
+  VERBATIM)
+target_sources(xyo PRIVATE ${XYO_GPU_VM_GL_INC})
+target_include_directories(xyo PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 if(XYO_WASM_EXT)
   target_compile_definitions(xyo PUBLIC XYO_WASM_EXT=1)
   target_include_directories(xyo PRIVATE third_party/wasm3/source)
+endif()
+
+# --- Project SAIKYO 解析ライブラリ（vendored: third_party/saikyo）---
+# ヘッダオンリーだが例外を多用するため、-fno-exceptions の xyo 本体とは別に
+# -fexceptions 付きの静的ライブラリへ切り出す。呼び出しは
+# src/jit/saikyo_bridge.hpp の no-exception API を通す。
+option(XYO_SAIKYO "Enable vendored Project SAIKYO analysis library" ON)
+set(XYO_SAIKYO_ENABLED OFF)
+if(XYO_SAIKYO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/saikyo/include/saikyo_api.hpp")
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("__int128 x = 0; int main(){return (int)x;}"
+                            XYO_HAVE_INT128)
+  if(XYO_HAVE_INT128)
+    if(NOT EMSCRIPTEN)
+      add_library(saikyo_bridge STATIC src/jit/saikyo_bridge.cpp)
+      # ライブラリ名の衝突回避のため xyo_ 接頭辞付きで実装する。
+      set_target_properties(saikyo_bridge PROPERTIES OUTPUT_NAME xyo_saikyo_bridge)
+      target_include_directories(saikyo_bridge PRIVATE src third_party/saikyo/include)
+      target_compile_features(saikyo_bridge PRIVATE cxx_std_20)
+      # SAIKYO の健全性契約と同じ浮動小数点設定（上流 CMakeLists 準拠）。
+      target_compile_options(saikyo_bridge PRIVATE -fexceptions -ffp-contract=off)
+      if(NOT MSVC)
+        target_compile_options(saikyo_bridge PRIVATE -fno-fast-math)
+      endif()
+      target_link_libraries(xyo PRIVATE saikyo_bridge)
+      target_compile_definitions(xyo PUBLIC XYO_SAIKYO=1)
+      set(XYO_SAIKYO_ENABLED ON)
+      message(STATUS "saikyo: vendored analysis library enabled")
+    else()
+      message(STATUS "saikyo: disabled under Emscripten")
+    endif()
+  else()
+    message(STATUS "saikyo: disabled (__int128 not available)")
+  endif()
+else()
+  message(STATUS "saikyo: disabled")
 endif()
 if(XYO_JSON_YYJSON)
   if(EMSCRIPTEN OR XYO_STATIC OR CMAKE_CROSSCOMPILING)
@@ -406,6 +495,17 @@ endif()
 if(XYO_JIT)
   target_compile_definitions(xyo PUBLIC XYO_JIT=1
     XYO_JIT_BACKEND_NAME="${XYO_JIT_BACKEND}")
+  if(XYO_JIT_BACKEND STREQUAL "native")
+    # native 構成は LLVM に一切依存しない: llvm-config を呼ばず、
+    # LLVM の include/lib/link をすべてスキップする。
+    target_compile_definitions(xyo PUBLIC XYO_JIT_BACKEND_NATIVE=1)
+  endif()
+  if(NOT XYO_JIT_BACKEND STREQUAL "llvm")
+    # LLVM をリンクしない構成（native/none/wasm）では、診断系ヘッダの
+    # LLVM 依存部分をコンパイルしない（libLLVM の ABI ガードシンボルが
+    # リンクできないため）。
+    target_compile_definitions(xyo PUBLIC XYO_JIT_NO_LLVM_HEADERS=1)
+  endif()
   if(XYO_RT001_ORC_FDE_PLUGIN)
     target_compile_definitions(xyo PRIVATE
       XYO_RT001_ORC_FDE_PLUGIN=1)
@@ -418,55 +518,57 @@ if(XYO_JIT)
       "${XYO_RT001_UNWIND_X86_64_LIBRARY}"
       ${CMAKE_DL_LIBS})
   endif()
-  target_include_directories(xyo SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
-  # LLVM 23 では Intrinsic::getDeclaration が getOrInsertDeclaration に
-  # 改名された。18〜23 の差を吸収するため、宣言の有無をコンパイルで調べる。
-  # LLVM ヘッダは ABI チェック用のシンボルを要求するので、リンクせず
-  # 静的ライブラリとしてコンパイルだけを行う。
-  include(CheckCXXSourceCompiles)
-  set(_xyo_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
-  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-  set(CMAKE_REQUIRED_INCLUDES ${LLVM_INCLUDE_DIRS})
-  set(CMAKE_REQUIRED_QUIET ON)
-  check_cxx_source_compiles([[
-    #include <llvm/ADT/ArrayRef.h>
-    #include <llvm/IR/Function.h>
-    #include <llvm/IR/Intrinsics.h>
-    #include <llvm/IR/Module.h>
-    #include <type_traits>
-    #include <utility>
-    int main() {
-      using Fn = decltype(llvm::Intrinsic::getOrInsertDeclaration(
-          std::declval<llvm::Module*>(), std::declval<llvm::Intrinsic::ID>(),
-          std::declval<llvm::ArrayRef<llvm::Type*>>()));
-      static_assert(std::is_same_v<Fn, llvm::Function*>);
-      return 0;
-    }
-  ]] XYO_LLVM_HAS_GET_OR_INSERT)
-  set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_xyo_saved_try_type}")
-  unset(_xyo_saved_try_type)
-  if(XYO_LLVM_HAS_GET_OR_INSERT)
-    target_compile_definitions(xyo PUBLIC XYO_LLVM_GET_OR_INSERT=1)
-    # テスト用ターゲットは xyo をリンクしないものがあり、PUBLIC の定義が
-    # 伝播しない。ヘッダ側の #if が全 TU で正しく選ばれるよう全体にも付ける。
-    add_compile_definitions(XYO_LLVM_GET_OR_INSERT=1)
-  endif()
-  if(XYO_LLVM_LINK_DIRS)
-    target_link_directories(xyo PUBLIC ${XYO_LLVM_LINK_DIRS})
-  endif()
-  # LLVM headers require RTTI disabled-compatible flags; keep exceptions off in our code
-  target_link_libraries(xyo PUBLIC ${LLVM_LIBS} ${LLVM_SYSTEM_LIBS})
-  if(XYO_STATIC_LLVM OR XYO_STATIC)
-    # 静的リンクでは -rpath を落とすが、ライブラリ探索パス(-L)は必要
-    # （LLVM の静的アーカイブは /usr/lib/llvm-NN/lib にある）。
-    separate_arguments(XYO_LLVM_LDFLAGS_LIST NATIVE_COMMAND "${LLVM_LDFLAGS}")
-    foreach(_f ${XYO_LLVM_LDFLAGS_LIST})
-      if(_f MATCHES "^-L")
-        target_link_options(xyo PUBLIC ${_f})
-      endif()
-    endforeach()
-  else()
-    target_link_options(xyo PUBLIC ${LLVM_LDFLAGS})
+  if(XYO_JIT_BACKEND STREQUAL "llvm")
+    target_include_directories(xyo SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
+    # LLVM 23 では Intrinsic::getDeclaration が getOrInsertDeclaration に
+    # 改名された。18〜23 の差を吸収するため、宣言の有無をコンパイルで調べる。
+    # LLVM ヘッダは ABI チェック用のシンボルを要求するので、リンクせず
+    # 静的ライブラリとしてコンパイルだけを行う。
+    include(CheckCXXSourceCompiles)
+    set(_xyo_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    set(CMAKE_REQUIRED_INCLUDES ${LLVM_INCLUDE_DIRS})
+    set(CMAKE_REQUIRED_QUIET ON)
+    check_cxx_source_compiles([[
+      #include <llvm/ADT/ArrayRef.h>
+      #include <llvm/IR/Function.h>
+      #include <llvm/IR/Intrinsics.h>
+      #include <llvm/IR/Module.h>
+      #include <type_traits>
+      #include <utility>
+      int main() {
+        using Fn = decltype(llvm::Intrinsic::getOrInsertDeclaration(
+            std::declval<llvm::Module*>(), std::declval<llvm::Intrinsic::ID>(),
+            std::declval<llvm::ArrayRef<llvm::Type*>>()));
+        static_assert(std::is_same_v<Fn, llvm::Function*>);
+        return 0;
+      }
+    ]] XYO_LLVM_HAS_GET_OR_INSERT)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_xyo_saved_try_type}")
+    unset(_xyo_saved_try_type)
+    if(XYO_LLVM_HAS_GET_OR_INSERT)
+      target_compile_definitions(xyo PUBLIC XYO_LLVM_GET_OR_INSERT=1)
+      # テスト用ターゲットは xyo をリンクしないものがあり、PUBLIC の定義が
+      # 伝播しない。ヘッダ側の #if が全 TU で正しく選ばれるよう全体にも付ける。
+      add_compile_definitions(XYO_LLVM_GET_OR_INSERT=1)
+    endif()
+    if(XYO_LLVM_LINK_DIRS)
+      target_link_directories(xyo PUBLIC ${XYO_LLVM_LINK_DIRS})
+    endif()
+    # LLVM headers require RTTI disabled-compatible flags; keep exceptions off in our code
+    target_link_libraries(xyo PUBLIC ${LLVM_LIBS} ${LLVM_SYSTEM_LIBS})
+    if(XYO_STATIC_LLVM OR XYO_STATIC)
+      # 静的リンクでは -rpath を落とすが、ライブラリ探索パス(-L)は必要
+      # （LLVM の静的アーカイブは /usr/lib/llvm-NN/lib にある）。
+      separate_arguments(XYO_LLVM_LDFLAGS_LIST NATIVE_COMMAND "${LLVM_LDFLAGS}")
+      foreach(_f ${XYO_LLVM_LDFLAGS_LIST})
+        if(_f MATCHES "^-L")
+          target_link_options(xyo PUBLIC ${_f})
+        endif()
+      endforeach()
+    else()
+      target_link_options(xyo PUBLIC ${LLVM_LDFLAGS})
+    endif()
   endif()
 endif()
 
@@ -803,7 +905,7 @@ if(XYO_BUILD_SHELL)
         -sMODULARIZE=1
         -sEXPORT_NAME=createXyo
         -sMAXIMUM_MEMORY=2147483648
-        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_selftest)
+        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_selftest,_xyo_full_aot_g)
     endif()
     if(XYO_WASM_ASYNCIFY)
       target_link_options(xyo-cli PRIVATE -sASYNCIFY)
@@ -813,7 +915,7 @@ if(XYO_BUILD_SHELL)
         -sENVIRONMENT=web
         -sFORCE_FILESYSTEM=1
         -sINVOKE_RUN=0
-        -sEXPORTED_RUNTIME_METHODS=callMain,FS
+        -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV
         --shell-file ${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html)
       set_target_properties(xyo-cli PROPERTIES SUFFIX ".html")
       # シェル変更で再リンクされるように依存を明示（emcc は追跡しない）

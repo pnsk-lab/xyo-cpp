@@ -10,6 +10,9 @@
 // 戻す。これにより warp 手続き本体のループは isWarp==1 が静的に確定する。
 #include "scratch_build.hpp"
 
+#include "../model/target.hpp"
+#include "../engine/runtime.hpp"
+
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -67,6 +70,8 @@ public:
     bool hasLoop() const { return hasLoop_; }
     /// スタックレス・コルーチン化を前提とした IR を作る。
     void setCoroMode(bool on) { coroMode_ = on; }
+    /// broadcast メニュー解決用の実行対象スプライト。
+    void setTarget(const xyo::Target* t) { target_ = t; }
     /// 内部で yield する helper（compat・glide 等）を使ってしまったか。
     bool usedInternalYield() const { return internalYield_; }
     bool failed() const { return !error_.empty(); }
@@ -128,6 +133,7 @@ private:
     /// スタックレス・コルーチン化前提の emission（backend の
     /// stackless::lower が受理できる形にする）。
     bool coroMode_ = false;
+    const xyo::Target* target_ = nullptr;
     /// compat 等、内部で Fiber を yield する helper を使った。
     bool internalYield_ = false;
     /// legacy codegen の nestedBranchDepth と同じ数え方: あらゆる
@@ -139,6 +145,12 @@ private:
     /// par-for ワーカー本体の emit 中は空でない。カウンタ変数 id を
     /// 保持し、data_variable 読み出しを xyo.pfctr へ差し替える。
     std::string pfCounterId_;
+    /// pfctr は xyo_par_for が渡す init+iter*delta（反復開始時点の値）。
+    /// change は本体 emit で落とされるので、append より前に実行された
+    /// change の合計を pfctr に足さないと逐次と値がずれる
+    /// （change-then-append 形で +delta ズレていた。legacy は
+    /// varOverride へ change を replay していたが MLIR 版は未実装だった）。
+    double pfCounterBias_ = 0.0;
     std::string error_;
 
     bool fail(const std::string& why) {
@@ -219,7 +231,24 @@ private:
             (child->opcode == "data_variable" ||
              child->opcode == "data_listcontents");
         if (child->shadow && !child->fields.empty() && !referenceShadow) {
-            const xyo::Value& fv = child->fields.begin()->second.value;
+            const xyo::BlockField& bf = child->fields.begin()->second;
+            // JS irgen / legacy codegen の shadowConstant と同じく、
+            // broadcast メニューはコンパイル時に id→名前解決する。
+            // （id と名前が desync しているプロジェクトで、生の shadow
+            // テキストをそのまま送っても receiver は見付からない。）
+            if (child->opcode == "event_broadcast_menu" && target_) {
+                const Target* stage = nullptr;
+                if (target_->runtime)
+                    stage = target_->runtime->getTargetForStage();
+                if (!stage) stage = target_;
+                std::u16string nm;
+                if (bf.value.isString() && bf.value.asStrPtr())
+                    nm = std::u16string(bf.value.asStrPtr()->view());
+                if (Variable* bv = const_cast<Target*>(stage)->lookupBroadcastMsg(bf.id, nm))
+                    return constFromValue(b, xyo::Value::string(
+                                             SStr::create(bv->name)));
+            }
+            const xyo::Value& fv = bf.value;
             if (isNumericShadow(child->opcode))
                 return numericLiteralValue(b, fv);
             return constFromValue(b, fv);
@@ -453,8 +482,17 @@ Value ScriptBuilder::emitReporter(Builder& b, const xyo::Block& blk) {
         if (!f) return {};
         // par-for ワーカー内のカウンタ読み出しは反復ローカルの
         // xyo.pfctr（実変数ではない。legacy の varOverride 相当）。
-        if (pfCounterId_ == f->id)
-            return b.create("xyo.pfctr", {}, {Type::value()})->result(0);
+        if (pfCounterId_ == f->id) {
+            Value ctr = b.create("xyo.pfctr", {}, {Type::value()})->result(0);
+            if (pfCounterBias_ != 0.0) {
+                // 反復内でこの読み出しより前に実行された change の合計を
+                // 加える（整数同士の加算なので binary64 で厳密）。
+                Value bv = constFromValue(b, xyo::Value::num(pfCounterBias_));
+                ctr = b.create("xyo.add", {ctr, bv}, {Type::value()})
+                          ->result(0);
+            }
+            return ctr;
+        }
         return b.getVar(f->id, fieldName(*f));
     }
     if (isArgumentReporter(op)) {
@@ -632,6 +670,7 @@ bool ScriptBuilder::emitCompatStatement(Builder& b, const xyo::Block& blk) {
     b.create("xyo.compat.call", std::move(args), {},
              {{"bc", Attr::integer(static_cast<int64_t>(
                   reinterpret_cast<uintptr_t>(bc)))},
+              {"bid", Attr::str(blk.id)},
               {"args", Attr::str(names)}});
     return true;
 }
@@ -667,6 +706,7 @@ Value ScriptBuilder::emitCompatValue(Builder& b, const xyo::Block& blk) {
     return b.create("xyo.compat.get", std::move(args), {Type::value()},
                     {{"bc", Attr::integer(static_cast<int64_t>(
                           reinterpret_cast<uintptr_t>(bc)))},
+                     {"bid", Attr::str(blk.id)},
                      {"args", Attr::str(names)}})
         ->result(0);
 }
@@ -1190,9 +1230,31 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
                 // ITEM 式だけを emit する（カウンタの change は
                 // arg で渡され、変数へは書かない）。
                 pfCounterId_ = plan.counterField->id;
+                pfCounterBias_ = 0.0;
                 for (const xyo::Block* cb = plan.bodyHead; cb;
                      cb = cb->next.empty() ? nullptr
                                            : blocks_.getBlock(cb->next)) {
+                    if (cb->opcode == "data_changevariableby") {
+                        // change 自体は本体で落とすが、後続の読み出しには
+                        // 効いている必要があるため累計に足す。抽出は
+                        // analyzeParFor と同じく shadow の数値フィールド
+                        // （math_number 系）から cast::toNumber で。
+                        double step = 0.0;
+                        const xyo::BlockInput* vi = findInput(*cb, "VALUE");
+                        if (vi) {
+                            const std::string& sid =
+                                !vi->block.empty() ? vi->block : vi->shadow;
+                            const xyo::Block* sh = sid.empty()
+                                ? nullptr : blocks_.getBlock(sid);
+                            if (sh) {
+                                auto fit = sh->fields.find("NUM");
+                                if (fit != sh->fields.end())
+                                    step = cast::toNumber(fit->second.value);
+                            }
+                        }
+                        pfCounterBias_ += step;
+                        continue;
+                    }
                     if (cb->opcode != "data_addtolist") continue;
                     const xyo::BlockField* lf =
                         cb->fields.find("LIST") != cb->fields.end()
@@ -1211,6 +1273,7 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
                                {{"slot", Attr::integer(slot)}});
                 }
                 pfCounterId_.clear();
+                pfCounterBias_ = 0.0;
                 pfb.createTerminator("xyo.yield", {});
                 Op* ifOp = b.create("xyo.if", {tryOp->result(0)}, {});
                 Region* tr = ifOp->addRegion();
@@ -1526,13 +1589,16 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
         const xyo::BlockField* f = findField(blk, "STOP_OPTION", "STOP_OPTION");
         if (!f) return false;
         const std::string opt = fieldName(*f);
-        // 手続きの中の stop all / stop this script は、呼び出し元まで
-        // unwind する必要がある（レガシー codegen は戻り直後に
-        // c->stopped を見る）。MLIR 経路はその契約を実装していないので
-        // 安全側に倒してスクリプト全体を従来経路へ回す
-        // （`general_stop_all_in_proc` の SIGSEGV 対策）。
-        if (current_ && (opt == "all" || opt == "this script"))
-            return fail("stop inside procedure");
+        // Scratch の "stop this script" は手続き内では手続きだけを終了し、
+        // 呼出し元の続きへ戻る（TW jsgen: isProcedure なら return ""）。
+        // スクリプト全体を止めてはいけない。reporter の戻り値も ""。
+        if (opt == "this script" && current_) {
+            Value empty = constFromValue(b, xyo::Value::emptyStr());
+            if (failed()) return false;
+            b.create("xyo.procret", {empty}, {});
+            terminated_ = true;
+            return true;
+        }
         if (opt == "all" || opt == "this script") {
             b.create("xyo.stop", {}, {},
                      {{"kind", Attr::str(opt == "all" ? "all" : "script")}});
@@ -1546,8 +1612,8 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
         return fail("unknown stop option: " + opt);
     }
     if (op == "control_delete_this_clone") {
-        // 手続き内の clone 削除も同様に unwind が要る。
-        if (current_) return fail("delete clone inside procedure");
+        // clone 削除はクローン上でのみ停止し、手続き内なら呼出し側の
+        // stopped 検査でエントリまで巻き戻る（元ターゲットでは no-op）。
         b.create("xyo.stop", {}, {}, {{"kind", Attr::str("clone")}});
         return true;
     }
@@ -1760,6 +1826,8 @@ BuildOutcome buildScriptFromBlocks(Module& module, Blocks& blocks,
     }
     ScriptBuilder sb(module, blocks, pin, entryName, lenient);
     if (options && options->coroMode) sb.setCoroMode(true);
+    if (options && options->target)
+        sb.setTarget(static_cast<const xyo::Target*>(options->target));
     if (!sb.build(topId)) {
         out.reason = sb.error();
         return out;

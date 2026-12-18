@@ -3,6 +3,7 @@
 // headless `run` や Windows .exe でも GPU オフロードが効く。ローダは
 // dlopen/LoadLibrary で遅延解決し、無い環境では supported=false →
 // 呼出し側は CPU フォールバック。
+#include <cmath>
 #include "gpu_vulkan.hpp"
 
 #include "gpu_analysis.hpp"   // penOrderOffsets
@@ -61,6 +62,7 @@ struct VkApi {
     PFN_vkDestroyInstance                  DestroyInstance;
     PFN_vkEnumeratePhysicalDevices         EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties      GetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceFeatures        GetPhysicalDeviceFeatures;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
     PFN_vkCreateDevice                     CreateDevice;
@@ -135,7 +137,8 @@ struct VkCtx {
     VkDescriptorPool        dpool = VK_NULL_HANDLE;
     VkDescriptorSet         dset = VK_NULL_HANDLE;
     VkFence                 fence = VK_NULL_HANDLE;
-    Buf                     params, code, globs, recs, cnts, lout;
+    Buf                     params, code, globs, consts, lists, priv, pout,
+                            recs, cnts, lout;
     VkDeviceSize            ssboMax = 0;
     uint32_t                maxGroupsX = 0;
     std::vector<uint32_t>   cntHost;
@@ -254,6 +257,10 @@ void shutdown() {
         destroyBuf(g.params);
         destroyBuf(g.code);
         destroyBuf(g.globs);
+        destroyBuf(g.consts);
+        destroyBuf(g.lists);
+        destroyBuf(g.priv);
+        destroyBuf(g.pout);
         destroyBuf(g.recs);
         destroyBuf(g.cnts);
         destroyBuf(g.lout);
@@ -331,6 +338,7 @@ bool initImpl() {
     LOAD(EnumeratePhysicalDevices);
     LOAD(DestroyInstance);
     LOAD(GetPhysicalDeviceProperties);
+    LOAD(GetPhysicalDeviceFeatures);
     LOAD(GetPhysicalDeviceMemoryProperties);
     LOAD(GetPhysicalDeviceQueueFamilyProperties);
     LOAD(CreateDevice);
@@ -368,6 +376,11 @@ bool initImpl() {
         vk.GetPhysicalDeviceQueueFamilyProperties(devs[i], &qc, qf.data());
         for (uint32_t j = 0; j < qc; ++j) {
             if (!(qf[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            // The f64 VM needs the optional shaderFloat64 feature. Devices
+            // without it fall back to the CPU JIT instead of approximate f32.
+            VkPhysicalDeviceFeatures feat = {};
+            vk.GetPhysicalDeviceFeatures(devs[i], &feat);
+            if (!feat.shaderFloat64) break;
             g.phys        = devs[i];
             g.qf          = j;
             g.ssboMax     = pp.limits.maxStorageBufferRange;
@@ -391,10 +404,13 @@ bool initImpl() {
         .queueCount       = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceFeatures enabledFeatures = {};
+    enabledFeatures.shaderFloat64 = VK_TRUE;
     VkDeviceCreateInfo di = {
         .sType                 = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount  = 1,
         .pQueueCreateInfos     = &qi,
+        .pEnabledFeatures      = &enabledFeatures,
     };
 #ifdef __APPLE__
     // Required by a VK_KHR_portability_subset physical device.
@@ -447,9 +463,9 @@ bool initImpl() {
 
     vk.GetDeviceQueue(g.dev, g.qf, 0, &g.queue);
 
-    // descriptor set layout: binding0..5 = STORAGE_BUFFER（シェーダ準拠）
-    VkDescriptorSetLayoutBinding binds[6] = {};
-    for (uint32_t i = 0; i < 6; ++i) {
+    // descriptor set layout: binding0..9 = STORAGE_BUFFER（シェーダ準拠）
+    VkDescriptorSetLayoutBinding binds[10] = {};
+    for (uint32_t i = 0; i < 10; ++i) {
         binds[i].binding         = i;
         binds[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binds[i].descriptorCount = 1;
@@ -457,7 +473,7 @@ bool initImpl() {
     }
     VkDescriptorSetLayoutCreateInfo dl = {
         .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 6,
+        .bindingCount = 10,
         .pBindings    = binds,
     };
     if (vk.CreateDescriptorSetLayout(g.dev, &dl, nullptr,
@@ -498,7 +514,7 @@ bool initImpl() {
 
     VkDescriptorPoolSize psz = {
         .type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = 6,
+        .descriptorCount = 10,
     };
     VkDescriptorPoolCreateInfo dp = {
         .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -553,22 +569,86 @@ bool vulkanExecParallel(ExecRequest& req) {
     if (!init()) return false;
     std::lock_guard<std::mutex> lk(g.mu);
 
-    const uint32_t stride = laneOutStride(req.nWb);
-    // Shared ABI: fixed20 + wb slots + 7 carried fields + global lane base.
-    const uint64_t paramBytes = (uint64_t(28) + req.nWb) * 4;
+    const uint32_t stride = laneOutStride(req.nWb, req.maxListEvents);
+    // Shared ABI: fixed20 + wb slots + carried fields + lane base + meta.
+    const uint64_t paramBytes =
+        gpuParamDoubles(req.nWb, req.nReadLists, req.nPrivateLists,
+                        req.nSnapshotRW, req.nGuardedSlots) *
+        8;
     const uint64_t codeBytes  = (uint64_t)req.codeLen * 4;
-    const uint64_t globBytes  = (uint64_t)std::max<uint32_t>(req.nGlobals, 1) * 4;
+    const uint64_t globBytes  = (uint64_t)std::max<uint32_t>(req.nGlobals, 1) * 8;
+    const uint64_t constBytes = (uint64_t)std::max<uint32_t>(req.nConstants, 1) * 8;
+    const uint64_t listBytes  = (uint64_t)std::max<uint32_t>(req.nListItems, 1) * 8;
+    const uint64_t privBytes  =
+        uint64_t(req.lanes) * req.nPrivateLists *
+        (kPrivateListCap + 1) * 8;
+    const uint64_t poutBytes  =
+        uint64_t(std::max<uint32_t>(req.nPrivateLists, 1)) *
+        (kPrivateListCap + 1) * 8;
     const uint64_t cntBytes   = (uint64_t)req.lanes * 4;
-    const uint64_t loutBytes  = (uint64_t)req.lanes * stride * 4;
+    const uint64_t loutBytes  = (uint64_t)req.lanes * stride * 8;
     // Binding 2 remains valid, but the headless shader cannot write it. Do not
     // reserve lanes*maxPerLane records that nobody consumes: at 1M lanes this
     // needlessly exceeded the 512MiB/SSBO limits and forced the whole loop CPU.
     const uint64_t recBytes   = kKeepHeadlessRecords
                                    ? uint64_t(req.lanes) * req.maxPerLane * 48
                                    : 48;
-    const uint64_t total = paramBytes + codeBytes + globBytes + cntBytes +
-                           loutBytes + recBytes;
+    const uint64_t total = paramBytes + codeBytes + globBytes + constBytes +
+                           listBytes + cntBytes + loutBytes + recBytes +
+                           (req.nPrivateLists ? privBytes + poutBytes : 0);
     if (!req.lanes || !req.code || !req.codeLen) return false;
+    if (req.nConstants > 65536) return false;
+    if (req.nConstants && !req.constants) return false;
+    if (req.nReadLists > 128 || req.maxListEvents > 2048) return false;
+    if (req.maxListEvents && !req.nWriteLists) return false;
+    if (req.nPrivateLists > kMaxPrivateLists) return false;
+    if (req.nSnapshotRW > kMaxSnapshotRWLists) return false;
+    if (req.nPrivateLists) {
+        if (!req.privateReadIdx || !req.privateWriteIdx || !req.privateOut)
+            return false;
+        for (uint32_t i = 0; i < req.nPrivateLists; ++i) {
+            if (req.privateReadIdx[i] >= req.nReadLists ||
+                req.privateWriteIdx[i] >= req.nWriteLists)
+                return false;
+        }
+    }
+    if (req.nSnapshotRW) {
+        if (!req.snapshotRWReadIdx || !req.snapshotRWWriteIdx) return false;
+        for (uint32_t i = 0; i < req.nSnapshotRW; ++i) {
+            if (req.snapshotRWReadIdx[i] >= req.nReadLists ||
+                req.snapshotRWWriteIdx[i] >= req.nWriteLists)
+                return false;
+        }
+    }
+    if (!std::isfinite(req.posStepY)) return false;
+    if (req.nGuardedSlots > kMaxGuardedSlots) return false;
+    if (req.nGuardedSlots) {
+        if (!req.guardedSlotIdx || !req.guardedSlotGlobal) return false;
+        for (uint32_t i = 0; i < req.nGuardedSlots; ++i) {
+            if (req.guardedSlotIdx[i] >= req.nSlots ||
+                req.guardedSlotGlobal[i] >= req.nGlobals)
+                return false;
+        }
+    }
+    if (req.nReadLists) {
+        if (!req.listOffsets) return false;
+        for (uint32_t i = 0; i <= req.nReadLists; ++i)
+            if (req.listOffsets[i] > req.nListItems ||
+                (i && req.listOffsets[i] < req.listOffsets[i - 1]))
+                return false;
+    }
+    if (req.nReadLists && req.nListItems && !req.listItems) return false;
+    {
+        std::string vw;
+        if (!validateBytecode(req.code, req.codeLen / 2, req.nSlots,
+                              req.nGlobals, req.nWb, &vw, req.nConstants,
+                              req.nReadLists, req.nWriteLists)) {
+            if (std::getenv("XYO_GPU_DEBUG"))
+                std::fprintf(stderr, "xyo-gpu-vk: bytecode invalid: %s\n",
+                             vw.c_str());
+            return false;
+        }
+    }
     if (total > uint64_t(512) * 1024 * 1024) {
         if (std::getenv("XYO_GPU_DEBUG"))
             std::fprintf(stderr, "xyo-gpu-vk: allocation budget exceeded total=%llu records=%llu\n",
@@ -577,8 +657,8 @@ bool vulkanExecParallel(ExecRequest& req) {
     }
     if (req.nGlobals && !req.globals) return false;
     if (g.ssboMax &&
-        int64_t(std::max({recBytes, loutBytes, codeBytes})) >
-            int64_t(g.ssboMax))
+        int64_t(std::max({recBytes, loutBytes, codeBytes, privBytes,
+                          poutBytes})) > int64_t(g.ssboMax))
         return false;
     const uint32_t groups = (req.lanes + 63) / 64;
     if (g.maxGroupsX && groups > g.maxGroupsX) return false;
@@ -586,52 +666,89 @@ bool vulkanExecParallel(ExecRequest& req) {
     if (!ensureBuf(g.params, paramBytes, true) ||
         !ensureBuf(g.code, codeBytes, true) ||
         !ensureBuf(g.globs, globBytes, true) ||
+        !ensureBuf(g.consts, constBytes, true) ||
+        !ensureBuf(g.lists, listBytes, true) ||
+        (req.nPrivateLists &&
+         (!ensureBuf(g.priv, privBytes, false) ||
+          !ensureBuf(g.pout, poutBytes, true))) ||
         !ensureBuf(g.recs, recBytes, false) ||
         !ensureBuf(g.cnts, cntBytes, true) ||
         !ensureBuf(g.lout, loutBytes, true))
         return false;
 
     // params（GL 版と同一パッキング: 固定20 + wbSlot[] + carried state）
-    float* pr = (float*)g.params.map;
+    double* pr = (double*)g.params.map;
     pr[0] = req.startX; pr[1] = req.startY;
     pr[2] = req.penSize;
     pr[3] = req.penHSV[0]; pr[4] = req.penHSV[1];
     pr[5] = req.penHSV[2]; pr[6] = req.penHSV[3];
-    pr[7] = req.penDown ? 1.0f : 0.0f;
+    pr[7] = req.penDown ? 1.0 : 0.0;
     pr[8] = req.fenceL; pr[9] = req.fenceR;
     pr[10] = req.fenceB; pr[11] = req.fenceT;
-    pr[12] = float(req.nSlots);
-    pr[13] = float(req.nWb);
-    pr[14] = float(req.maxPerLane);
-    pr[15] = float(req.lanes);
-    {
-        float fb;
-        std::memcpy(&fb, &req.baseSeed, 4);   // u32 ビットパターン
-        pr[16] = fb;
-    }
-    pr[17] = float(req.codeLen / 2);
-    pr[18] = float(stride);
-    pr[19] = req.miscLimits ? 1.0f : 0.0f;
+    pr[12] = double(req.nSlots);
+    pr[13] = double(req.nWb);
+    pr[14] = double(req.maxPerLane);
+    pr[15] = double(req.lanes);
+    pr[16] = double(req.baseSeed);      // f64 は u32 を損失なく表現する
+    pr[17] = double(req.codeLen / 2);
+    pr[18] = double(stride);
+    pr[19] = req.miscLimits ? 1.0 : 0.0;
     for (uint32_t i = 0; i < req.nWb; ++i)
-        pr[20 + i] = float(req.wbSlots ? req.wbSlots[i] : 0);
+        pr[20 + i] = double(req.wbSlots ? req.wbSlots[i] : 0);
     const uint32_t eb = 20 + req.nWb;
-    pr[eb] = req.penDownAll ? 1.0f : 0.0f;
-    pr[eb + 1] = float(req.endAttrMask);
+    pr[eb] = req.penDownAll ? 1.0 : 0.0;
+    pr[eb + 1] = double(req.endAttrMask);
     for (int k = 0; k < 5; ++k) pr[eb + 2 + k] = req.endAttr[k];
-    pr[eb + 7] = 0.0f; // Vulkan is a single dispatch, with global base zero.
+    pr[eb + 7] = 0.0; // Vulkan is a single dispatch, with global base zero.
+    pr[28u + req.nWb] = req.startDirection;
+    pr[29u + req.nWb] =
+        gpuListMeta(req.maxListEvents, req.nPrivateLists,
+                    req.nSnapshotRW, req.nGuardedSlots);
+    pr[30u + req.nWb] = double(req.nReadLists);
+    for (uint32_t i = 0; i <= req.nReadLists; ++i)
+        pr[31u + req.nWb + i] =
+            req.listOffsets ? double(req.listOffsets[i]) : 0.0;
+    if (req.nPrivateLists || req.nSnapshotRW || req.nGuardedSlots) {
+        const uint32_t pb = 32u + req.nWb + req.nReadLists;
+        pr[pb] = double(req.lanes - 1);
+        for (uint32_t p = 0; p < req.nPrivateLists; ++p) {
+            pr[pb + 1 + 2 * p] = double(req.privateReadIdx[p]);
+            pr[pb + 2 + 2 * p] = double(req.privateWriteIdx[p]);
+        }
+        const uint32_t sb = pb + 1 + 2 * req.nPrivateLists;
+        for (uint32_t p = 0; p < req.nSnapshotRW; ++p) {
+            pr[sb + 2 * p] = double(req.snapshotRWReadIdx[p]);
+            pr[sb + 2 * p + 1] = double(req.snapshotRWWriteIdx[p]);
+        }
+        const uint32_t gb = sb + 2 * req.nSnapshotRW;
+        for (uint32_t p = 0; p < req.nGuardedSlots; ++p) {
+            pr[gb + 2 * p] = double(req.guardedSlotIdx[p]);
+            pr[gb + 2 * p + 1] = double(req.guardedSlotGlobal[p]);
+        }
+    }
 
     std::memcpy(g.code.map, req.code, size_t(codeBytes));
     if (req.nGlobals)
-        std::memcpy(g.globs.map, req.globals, size_t(req.nGlobals) * 4);
+        std::memcpy(g.globs.map, req.globals, size_t(req.nGlobals) * 8);
+    if (req.nConstants)
+        std::memcpy(g.consts.map, req.constants,
+                    size_t(req.nConstants) * 8);
+    if (req.nListItems)
+        std::memcpy(g.lists.map, req.listItems,
+                    size_t(req.nListItems) * 8);
 
     // descriptor 更新（バッファ再確保に備え毎回発行）
-    VkDescriptorBufferInfo infos[6] = {
+    VkBuffer privBuf = req.nPrivateLists ? g.priv.b : g.lists.b;
+    VkBuffer poutBuf = req.nPrivateLists ? g.pout.b : g.lists.b;
+    VkDescriptorBufferInfo infos[10] = {
         {g.params.b, 0, VK_WHOLE_SIZE}, {g.code.b, 0, VK_WHOLE_SIZE},
         {g.recs.b, 0, VK_WHOLE_SIZE},   {g.cnts.b, 0, VK_WHOLE_SIZE},
         {g.lout.b, 0, VK_WHOLE_SIZE},   {g.globs.b, 0, VK_WHOLE_SIZE},
+        {g.consts.b, 0, VK_WHOLE_SIZE}, {g.lists.b, 0, VK_WHOLE_SIZE},
+        {privBuf, 0, VK_WHOLE_SIZE},    {poutBuf, 0, VK_WHOLE_SIZE},
     };
-    VkWriteDescriptorSet wr[6] = {};
-    for (uint32_t i = 0; i < 6; ++i) {
+    VkWriteDescriptorSet wr[10] = {};
+    for (uint32_t i = 0; i < 10; ++i) {
         wr[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[i].dstSet          = g.dset;
         wr[i].dstBinding      = i;
@@ -639,7 +756,10 @@ bool vulkanExecParallel(ExecRequest& req) {
         wr[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         wr[i].pBufferInfo     = &infos[i];
     }
-    vk.UpdateDescriptorSets(g.dev, 6, wr, 0, nullptr);
+    pr[gpuParamDoubles(req.nWb, req.nReadLists, req.nPrivateLists,
+                       req.nSnapshotRW, req.nGuardedSlots) - 1] =
+        req.posStepY;
+    vk.UpdateDescriptorSets(g.dev, 10, wr, 0, nullptr);
 
     // 記録 → submit → 待機
     vk.ResetCommandBuffer(g.cmd, 0);
@@ -685,8 +805,10 @@ bool vulkanExecParallel(ExecRequest& req) {
     req.overflow = !countsOk;
     if (!countsOk) return false;   // GL 版同様 guarded は CPU へ
     req.nRecords = uint32_t(std::min<uint64_t>(totalRecords, UINT32_MAX));
+    if (req.nPrivateLists)
+        std::memcpy(req.privateOut, g.pout.map, size_t(poutBytes));
 
-    req.laneOut  = (const float*)g.lout.map;
+    req.laneOut  = (const double*)g.lout.map;
     req.executed = true;
     return true;
 }

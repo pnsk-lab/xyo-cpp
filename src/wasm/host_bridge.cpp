@@ -10,6 +10,21 @@
 // だけを対象にするため、中断・再開は不要（1 回の呼び出しで完走する）。
 #include "host_bridge.hpp"
 #include "../ir/execution_abi.hpp"
+#include <unordered_map>
+
+namespace xyo::wasm {
+namespace {
+bool capturingAot = false;
+std::unordered_map<int, std::vector<uint8_t>> capturedAot;
+}
+void beginAotCapture() { capturedAot.clear(); capturingAot = true; }
+void endAotCapture() { capturingAot = false; capturedAot.clear(); }
+const std::vector<uint8_t>& aotCapturedBytes(int handle) {
+    static const std::vector<uint8_t> empty;
+    auto it = capturedAot.find(handle);
+    return it == capturedAot.end() ? empty : it->second;
+}
+}
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
@@ -39,6 +54,7 @@ EM_JS(int, xyo___instantiate, (const void* ptr, int len, int optimize), {
       env: {
         memory: mem,
         h: Module['_xyo_wasm_h'],
+        g: Module['_xyo_full_aot_g'],
       },
     });
     var free = Module['xyoFreeModules'];
@@ -99,7 +115,14 @@ namespace xyo::wasm {
 bool hasHostOptimizer() { return xyo___has_host_optimizer() != 0; }
 
 int instantiate(const void* bytes, int len, bool optimizeWithHost) {
-    return xyo___instantiate(bytes, len, int(optimizeWithHost));
+    const int handle = xyo___instantiate(bytes, len, int(optimizeWithHost));
+    // Export uses the builtin emitter, not a host optimizer, so these are
+    // exactly the bytes instantiated by the build-time runtime.
+    if (capturingAot && handle >= 0 && !optimizeWithHost)
+        capturedAot[handle] = std::vector<uint8_t>(
+            static_cast<const uint8_t*>(bytes),
+            static_cast<const uint8_t*>(bytes) + len);
+    return handle;
 }
 
 int invoke(int handle, int ctxPtr) { return xyo___invoke(handle, ctxPtr); }

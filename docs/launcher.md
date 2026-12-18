@@ -16,7 +16,7 @@
 | FPS | 自動 / 30 / 60 / 120 | `--fps N`、自動はプロジェクトの設定を優先 |
 | JIT | HotSpot / Eager / OFF | `--jit=hotspot\|eager\|off` |
 | 遅延JIT | 自動 / ON / OFF | `--jit-lazy=auto\|on\|off`（JIT OFF時は無効） |
-| GPU描画 | 通常 / Ray / Path | `--gpu-realtime ray\|path`（実験的。非対応環境では通常再生へ戻る） |
+| GPU描画 | 通常 / Ray / Path | `--gpu-realtime ray\|path`（RTX 3070 実測 path 24〜27fps、ray 初回約0.33秒＋キャッシュ表示。非対応環境では通常再生へ戻る） |
 | Turbo | 自動 / 強制ON | `--turbo`。自動ではプロジェクト内のTurbo設定を維持 |
 | 危険モード | OFF / ON | `--danger`。1スレッドの実行時間制限が解除されるため注意 |
 

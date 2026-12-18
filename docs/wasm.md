@@ -306,8 +306,7 @@ TurboWarp は `blocks` を JS オブジェクトとして**挿入順**にイテ�
 
 - JIT 無効（interp のみ）。`XYO_JIT=OFF` 相当。
 - Vulkan/GL compute と GPU ペン層は無効 → CPU フォールバック。
-- librsvg / Cairo / Pango は Emscripten に無いため SVG コスチュームは vendored の
-  **nanosvg** でラスタ化する（図形のみ。`<text>`/`<tspan>` の文字は描かれない）。
+- 従来の単独ブラウザシェルでは librsvg / Cairo / Pango が無いため SVG は vendored の **nanosvg**（図形のみ）を使う。**Web AOT exporter** は別経路として、起動前にブラウザ標準 SVG 描画で text/tspan/日本語を RGBA 化し、描画・接触判定・スタンプへ渡す。新しい `svgRasterizer=browser-v1` ランタイムと配布物の再生成が必要。詳細は [Web AOT の SVG 対応](wasm/web-aot-lambda.md) を参照。
 - 並列スケジューラは無効（Emscripten 単一スレッド構成。
   `parallelEnabled()` は JIT 前提で false になる）。
 - `xyo gui` はブラウザシェル未対応（`play` のみ）。
@@ -322,3 +321,7 @@ TurboWarp は `blocks` を JS オブジェクトとして**挿入順**にイテ�
 **制限:** LLVMは単一緑旗スクリプトの直線的な数値変数代入・加算のみ。ループ／yield／並列スケジューラ／クローン等はLLVM化しない。ブラウザのレンダラ・音声・ペン・ユーザー入力ブリッジは未接続。実行する動的モジュールはホストとメモリ共有し、サンドボックスではない。
 
 再現手順と `bun run test:browser` は上記READMEを参照。ビルド生成物はGit管理しない。ネイティブ ORC JIT と従来の自前WASMエンコーダは変更しない。
+
+## Web AOT exporter / Lambda
+
+専用の完全 AOT frontend がイベント・分岐・入れ子ループ・手続き／再帰・待機継続を SB3 の実行前に Wasm へ生成し、SDL 描画ランタイムと静的 Web アプリへまとめる。未対応ブロックはビルドエラーとし、プロジェクトのインタプリタへの復帰は禁止。移植元の SB3 execute 全 71 件が完全 AOT 実行で成功した。旧ハイブリッド出力と固定 50 MiB 入力制限は廃止し、サイズ制限は既定 0（無制限）の任意運用ポリシーになった。Lambda は事前ビルド済み Node + Wasm コンパイラから S3 入力を配布 zip に変換する。手順・対応範囲・物理メモリ等の制約は [Web AOT / Lambda](wasm/web-aot-lambda.md)、Lambda の契約は [worker](../deploy/web-aot/README.md) を参照。AWS 実デプロイは別工程。

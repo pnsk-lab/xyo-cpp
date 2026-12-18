@@ -2,6 +2,7 @@
 build/
 build-*/
 .emcache/
+/.xyo-web-aot/
 .windeps/
 
 # --- ローカル実行生成物 ---
@@ -38,6 +39,11 @@ __pycache__/
 
 # ローカルのみ（大きいデモプロジェクトはリポジトリに含めない）
 /*.sb3
+
+# マルチエージェントのローカル作業領域（追跡しない）
+/tmp/
+/benchwork/
+/project-saikyo-program/
 
 # --- アルゴリズムベンチの生成物・計測結果 ---
 tests/bench/algos/out/

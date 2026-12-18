@@ -46,6 +46,8 @@ struct SStr {
     // Compact Latin-1 leaf: one byte per UTF-16 code unit (0..255).
     // Its UTF-16 view is widened lazily into body. Composite flags are separate.
     static constexpr uint32_t kLatin1Flag = 256;
+    static constexpr uint32_t kNumDeadKnown = 512;
+    static constexpr uint32_t kNumDeadValue = 1024;
     /// 全コードユニットが 0x80 未満か。比較・検索の大小文字折り畳みや
     /// u16ToLower のコピーを省く判定に使う。一度だけ計算して flags に
     /// キャッシュする（cons は子の結果を合成する）。
@@ -57,6 +59,11 @@ struct SStr {
     /// True if lowercasing only changes ASCII A-Z and leaves all other
     /// code points untouched; enables allocation-free mixed-script matching.
     bool isAsciiFoldCompatible() const;
+    /// True if this string contains an invalid numeric-literal prefix that
+    /// no appended suffix can repair (e.g. a leading non-numeric letter).
+    /// Cached on cons nodes and inherited from the left child so growing
+    /// ropes such as s = s ++ "x" do not flatten on every Scratch toNumber.
+    bool numPrefixDefinitelyDead();
 
     // Keep the plain-field ABI used by JIT/AOT offsets, but access published
     // caches atomically: independent scripts can share the same immutable SStr.

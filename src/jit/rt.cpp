@@ -197,7 +197,49 @@ uint64_t xyo_gc_epoch() {
 
 // --- 基本 -------------------------------------------------------------
 
+// TEMP-YIELDSTAT-BEGIN
+namespace yieldstat_tmp {
+inline uint64_t& total() { static uint64_t v = 0; return v; }
+inline uint64_t& warp0() { static uint64_t v = 0; return v; }
+inline uint64_t& warp1() { static uint64_t v = 0; return v; }
+inline uint64_t& fast_() { static uint64_t v = 0; return v; }
+struct Site { void* ra; uint64_t n; };
+inline Site* sites() { static Site s[128]{}; return s; }
+inline void noteSite(void* ra) {
+    Site* s = sites();
+    for (int i = 0; i < 128; ++i) {
+        if (s[i].ra == ra) { ++s[i].n; return; }
+        if (!s[i].ra) { s[i].ra = ra; s[i].n = 1; return; }
+    }
+}
+inline bool on() {
+    static const bool e = [] { const char* s = std::getenv("XYO_YIELD_STAT"); return s && s[0] == '1'; }();
+    return e;
+}
+inline void bump(uint64_t& a, uint64_t& b, uint64_t& t) {
+    if (!on()) return;
+    static const bool reg = [] {
+        std::atexit([] {
+            std::fprintf(stderr, "[yieldstat] total=%llu wz0=%llu wz1=%llu fast=%llu\n",
+                         (unsigned long long)total(), (unsigned long long)warp0(),
+                         (unsigned long long)warp1(), (unsigned long long)fast_());
+            Site* s = sites();
+            for (int i = 0; i < 128 && s[i].ra; ++i)
+                std::fprintf(stderr, "[yieldsite] %p %llu\n", s[i].ra,
+                             (unsigned long long)s[i].n);
+        });
+        return true;
+    }();
+    (void)reg;
+    a++; t++;
+}
+} // namespace yieldstat_tmp
 void xyo_yield(JitCtx* c) {
+    if (yieldstat_tmp::on()) {
+        yieldstat_tmp::noteSite(__builtin_return_address(0));
+        if (c->isWarp) yieldstat_tmp::bump(yieldstat_tmp::warp1(), yieldstat_tmp::warp1(), yieldstat_tmp::total());
+        else yieldstat_tmp::bump(yieldstat_tmp::warp0(), yieldstat_tmp::warp0(), yieldstat_tmp::total());
+    }
     // Synchronous Mega-batch workers have no Fiber. Their scripts are
     // admitted only when every reachable yield is a cooperative warp-budget
     // check (CompiledScript::cooperativeOnly), so skipping it is sound.
@@ -329,7 +371,10 @@ void xyo_empty_repeat_warp(JitCtx* c, double repetitions) {
         if (mode != LayqMode::Off) {
             const uint64_t epoch = c->stopEpochPtr->load(
                 std::memory_order_relaxed);
-            if (epoch != observed) {
+            // The epoch is global; only the killed thread hands off so
+            // unrelated warp loops stay atomic (codegen emits the same
+            // gate in emitLayqPollAdaptation).
+            if (epoch != observed && c->stopped) {
                 xyo_yield(c);
                 observed = epoch;
                 c->observedStopEpoch = epoch;
@@ -477,26 +522,68 @@ static bool cachedStringOrder(uint64_t a, uint64_t b, int* order) {
     return true;
 }
 
+static inline bool plainNumberBits(uint64_t bits) {
+    return ((bits >> 48) & 0xFFF8) != 0x7FF8 || bits == val::kNan;
+}
+static inline bool cachedNumericString(uint64_t bits, double& d) {
+    if ((bits >> 48) != (val::kTagStr >> 48)) return false;
+    SStr* s = toV(bits).asStrPtr();
+    if (!s) return false;
+    const uint32_t state = s->loadNumState();
+    if (state != 1 && state != 4) return false;
+    d = s->loadNumCache();
+    return true;
+}
 int32_t xyo_lt(uint64_t a, uint64_t b) {
     XYO_RT_PROF(kArith);
+    const bool an = plainNumberBits(a), bn = plainNumberBits(b);
+    if (an && bn) {
+        const double x = toV(a).asNumberUnchecked();
+        const double y = toV(b).asNumberUnchecked();
+        // Scratch cast::compare falls back to "NaN" string comparison when
+        // either numeric operand is NaN; preserve that generic path.
+        if (!std::isnan(x) && !std::isnan(y)) return x < y ? 1 : 0;
+    } else if (an) {
+        double y = 0;
+        if (cachedNumericString(b, y)) {
+            const double x = toV(a).asNumberUnchecked();
+            if (!std::isnan(x)) return x < y ? 1 : 0;
+        }
+    } else if (bn) {
+        double x = 0;
+        if (cachedNumericString(a, x)) {
+            const double y = toV(b).asNumberUnchecked();
+            if (!std::isnan(y)) return x < y ? 1 : 0;
+        }
+    }
     int order = 0;
     if (cachedStringOrder(a, b, &order)) return order < 0 ? 1 : 0;
     return cast::compare(toV(a), toV(b)) < 0 ? 1 : 0;
 }
 int32_t xyo_gt(uint64_t a, uint64_t b) {
     XYO_RT_PROF(kArith);
+    const bool an = plainNumberBits(a), bn = plainNumberBits(b);
+    if (an && bn) {
+        const double x = toV(a).asNumberUnchecked();
+        const double y = toV(b).asNumberUnchecked();
+        if (!std::isnan(x) && !std::isnan(y)) return x > y ? 1 : 0;
+    } else if (an) {
+        double y = 0;
+        if (cachedNumericString(b, y)) {
+            const double x = toV(a).asNumberUnchecked();
+            if (!std::isnan(x)) return x > y ? 1 : 0;
+        }
+    } else if (bn) {
+        double x = 0;
+        if (cachedNumericString(a, x)) {
+            const double y = toV(b).asNumberUnchecked();
+            if (!std::isnan(y)) return x > y ? 1 : 0;
+        }
+    }
     int order = 0;
     if (cachedStringOrder(a, b, &order)) return order > 0 ? 1 : 0;
     return cast::compare(toV(a), toV(b)) > 0 ? 1 : 0;
 }
-static int valTag(Value v) {
-    if (v.isNumber()) return 0;
-    if (v.isBool()) return 1;
-    if (v.isString()) return v.asStrPtr() ? 2 : 3;
-    if (v.isColor()) return 4;
-    return 5;  // undefined 他
-}
-
 int32_t xyo_eq(uint64_t a, uint64_t b) {
     XYO_RT_PROF(kArith);
     if (a == b) return 1;   // 同 bits は常に等値（kNan 含む）
@@ -508,7 +595,21 @@ int32_t xyo_eq(uint64_t a, uint64_t b) {
         if (va.isNumber() && vb.isNumber()) {
             double x = va.asNumberUnchecked();
             double y = vb.asNumberUnchecked();
-            return x == y ? 1 : 0;
+            if (!std::isnan(x) && !std::isnan(y)) return x == y ? 1 : 0;
+        }
+        if (va.isNumber() && vb.isString() && vb.asStrPtr()) {
+            SStr* sb = vb.asStrPtr();
+            uint32_t st = sb->loadNumState();
+            double x = va.asNumberUnchecked();
+            if (!std::isnan(x) && (st == 1 || st == 4))
+                return x == sb->loadNumCache() ? 1 : 0;
+        }
+        if (vb.isNumber() && va.isString() && va.asStrPtr()) {
+            SStr* sa = va.asStrPtr();
+            uint32_t st = sa->loadNumState();
+            double y = vb.asNumberUnchecked();
+            if (!std::isnan(y) && (st == 1 || st == 4))
+                return y == sa->loadNumCache() ? 1 : 0;
         }
         if (va.isString() && vb.isString() && va.asStrPtr() &&
             vb.asStrPtr()) {
@@ -988,6 +1089,10 @@ void xyo_wait_begin(JitCtx* c, double secs) {
     c->runtime->redrawRequested = true;
 }
 
+// 0 = done, 1 = yield to the scheduler, 2 = warp busy-spin (keep polling
+// without yielding, like xyo_mot_glidestep). waitShouldYield conflates the
+// two: in warp it is false until the stuck budget, so a bare bool poll
+// would end the wait instantly.
 int32_t xyo_wait_poll(JitCtx* c) {
     if (c->waitImmediate) {
         c->waitImmediate = 0;
@@ -995,7 +1100,7 @@ int32_t xyo_wait_poll(JitCtx* c) {
     }
     if (!(c->runtime->currentMSecs - c->waitStartMs < c->waitDurationMs))
         return 0;
-    return waitShouldYield(c) ? 1 : 0;
+    return waitShouldYield(c) ? 1 : 2;
 }
 
 void xyo_stop_all_begin(JitCtx* c) {

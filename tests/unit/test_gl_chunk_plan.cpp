@@ -20,12 +20,16 @@ xyo::gpu::ExecRequest request(uint32_t lanes = 1000) {
     return r;
 }
 uint64_t fixed(const xyo::gpu::ExecRequest& r) {
-    return uint64_t(r.codeLen) * 4 + uint64_t(28 + r.nWb) * 4 +
-           uint64_t(r.nGlobals ? r.nGlobals : 1) * 4;
+    return uint64_t(r.codeLen) * 4 +
+           xyo::gpu::gpuParamDoubles(r.nWb, r.nReadLists, r.nPrivateLists,
+                                     r.nSnapshotRW, r.nGuardedSlots) * 8 +
+           uint64_t(r.nGlobals ? r.nGlobals : 1) * 8 +
+           uint64_t(r.nConstants ? r.nConstants : 1) * 8 +
+           uint64_t(r.nListItems ? r.nListItems : 1) * 8;
 }
 uint64_t perLane(const xyo::gpu::ExecRequest& r) {
     return uint64_t(56) * r.maxPerLane + 8 +
-           uint64_t(xyo::gpu::laneOutStride(r.nWb)) * 4;
+           uint64_t(xyo::gpu::laneOutStride(r.nWb, r.maxListEvents)) * 8;
 }
 } // namespace
 
@@ -35,7 +39,7 @@ int test_gl_chunk_plan_main() {
     auto r = request();
     auto p = planGlChunks(r, 0, 0);
     CHECK_PLAN(p.ok && p.lanesPerChunk == r.lanes);
-    CHECK_PLAN(p.hostOutputBytes == uint64_t(r.lanes) * 64);
+    CHECK_PLAN(p.hostOutputBytes == uint64_t(r.lanes) * 136);
     CHECK_PLAN(p.chunkBufferBytes == fixed(r) + perLane(r) * r.lanes);
     p = planGlChunks(r, 0, 0, 17);
     CHECK_PLAN(p.ok && p.lanesPerChunk == 17);
@@ -47,13 +51,13 @@ int test_gl_chunk_plan_main() {
     r = request(1000000);
     p = planGlChunks(r, 0, 0);
     CHECK_PLAN(p.ok && p.lanesPerChunk < r.lanes);
-    CHECK_PLAN(p.hostOutputBytes == 64000000);
+    CHECK_PLAN(p.hostOutputBytes == 136000000);
     CHECK_PLAN(p.chunkBufferBytes <= 256 * MiB);
     CHECK_PLAN(p.chunkBufferBytes + perLane(r) > 256 * MiB);
     CHECK_PLAN(!planGlChunks(r, 0, 0, 0, false).ok);
     r.nWb = 128;
     CHECK_PLAN(!planGlChunks(r, 0, 0).ok); // 564 MB full host laneOut
-    r.lanes = uint32_t((512 * MiB) / (141 * 4));
+    r.lanes = uint32_t((512 * MiB) / (142 * 8));
     p = planGlChunks(r, 0, 0);
     CHECK_PLAN(p.ok && p.hostOutputBytes <= 512 * MiB);
     ++r.lanes;
@@ -108,13 +112,25 @@ int test_gl_chunk_plan_main() {
     r.lanes = (1u << 24) + 1; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
     r = request(); r.maxPerLane = 0; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
     r.maxPerLane = 2049; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
-    r = request(); r.nSlots = 97; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
-    r = request(); r.nWb = 129; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
+    r = request(); r.nSlots = 257; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
+    r = request(); r.nWb = 257; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
     r = request(); r.codeLen = 0; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
     r.codeLen = 3; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
     r.codeLen = 131074; CHECK_PLAN(!planGlChunks(r, 0, 0).ok);
-    r = request(); r.nSlots = 96; r.nWb = 128; r.codeLen = 131072;
+    r = request(); r.nSlots = 256; r.nWb = 256; r.codeLen = 131072;
     CHECK_PLAN(planGlChunks(r, 0, 0).ok);
+
+    // list events: read-list buffer and 4-double event records per lane
+    r = request(10);
+    r.nReadLists = 1; r.nListItems = 3;
+    uint32_t offsets[2] = {0, 3};
+    r.listOffsets = offsets;
+    r.maxListEvents = 2; r.nWriteLists = 1;
+    p = planGlChunks(r, 0, 0);
+    CHECK_PLAN(p.ok);
+    CHECK_PLAN(p.hostOutputBytes ==
+               uint64_t(10) * xyo::gpu::laneOutStride(r.nWb, 2) * 8);
+    CHECK_PLAN(p.chunkBufferBytes == fixed(r) + perLane(r) * 10);
 
     std::printf("GL chunk plan: %d checks, %d failures\n", checks, failures);
     return failures;

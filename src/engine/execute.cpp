@@ -10,7 +10,9 @@
 #include "sequencer.hpp"
 #include "../ir/source_effect_runtime_trace.hpp"
 #include "../ir/source_interpreter_mutations.hpp"
+#include "../wasm/full_aot.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -153,6 +155,10 @@ static void resolveThreadOps(Value resolvedValue, Sequencer& seq, Thread& thread
 }
 
 bool execute(Sequencer& sequencer, Thread& thread) {
+    if (wasm::fullAotActive() && !thread.updateMonitor) {
+        std::fprintf(stderr, "xyo-full-aot: interpreter entry forbidden for %s\n", thread.topBlock.c_str());
+        std::abort();
+    }
     thread.pendingShortBroadcast = false;
     Runtime& runtime = sequencer.runtime;
     ScopedBlockUtility utilityScope(sequencer, thread);
@@ -326,10 +332,19 @@ bool execute(Sequencer& sequencer, Thread& thread) {
     return true;
 }
 
+namespace { double sndTraceMs() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+} }
 /// 非同期プリミティブ完了時の再開（JS promise .then 相当）。
 /// handlePromiseResolution: 中断した op に報告値を渡し、最終 op なら
 /// スタックを次ブロックまでポップする。スレッドは次の stepThreads で再開。
 void resolveWait(Sequencer& seq, Thread& thread, Value resolvedValue) {
+    if (std::getenv("XYO_SND_TRACE"))
+        std::fprintf(stderr, "[snd] resolveWait th=%p status=%d fiber=%d jit=%d @%.1fms",
+                     (void*)&thread, int(thread.status), thread.fiber ? 1 : 0,
+                     thread.isCompiled ? 1 : 0, sndTraceMs());
     StackFrame* sf = thread.peekStackFrame();
     const BlockCached* op = sf ? sf->op : nullptr;
     if (!op) {

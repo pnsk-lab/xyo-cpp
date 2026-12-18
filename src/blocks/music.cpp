@@ -1,6 +1,7 @@
 // Scratch 3 music extension: timing and MIDI-backed sound via AudioAPI.
 // Audio rendering is optional; all block semantics work in headless mode.
 #include "core.hpp"
+#include "music_api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,8 @@
 #include "../core/cast.hpp"
 #include "../engine/block_utility.hpp"
 #include "../engine/runtime.hpp"
+#include "../engine/sequencer.hpp"
+#include "../engine/thread.hpp"
 #include "../model/target.hpp"
 
 namespace xyo {
@@ -130,6 +133,51 @@ Value menu(const ArgValues& a, BlockUtility&) {
     return a.vals.empty() ? Value::undefined() : a.vals.begin()->second;
 }
 } // namespace
+
+namespace musicrt {
+uint64_t invoke(Thread& thread, Runtime& runtime, int mode,
+                uint64_t a, uint64_t b) {
+    ArgValues args;
+    BlockUtility util;
+    util.thread = &thread;
+    util.sequencer = runtime.sequencer.get();
+    // Call the canonical implementation directly. No Scratch opcode lookup,
+    // interpreter step, or reimplementation of timing/audio semantics.
+    switch (mode) {
+    case 0:
+        args.vals["NOTE"] = Value{a};
+        args.vals["BEATS"] = Value{b};
+        return playNote(args, util).bits;
+    case 1:
+        args.vals["DRUM"] = Value{a};
+        args.vals["BEATS"] = Value{b};
+        return drum(args, util).bits;
+    case 2:
+        args.vals["BEATS"] = Value{a};
+        return rest(args, util).bits;
+    case 3:
+        args.vals["INSTRUMENT"] = Value{a};
+        return instrument(args, util).bits;
+    case 4:
+        args.vals["TEMPO"] = Value{a};
+        return setTempo(args, util).bits;
+    case 5:
+        args.vals["TEMPO"] = Value{a};
+        return changeTempo(args, util).bits;
+    case 6:
+        return getTempo(args, util).bits;
+    case 7:
+        args.vals["INSTRUMENT"] = Value{a};
+        return midiInstrument(args, util).bits;
+    case 8:
+        args.vals["DRUM"] = Value{a};
+        args.vals["BEATS"] = Value{b};
+        return midiDrum(args, util).bits;
+    default:
+        return Value::undefined().bits;
+    }
+}
+} // namespace musicrt
 
 void registerMusicBlocks(Runtime& rt) {
     rt.registerPrimitive("music_playNoteForBeats", playNote);

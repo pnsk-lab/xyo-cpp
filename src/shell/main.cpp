@@ -7,6 +7,7 @@
 //   xyo analyze <project.sb3>       実行せず構造を解析（並列性・warp候補・ループ内アンチパターン）
 //   xyo minify <in.sb3> [-o out.sb3] sb3 を小さくする（zip 圧縮 + ID 短縮）
 //   xyo rewrite <in.sb3> [-o out.sb3] 最適化しやすい形へ書き換える（warp 化・一時変数）
+//   xyo optimize <in.sb3> [-o out.sb3] 最強の静的オプティマイザ（手続きインライン・定数畳み込み・ループ展開・minify）
 //   xyo test <fixture.sb3|dir>      execute フィクスチャ（SAY pass/fail/end）
 //
 // 共通オプション:
@@ -72,6 +73,9 @@
 #include "aot/progress_text.hpp"
 #endif
 #include "wasm/host_bridge.hpp"
+#if defined(__EMSCRIPTEN__) && defined(XYO_JIT)
+#include "wasm/web_aot.hpp"
+#endif
 
 using namespace xyo;
 
@@ -171,9 +175,24 @@ static int usage() {
         " [--strip-comments]\n"
         "  xyo rewrite <in.sb3> [-o out.sb3] [--no-warp] [--no-inline-temps]\n"
         "              [--warp-min N] [--report]\n"
-        "      sb3 を小さくする（zip 圧縮 + ブロック ID 短縮 +"
+        "  xyo optimize <in.sb3> [-o out.sb3] [--report] [--aggressive]\n"
+        "              [--no-warp] [--no-inline-temps] [--no-inline-procs]\n"
+        "              [--no-unroll] [--no-fold] [--no-recurrence] [--no-minify] [--unroll-non-warp]\n"
+        "              [--warp-min N] [--unroll-limit N] [--unroll-body-limit N]\n"
+        "              [--inline-limit N]\n"
+        "              [--max-blocks N]\n"
+        "      最強の静的オプティマイザ: warp 化・手続きインライン・定数畳み込み・\n"
+        "      定数ループ展開・線形漸化式の行列累乗化・一時変数インライン・minify\n"
+        "      を一括適用する。\n"
+        "      --unroll-limit: 展開する control_repeat の最大反復数（既定 64）\n"
+        "      --unroll-body-limit: 展開するループ本体の最大ブロック数（既定 64）\n"
+        "      --unroll-non-warp: 非 warp ループも展開（フレーム送りが変わる）\n"
+        "      --no-recurrence: 線形漸化式ループの行列累乗化を無効化\n"
+        "      --inline-limit: インライン化する手続き本体の最大ブロック数（既定 64）\n"
+        "      --max-blocks: 展開後の最大ブロック数（既定 30000）\n"
+        "      --aggressive: minify で未使用の変数/リスト/ブロードキャストも削除\n"
+        "  xyo minify: sb3 を小さくする（zip 圧縮 + ブロック ID 短縮 +"
         " 未参照アセット削除）\n"
-        "      --aggressive: 未使用の変数/リスト/ブロードキャストも削除\n"
         "  xyo test <fixture.sb3|dir> [--aot obj]"
         " [--jit hotspot|eager|off] [--jit-lazy auto|on|off] [--danger]  （既定 eager）\n"
         "  --jit: hotspot=インタプリタ→ホットなスクリプトだけ JIT（既定）,\n"
@@ -396,10 +415,18 @@ static SList* findListByName(Runtime& rt, const char* name) {
 static void flushList(SList* l, size_t& printed) {
     if (!l) return;
     if (l->len < printed) printed = l->len;
+    static const bool tsTrace = std::getenv("XYO_SND_TRACE") != nullptr;
+    static const auto t0 = std::chrono::steady_clock::now();
     for (; printed < l->len; ++printed) {
         SStr* s = cast::toString(l->get0(printed));
         const std::string u = s ? SStr::toUtf8(s->view()) : std::string();
         std::fwrite(u.data(), 1, u.size(), stdout);
+        if (tsTrace) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[snd] flush item %zu = %s at %.1fms\n",
+                         printed, u.c_str(), ms);
+        }
         std::fputc('\n', stdout);
     }
     std::fflush(stdout);
@@ -888,6 +915,87 @@ static int cmdRewrite(int argc, char** argv) {
     return 0;
 }
 
+/// `xyo optimize <in.sb3> [-o out.sb3] ...`
+/// 最強の静的オプティマイザ: 既存 rewrite の全パス + 手続きインライン・
+/// 定数畳み込み・定数ループ展開 + minify を一括適用する。
+static int cmdOptimize(int argc, char** argv) {
+    const char* in = argv[2];
+    std::string out;
+    Sb3RewriteOptions opt;
+    opt.warp = true;
+    opt.warpMinBlocks = 2;          // 最強: 空ループ以外の手続きは warp 化
+    opt.inlineTemps = true;
+    opt.inlineProcedures = true;
+    opt.unrollLoops = true;
+    opt.foldConstants = true;
+    opt.optimizeRecurrences = true;
+    opt.minify = true;
+    opt.minifyAggressive = false;
+    bool report = false;
+    for (int i = 3; i < argc; ++i) {
+        if ((!std::strcmp(argv[i], "-o") ||
+             !std::strcmp(argv[i], "--output")) && i + 1 < argc)
+            out = argv[++i];
+        else if (!std::strcmp(argv[i], "--report"))
+            report = true;
+        else if (!std::strcmp(argv[i], "--aggressive"))
+            opt.minifyAggressive = true;
+        else if (!std::strcmp(argv[i], "--no-minify"))
+            opt.minify = false;
+        else if (!std::strcmp(argv[i], "--no-warp"))
+            opt.warp = false;
+        else if (!std::strcmp(argv[i], "--no-inline-temps"))
+            opt.inlineTemps = false;
+        else if (!std::strcmp(argv[i], "--no-inline-procs"))
+            opt.inlineProcedures = false;
+        else if (!std::strcmp(argv[i], "--no-unroll"))
+            opt.unrollLoops = false;
+        else if (!std::strcmp(argv[i], "--no-fold"))
+            opt.foldConstants = false;
+        else if (!std::strcmp(argv[i], "--no-recurrence"))
+            opt.optimizeRecurrences = false;
+        else if (!std::strcmp(argv[i], "--warp-min") && i + 1 < argc)
+            opt.warpMinBlocks = size_t(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--unroll-non-warp"))
+            opt.unrollNonWarp = true;
+        else if (!std::strcmp(argv[i], "--unroll-limit") && i + 1 < argc)
+            opt.unrollLimit = size_t(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--unroll-body-limit") && i + 1 < argc)
+            opt.unrollBodyLimit = size_t(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--inline-limit") && i + 1 < argc)
+            opt.inlineLimitBlocks = size_t(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--max-blocks") && i + 1 < argc)
+            opt.maxBlocks = size_t(std::atoi(argv[++i]));
+        else
+            return usage();
+    }
+    if (out.empty()) {
+        std::string s(in);
+        if (s.size() > 4 && s.substr(s.size() - 4) == ".sb3")
+            s.resize(s.size() - 4);
+        out = s + ".opt.sb3";
+    }
+    Sb3RewriteResult r = rewriteSb3File(in, out.c_str(), opt);
+    if (!r.ok) {
+        std::fprintf(stderr, "optimize failed: %s\n", r.error.c_str());
+        return 1;
+    }
+    const Sb3RewriteStats& st = r.stats;
+    std::printf("optimize: %s -> %s\n", in, out.c_str());
+    std::printf("  procedures: %zu scanned, %zu warped, %zu inlined\n",
+                st.procsScanned, st.procsWarped, st.procsInlined);
+    std::printf("  loops unrolled: %zu, constants folded: %zu, recurrences: %zu, temps inlined: %zu\n",
+                st.loopsUnrolled, st.foldOps, st.recurrencesOptimized,
+                st.tempsInlined);
+    std::printf("  blocks: %zu -> %zu\n", st.blocksBefore, st.blocksAfter);
+    std::printf("  project.json: %zu -> %zu bytes, output: %zu bytes\n",
+                st.projectJsonIn, st.projectJsonOut, st.outputBytes);
+    if (report)
+        for (const std::string& l : st.log)
+            std::fprintf(stderr, "  %s\n", l.c_str());
+    return 0;
+}
+
 static int cmdMinify(int argc, char** argv) {
     const char* in = argv[2];
     std::string out;
@@ -1122,7 +1230,7 @@ static bool pushInjected(SdlRenderer& ren, const InjectEvent& e) {
         else if (!std::strcmp(n, "right")) sym = SDLK_RIGHT;
         else if (!std::strcmp(n, "home")) sym = SDLK_HOME;
         else if (!std::strcmp(n, "end")) sym = SDLK_END;
-        else if (std::strlen(n) == 1)
+        else
             sym = SDL_GetKeyFromName(n);
         ev.key.keysym.sym = sym;
     } else {
@@ -1945,6 +2053,10 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(__EMSCRIPTEN__) && defined(XYO_JIT)
+    if (argc == 4 && std::strcmp(argv[1], "web-aot-export") == 0)
+        return wasm::exportWebAot(argv[2], argv[3]);
+#endif
     // wasm JIT ブリッジの自己テスト（Emscripten ビルドでのみ実処理）
     if (argc >= 2 && std::strcmp(argv[1], "wasm-selftest") == 0)
         return xyo_wasm_selftest();
@@ -2073,6 +2185,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(cmd, "analyze") == 0) return cmdAnalyze(argc, argv);
     if (std::strcmp(cmd, "minify") == 0) return cmdMinify(argc, argv);
     if (std::strcmp(cmd, "rewrite") == 0) return cmdRewrite(argc, argv);
+    if (std::strcmp(cmd, "optimize") == 0) return cmdOptimize(argc, argv);
     if (std::strcmp(cmd, "test") == 0) return cmdTest(argv[2]);
     return usage();
 }

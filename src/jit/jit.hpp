@@ -684,6 +684,14 @@ private:
     /// *nodes に到達可能ブロック数の目安を返す。
     uint8_t scanScriptLoop(Blocks& blocks, const Block* top,
                            uint32_t* nodes);
+    /// スクリプト自身のトップレベル制御フローに潜在的無限ループ
+    /// （control_forever / control_while / control_repeat_until）があるか
+    /// （1 スレッドを長時間占有する長時間実行スクリプトの判定用）。
+    bool scanScriptForever(Blocks& blocks, const Block* top);
+    /// scanScriptForever の結果キャッシュ（トップ Block* → 同期コンパイル
+    /// 対象か）。configure された Blocks は実行中不変なので、巨大グラフの
+    /// 走査をハット spawn ごとに繰り返さない。invalidate() で破棄。
+    std::unordered_map<const void*, bool> foreverScanCache_;
     /// コンパイル失敗/対象外の topBlock（再試行しない — spawn 毎に
     /// compile が呼ばれるためヒット経路を安く保つ）
     std::unordered_set<const void*> failed_;

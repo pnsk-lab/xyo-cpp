@@ -30,6 +30,28 @@ struct Sb3RewriteOptions {
     size_t warpMinBlocks = 40;
     /// 一時変数（1 書き込み・条件でのみ 1 読み出し）をインライン化する。
     bool inlineTemps = true;
+    /// 非再帰手続きの呼び出しを呼び出し時にインライン展開する（最強モード）。
+    bool inlineProcedures = false;
+    /// 定数回の control_repeat を展開する（最強モード）。
+    bool unrollLoops = false;
+    /// リテラルだけからなる演算式を静的に畳み込む（最強モード）。
+    bool foldConstants = false;
+    /// 線形漸化式ループをガード付きの行列累乗 O(log N) へ変換する（最強モード）。
+    bool optimizeRecurrences = false;
+    /// ループ展開する最大反復数（これより大きい定数ループはそのまま）。
+    size_t unrollLimit = 64;
+    /// 1 ループ展開で複製する本体の最大ブロック数（これより大きい本体は
+    /// 展開しない — 外側ループまで展開してコードが膨れるのを防ぐ）。
+    size_t unrollBodyLimit = 64;
+    /// warp 手続きの外（トップレベルや非 warp 手続き）のループも展開する。
+    /// 既定 false: 非 warp ループは毎反復 yield するので、展開すると
+    /// スケジューリング（フレーム送り）が変わる。最強モードでも既定は
+    /// 意味を保つため warp 内だけを展開する。
+    bool unrollNonWarp = false;
+    /// インライン化する手続き本体の最大ブロック数。
+    size_t inlineLimitBlocks = 64;
+    /// 1 ターゲットあたりの書き換え後の最大ブロック数（展開の暴走防止）。
+    size_t maxBlocks = 30000;
     /// 書き換え後に minify（到達不能ブロック除去 + zip 圧縮 + ID 短縮）もかける。
     bool minify = false;
     /// minify で未使用の変数/リスト/ブロードキャストも消す。
@@ -39,6 +61,10 @@ struct Sb3RewriteOptions {
 struct Sb3RewriteStats {
     size_t procsScanned = 0;
     size_t procsWarped = 0;
+    size_t procsInlined = 0;
+    size_t loopsUnrolled = 0;
+    size_t foldOps = 0;
+    size_t recurrencesOptimized = 0;
     size_t tempsInlined = 0;
     size_t blocksBefore = 0;
     size_t blocksAfter = 0;

@@ -154,7 +154,13 @@ Scratch 631ms / 442MB。起動時間は hotspot JIT が緑旗スクリプトを�
    （代入のたびに `toNum` = flatten が走り、rope の意味が無くなるため）。
 6. **パリティスイートも回るようにした**（`xyo play --print-list` +
    SDL `offscreen` ドライバ + `--list-limit 200000`）。
-   **2061/2123（97.1%）**。失敗は Loop Time 4/5、Warp And Recursion 7/9、
+   **2656/2656（100%）** — interp / JIT eager / AOT（`--aot obj`）の
+   3 モードすべてで全パス。最後の 1 件（Sensing: Date And Time の
+   「warp 中は timer が止まる」テスト）は LAYQ の stop-epoch poll が
+   **全** warp ループを譲らせていたことが原因で、`Runtime::stopThread`
+   が被害スレッドの `jitCtx->stopped` を立てるよう変え、epoch 変化の
+   handoff は `stopped` 成立時だけに絞った（2026-11-26）。
+   それ以前の失敗は Loop Time 4/5、Warp And Recursion 7/9、
    Custom Blocks: Recursion 8/10、Fencing 18/20、If On Edge Bounce 15/16、
    Pen: Color Params 6/8、Touching Sprite 15/20、Color Touching Color 4/13、
    Looks: Layers 19/33 など。どれも「何が違うか」がそのまま出る。

@@ -34,8 +34,8 @@ namespace xyo::gpu {
 
 namespace {
 
-constexpr int kMaxSlots = 96;    // シェーダ slots[] と一致
-constexpr int kMaxWb = 128;      // シェーダ wbMask[4] と一致
+constexpr int kMaxSlots = 256;    // シェーダ slots[] と一致
+constexpr int kMaxWb = 256;      // シェーダ wbMask[4] と一致
 constexpr int kMaxEmit = 65536;  // emit 命令数ガード
 constexpr int kMaxTraverse = 200000; // 走査ガード
 
@@ -65,6 +65,18 @@ bool textLiteralIsNumber(const Block* b) {
     return false;
 }
 
+// 数値リテラルとして評価される文脈（算術・比較・インデックス等）では、
+// ES 表記が元テキストと一致しない数値 text（例 "1e-06"）も数値へ変換して
+// よい。変数・リスト項目へ直接代入する文脈では textLiteralIsNumber の
+// 厳密判定を使い、文字列表現が観測され得るケースを CPU に残す。
+bool textLiteralIsFiniteNumber(const Block* b) {
+    for (auto& [k, f] : b->fields) {
+        (void)k;
+        return std::isfinite(cast::toNumberOrNaN(f.value));
+    }
+    return false;
+}
+
 struct Compiler {
     Blocks* blocks;
     Program prog;
@@ -81,6 +93,21 @@ struct Compiler {
     std::unordered_map<std::string, uint32_t> globals;
     // writeback 変数 id → wbVars index
     std::unordered_map<std::string, uint32_t> wbMap;
+    // 読み取り専用リスト / append 先リスト
+    std::unordered_map<std::string, uint32_t> readListMap, writeListMap;
+    std::unordered_set<std::string> readListIds, writeListIds;
+    std::unordered_set<std::string> readListNested, writeListNested;
+    int loopDepth = 0;
+    int condDepth = 0;
+    int yTopChangeCount = 0;
+    bool yStepCandValid = false, yStepCandIsVar = false;
+    std::string yStepCandId;
+    std::u16string yStepCandName;
+    double yStepCandConst = 0;
+    bool carriedY = false;
+    double posStepYConst = 0;
+    int32_t posStepYGlobal = -1;
+    uint32_t estListEvents = 0;
     // 本体全体で書き込まれる変数 id（事前走査）
     std::unordered_set<std::string> written;
     BodyScan scan;
@@ -94,10 +121,6 @@ struct Compiler {
     int tempN = 0;
     int depth = 0;              // 再帰深度ガード（expr/substack/proc）
     int scanDepth = 0;          // collectWritten 系の再帰ガード
-    // f32 丸めが起きたソースリテラル PUSH の instruction index —
-    // analyzeRecurrence へ渡して厳密整数扱いを止める
-    std::vector<uint32_t> roundedPushes;
-
     // レコード推定数（maxPerLane の算出用）
     uint32_t estRecords = 0;
 
@@ -119,7 +142,7 @@ struct Compiler {
             (void)k;
             if (s->opcode == "colour_picker") {
                 double d = hexColor(fieldStr(&f));
-                emitF(OP_PUSH, float(d < 0 ? 0 : d));
+                emitDouble(d < 0 ? 0.0 : d);
                 return;
             }
             double d = cast::toNumber(f.value);
@@ -127,7 +150,7 @@ struct Compiler {
                 fail("non-numeric literal in numeric context");
                 return;
             }
-            emitSourceLiteral(d);
+            emitDouble(d);
             return;
         }
         emitF(OP_PUSH, 0.0f);
@@ -173,6 +196,43 @@ struct Compiler {
         return it->second;
     }
 
+    static std::u16string fieldName(const BlockField* f) {
+        if (f && f->value.isString() && f->value.asStrPtr())
+            return std::u16string(f->value.asStrPtr()->view());
+        return {};
+    }
+    uint32_t readListFor(const BlockField* f) {
+        auto [it, ins] = readListMap.emplace(f->id,
+                                             uint32_t(prog.readLists.size()));
+        if (ins) prog.readLists.push_back({f->id, fieldName(f)});
+        if (loopDepth > 0) readListNested.insert(f->id);
+        return it->second;
+    }
+    uint32_t writeListFor(const BlockField* f) {
+        auto [it, ins] = writeListMap.emplace(
+            f->id, uint32_t(prog.writeLists.size()));
+        if (ins) prog.writeLists.push_back({f->id, fieldName(f)});
+        if (loopDepth > 0) writeListNested.insert(f->id);
+        return it->second;
+    }
+    bool checkListConflict() {
+        // 同一ループ内で読み書きするリストは lane 専用の可変リストとして
+        // 実行する（finalize で Program::privateLists に分類）。各レーンは
+        // 最初のアクセス前に delete all を実行する必要があり、満たさない
+        // 場合は shader の guarded で CPU へフォールバックする。
+        return true;
+    }
+    void finishProgramLimits() {
+        prog.hasPenOps = scan.hasPenOps;
+        prog.hasMotionOps = scan.writtenX || scan.writtenY;
+        prog.maxPerLane =
+            std::max(32u, std::min(2048u, estRecords + 8u));
+        prog.maxListEvents =
+            prog.writeLists.empty()
+                ? 0u
+                : std::max(1u, std::min(2048u, estListEvents + 1u));
+    }
+
     void emit(uint32_t op, uint32_t operand = 0) {
         prog.code.push_back(op);
         prog.code.push_back(operand);
@@ -182,17 +242,25 @@ struct Compiler {
         case OP_GOTOXY: case OP_SETX: case OP_SETY:
         case OP_CHANGEX: case OP_CHANGEY: case OP_PENDOWN:
             ++estRecords; break;
+        case OP_LIST_APPEND: case OP_LIST_REPLACE: case OP_LIST_INSERT:
+        case OP_LIST_DELETE: case OP_LIST_DELETEALL:
+            ++estListEvents; break;
         default: break;
         }
     }
-    // ソースリテラル由来 PUSH — f32 へ丸まった場合は roundedPushes
-    // に記録し、再帰証明で厳密整数扱いしない。
-    void emitSourceLiteral(double d) {
+    // 数値リテラル。f32 で正確に表せる値は従来の OP_PUSH（f32 bits を
+    // f64 へ正確に拡張）で短く、それ以外は定数表 OP_PUSH64 を使う。
+    void emitDouble(double d) {
+        if (!std::isfinite(d)) { fail("non-finite literal"); return; }
         float f = float(d);
-        if (!std::isfinite(f)) { fail("non-finite literal"); return; }
-        if (double(f) != d)
-            roundedPushes.push_back(uint32_t(prog.code.size() / 2));
-        emitF(OP_PUSH, f);
+        if (std::isfinite(f) && double(f) == d) {
+            emitF(OP_PUSH, f);
+            return;
+        }
+        uint32_t idx = uint32_t(prog.constants.size());
+        if (idx == UINT32_MAX) { fail("too many constants"); return; }
+        prog.constants.push_back(d);
+        emit(OP_PUSH64, idx);
     }
     void emitF(uint32_t op, float f) {
         uint32_t u;
@@ -240,44 +308,26 @@ struct Compiler {
         return blocks->getBlock(in->shadow);
     }
 
-    // Scratch's integer random uses double precision and includes both
-    // endpoints. The GPU VM stores f32 and its RAND instruction falls back
-    // to fractional output beyond the i32 range; e.g. random(0, 3e9)
-    // becomes nonintegral. Only permit simple, statically bounded integer
-    // literals whose entire range and inclusive width are exactly f32.
-    // Dynamic/compound endpoints and fractional Scratch inputs run on CPU.
-    bool safeRandomEndpoint(const BlockInput* in) {
-        const Block* src = blockOf(in);
-        if (!src) src = shadowOf(in);
-        if (!src || !literalOpcode(src->opcode) ||
-            src->opcode == "colour_picker" || src->fields.size() != 1)
-            return false;
-        const Value v = src->fields.begin()->second.value;
-        if (!cast::isInt(v)) return false;
-        const double d = cast::toNumber(v);
-        // abs <= 2^23-1 ensures inclusive widths stay <= 2^24 and
-        // hi+1 remains exactly representable in IEEE754 binary32.
-        return std::isfinite(d) && d >= -8388607.0 &&
-               d <= 8388607.0 && double(float(d)) == d;
-    }
-
-    bool compileInput(const Block* parent, const char* name) {
+    bool compileInput(const Block* parent, const char* name,
+                      bool strictLiteral = false) {
         const BlockInput* in = parent->inputs.find(name);
         if (!in) { emitF(OP_PUSH, 0.0f); return true; }
-        if (const Block* b = blockOf(in)) return compileExpr(b);
-        if (const Block* s = shadowOf(in)) return compileExpr(s);
+        if (const Block* b = blockOf(in))
+            return compileExpr(b, strictLiteral);
+        if (const Block* s = shadowOf(in))
+            return compileExpr(s, strictLiteral);
         emitF(OP_PUSH, 0.0f);
         return true;
     }
 
-    bool compileExpr(const Block* b) {
+    bool compileExpr(const Block* b, bool strictLiteral = false) {
         if (!b) { emitF(OP_PUSH, 0.0f); return true; }
         if (++depth > 256) { --depth; fail("expr depth limit"); return false; }
-        bool r = compileExprInner(b);
+        bool r = compileExprInner(b, strictLiteral);
         --depth;
         return r;
     }
-    bool compileExprInner(const Block* b) {
+    bool compileExprInner(const Block* b, bool strictLiteral = false) {
         const std::string& op = b->opcode;
 
         if (op == "data_variable") {
@@ -306,6 +356,7 @@ struct Compiler {
         }
         if (op == "motion_xposition") { emit(OP_POSX); return ok; }
         if (op == "motion_yposition") { emit(OP_POSY); return ok; }
+        if (op == "motion_direction") { emit(OP_DIR); return ok; }
 
         // 入力名は opcode ごとに異なる:
         //   算術(add/sub/mul/div/mod) = NUM1/NUM2
@@ -332,31 +383,27 @@ struct Compiler {
                 return ok;
             }
         if (op == "operator_random") {
-            if (!safeRandomEndpoint(b->inputs.find("FROM")) ||
-                !safeRandomEndpoint(b->inputs.find("TO"))) {
-                fail("random endpoints require exact small integer literals "
-                     "(f32 GPU VM cannot preserve Scratch semantics)");
-                return false;
-            }
+            // f64 VM は整数/小数の両端点を実行時に判定できる — 端点が
+            // 動的式でも CPU と同じ型規則を VM が適用する。
             if (!compileInput(b, "FROM") || !compileInput(b, "TO"))
                 return false;
             emit(OP_RAND);
             return ok;
         }
         if (op == "operator_and") {
-            if (!compileInput(b, "OPERAND1") ||
-                !compileInput(b, "OPERAND2")) return false;
+            if (!compileInput(b, "OPERAND1", true) ||
+                !compileInput(b, "OPERAND2", true)) return false;
             emit(OP_AND);
             return ok;
         }
         if (op == "operator_or") {
-            if (!compileInput(b, "OPERAND1") ||
-                !compileInput(b, "OPERAND2")) return false;
+            if (!compileInput(b, "OPERAND1", true) ||
+                !compileInput(b, "OPERAND2", true)) return false;
             emit(OP_OR);
             return ok;
         }
         if (op == "operator_not") {
-            if (!compileInput(b, "OPERAND")) return false;
+            if (!compileInput(b, "OPERAND", true)) return false;
             emit(OP_NOT);
             return ok;
         }
@@ -385,11 +432,30 @@ struct Compiler {
             emit(OP_MATH, kind);
             return ok;
         }
+        // リスト reporter（読み取り専用スナップショット）。
+        if (op == "data_lengthoflist" || op == "data_itemoflist" ||
+            op == "data_itemnumoflist" || op == "data_listcontainsitem") {
+            const BlockField* f = fieldOf(b, "LIST");
+            if (!f || f->id.empty()) { fail("list no id"); return false; }
+            if (op == "data_lengthoflist") {
+                emit(OP_LIST_LEN, readListFor(f));
+                return ok;
+            }
+            const char* in = op == "data_itemoflist" ? "INDEX" : "ITEM";
+            if (!compileInput(b, in)) return false;
+            uint32_t li = readListFor(f);
+            if (op == "data_itemoflist") emit(OP_LIST_ITEM, li);
+            else if (op == "data_itemnumoflist") emit(OP_LIST_INDEXOF, li);
+            else emit(OP_LIST_CONTAINS, li);
+            return ok;
+        }
         // 明示ホワイトリストのリテラル shadow のみ受理。
         // それ以外の reporter/menu は失敗（CPU フォールバック）。
         if (!b->fields.empty() && b->inputs.empty() &&
             (literalOpcode(op) ||
-             (op == "text" && textLiteralIsNumber(b)))) {
+             (op == "text" &&
+              (textLiteralIsNumber(b) ||
+               (!strictLiteral && textLiteralIsFiniteNumber(b)))))) {
             pushLiteral(b);
             return ok;
         }
@@ -448,7 +514,7 @@ struct Compiler {
         if (op == "data_setvariableto") {
             const BlockField* f = fieldOf(b, "VARIABLE");
             if (!f || f->id.empty()) { fail("setvar no id"); return false; }
-            if (!compileInput(b, "VALUE")) return false;
+            if (!compileInput(b, "VALUE", true)) return false;
             emitVarStore(f->id, f);
             return ok;
         }
@@ -459,6 +525,36 @@ struct Compiler {
             if (!compileInput(b, "VALUE")) return false;
             emit(OP_ADD);
             emitVarStore(f->id, f);
+            return ok;
+        }
+        if (op == "data_addtolist") {
+            const BlockField* f = fieldOf(b, "LIST");
+            if (!f || f->id.empty()) { fail("list no id"); return false; }
+            if (!compileInput(b, "ITEM", true)) return false;
+            emit(OP_LIST_APPEND, writeListFor(f));
+            return ok;
+        }
+        if (op == "data_replaceitemoflist" || op == "data_insertatlist") {
+            const BlockField* f = fieldOf(b, "LIST");
+            if (!f || f->id.empty()) { fail("list no id"); return false; }
+            if (!compileInput(b, "INDEX")) return false;
+            if (!compileInput(b, "ITEM", true)) return false;
+            emit(op == "data_replaceitemoflist" ? OP_LIST_REPLACE
+                                                : OP_LIST_INSERT,
+                 writeListFor(f));
+            return ok;
+        }
+        if (op == "data_deleteoflist") {
+            const BlockField* f = fieldOf(b, "LIST");
+            if (!f || f->id.empty()) { fail("list no id"); return false; }
+            if (!compileInput(b, "INDEX")) return false;
+            emit(OP_LIST_DELETE, writeListFor(f));
+            return ok;
+        }
+        if (op == "data_deletealloflist") {
+            const BlockField* f = fieldOf(b, "LIST");
+            if (!f || f->id.empty()) { fail("list no id"); return false; }
+            emit(OP_LIST_DELETEALL, writeListFor(f));
             return ok;
         }
         if (op == "motion_gotoxy") {
@@ -482,8 +578,61 @@ struct Compiler {
             return ok;
         }
         if (op == "motion_changeyby") {
+            if (loopDepth == 0 && condDepth == 0 && procDepth == 0) {
+                ++yTopChangeCount;
+                if (yTopChangeCount == 1) {
+                    yStepCandValid = false;
+                    const BlockInput* dy = b->inputs.find("DY");
+                    const Block* src = blockOf(dy);
+                    if (!src) src = shadowOf(dy);
+                    if (src) {
+                        if (src->opcode == "data_variable") {
+                            const BlockField* vf = fieldOf(src, "VARIABLE");
+                            if (vf && !vf->id.empty() &&
+                                !written.count(vf->id)) {
+                                yStepCandValid = true;
+                                yStepCandIsVar = true;
+                                yStepCandId = vf->id;
+                                yStepCandName = fieldName(vf);
+                            }
+                        } else if (!src->fields.empty() &&
+                                   (src->opcode.rfind("math_", 0) == 0 ||
+                                    src->opcode == "text")) {
+                            double d = cast::toNumber(
+                                src->fields.begin()->second.value);
+                            if (std::isfinite(d)) {
+                                yStepCandValid = true;
+                                yStepCandIsVar = false;
+                                yStepCandConst = d;
+                            }
+                        }
+                    }
+                } else {
+                    yStepCandValid = false;
+                }
+            }
             if (!compileInput(b, "DY")) return false;
             emit(OP_CHANGEY);
+            return ok;
+        }
+        if (op == "motion_movesteps") {
+            if (!compileInput(b, "STEPS")) return false;
+            emit(OP_MOVESTEPS);
+            return ok;
+        }
+        if (op == "motion_pointindirection") {
+            if (!compileInput(b, "DIRECTION")) return false;
+            emit(OP_SETDIR);
+            return ok;
+        }
+        if (op == "motion_turnright") {
+            if (!compileInput(b, "DEGREES")) return false;
+            emit(OP_TURNRIGHT);
+            return ok;
+        }
+        if (op == "motion_turnleft") {
+            if (!compileInput(b, "DEGREES")) return false;
+            emit(OP_TURNLEFT);
             return ok;
         }
         if (op == "pen_penDown") { emit(OP_PENDOWN); return ok; }
@@ -513,13 +662,17 @@ struct Compiler {
             return ok;
         }
         if (op == "control_if" || op == "control_if_else") {
-            if (!compileInput(b, "CONDITION")) return false;
+            if (!compileInput(b, "CONDITION", true)) return false;
             uint32_t jzPos = emitJmp(OP_JMPIF0);
+            ++condDepth;
             bool r1 = compileSubstack(b, "SUBSTACK");
+            --condDepth;
             if (op == "control_if_else") {
                 uint32_t jPos = emitJmp(OP_JMP);
                 patch(jzPos, pc());
+                ++condDepth;
                 bool r2 = compileSubstack(b, "SUBSTACK2");
+                --condDepth;
                 patch(jPos, pc());
                 return ok && r1 && r2;
             }
@@ -536,26 +689,45 @@ struct Compiler {
             emit(OP_GE);
             uint32_t jzPos = emitJmp(OP_JMPIF0);
             uint32_t est0 = estRecords;
+            uint32_t ev0 = estListEvents;
             estRecords = 0;
+            estListEvents = 0;
+            ++loopDepth;
             bool r = compileSubstack(b, "SUBSTACK");
+            --loopDepth;
             // 内側ループのレコード推定 = 本体 × TIMES
             // （リテラルならその値、不明なら 48 で見積もる。
             // 過小評価は実行時の溢れ検出で CPU へフォールバック）
             double times = 48.0;
+            bool literalTimes = false;
             if (const BlockInput* ti = b->inputs.find("TIMES")) {
-                if (const Block* lit = shadowOf(ti)) {
+                const Block* lit = blockOf(ti);
+                if (!lit) lit = shadowOf(ti);
+                if (lit) {
                     double d = -1;
                     for (auto& [k, f] : lit->fields) {
                         (void)k;
                         d = cast::toNumber(f.value);
                         break;
                     }
-                    if (d >= 0 && std::isfinite(d)) times = d;
+                    if (d >= 0 && std::isfinite(d)) {
+                        times = d;
+                        literalTimes = true;
+                    }
                 }
             }
+            // 内側 repeat の TIMES が動的な場合、リスト書込みイベントは
+            // 実行時の反復回数に比例する。48 では深い内側ループで
+            // 容量不足になりやすいため、イベント推定は大きめに取る
+            // （最大 2048/レーンでクランプ、超過は guarded で CPU へ）。
+            const double evTimes = literalTimes ? times : 512.0;
+            const double recTimes = literalTimes ? times : 512.0;
             estRecords =
                 est0 + uint32_t(std::min<double>(
-                           estRecords * std::max(0.0, times), 1e6));
+                           estRecords * std::max(0.0, recTimes), 1e6));
+            estListEvents =
+                ev0 + uint32_t(std::min<double>(
+                          estListEvents * std::max(0.0, evTimes), 1e6));
             if (!r) return false;
             emit(OP_LOADV, cnt);
             emitF(OP_PUSH, 1.0f);
@@ -568,10 +740,12 @@ struct Compiler {
         if (op == "control_while" || op == "control_repeat_until") {
             // 内側ループはレーン内で逐次実行（同一 VM 制御フロー）。
             uint32_t head = pc();
-            if (!compileInput(b, "CONDITION")) return false;
+            if (!compileInput(b, "CONDITION", true)) return false;
             if (op == "control_repeat_until") emit(OP_NOT);
             uint32_t jzPos = emitJmp(OP_JMPIF0);
+            ++loopDepth;
             bool r = compileSubstack(b, "SUBSTACK");
+            --loopDepth;
             emit(OP_JMP, head);
             patch(jzPos, pc());
             return ok && r;
@@ -595,7 +769,9 @@ struct Compiler {
             uint32_t jzPos = emitJmp(OP_JMPIF0);
             emit(OP_LOADV, i);
             emitVarStore(f->id, f);
+            ++loopDepth;
             bool r = compileSubstack(b, "SUBSTACK");
+            --loopDepth;
             emit(OP_LOADV, i);
             emitF(OP_PUSH, 1.0f);
             emit(OP_ADD);
@@ -661,12 +837,12 @@ struct Compiler {
             const BlockInput* in = call->inputs.find(ids[i]);
             bool have = in && (!in->block.empty() || !in->shadow.empty());
             if (have) {
-                if (!compileInput(call, ids[i].c_str())) return false;
+                if (!compileInput(call, ids[i].c_str(), true)) return false;
             } else {
                 double d = i < defaults.size() ? cast::toNumber(defaults[i])
                                              : 0.0;
                 if (!std::isfinite(d)) d = 0;
-                emitSourceLiteral(d);
+                emitDouble(d);
             }
             std::string argName =
                 i < names.size() ? SStr::toUtf8(names[i]) : std::string{};
@@ -722,6 +898,12 @@ struct Compiler {
                 f && !f->id.empty())
                 written.insert(f->id);
         }
+        if (op == "data_addtolist" || op == "data_deleteoflist" ||
+            op == "data_deletealloflist" || op == "data_insertatlist" ||
+            op == "data_replaceitemoflist") {
+            if (const BlockField* f = fieldOf(b, "LIST"); f && !f->id.empty())
+                writeListIds.insert(f->id);
+        }
         if (op == "pen_penDown" || op == "pen_penUp")
             scan.hasPenOps = true;
         if (op == "pen_setPenSizeTo" || op == "pen_changePenSizeBy")
@@ -740,6 +922,13 @@ struct Compiler {
             scan.writtenX = true;
         if (op == "motion_sety" || op == "motion_changeyby")
             scan.writtenY = true;
+        if (op == "motion_movesteps") {
+            scan.writtenX = scan.writtenY = true;
+            scan.writtenDir = true;
+        }
+        if (op == "motion_pointindirection" || op == "motion_turnright" ||
+            op == "motion_turnleft")
+            scan.writtenDir = true;
         for (auto& [iname, in] : b->inputs.items) {
             if (iname == "SUBSTACK" || iname == "SUBSTACK2") {
                 if (!in.block.empty()) collectWritten(in.block, seen);
@@ -769,6 +958,15 @@ struct Compiler {
         }
         const Block* b = bid.empty() ? nullptr : blocks->getBlock(bid);
         if (!b || !seen.insert(bid).second) { --scanDepth; return; }
+        if (b->opcode == "data_itemoflist" ||
+            b->opcode == "data_lengthoflist" ||
+            b->opcode == "data_itemnumoflist" ||
+            b->opcode == "data_listcontainsitem" ||
+            b->opcode == "data_listcontents") {
+            if (const BlockField* f = fieldOf(b, "LIST");
+                f && !f->id.empty())
+                readListIds.insert(f->id);
+        }
         for (auto& [iname, in] : b->inputs.items) {
             (void)iname;
             collectWrittenExpr(in.block, seen);
@@ -862,10 +1060,13 @@ struct Compiler {
             c = inputBlock(c, "OPERAND");
         }
         if (!c) { fail("while condition missing"); return false; }
-        int base;   // operator_lt → 1, operator_gt → 3（operand1 <op> operand2）
+        // operator_lt → 1, operator_gt → 3, operator_equals → 5
+        // （operand1 <op> operand2）。<=/>=/!= は not で反転して表現する。
+        int base;
         if (c->opcode == "operator_lt") base = 1;
         else if (c->opcode == "operator_gt") base = 3;
-        else { fail("while condition not lt/gt"); return false; }
+        else if (c->opcode == "operator_equals") base = 5;
+        else { fail("while condition not lt/gt/equals"); return false; }
         const Block* o1 = inputBlock(c, "OPERAND1");
         const Block* o2 = inputBlock(c, "OPERAND2");
         const BlockField* f1 =
@@ -881,9 +1082,9 @@ struct Compiler {
             return false;
         }
         // counter を左側へ正規化（operand2 が counter なら比較反転）
-        if (!c1) base = (base == 1) ? 3 : 1;
+        if (!c1) base = (base == 1) ? 3 : (base == 3) ? 1 : base;
         if (inv) {
-            static const int kInvMap[] = {0, 4, 3, 2, 1};  // <↔>=, <=↔>
+            static const int kInvMap[] = {0, 4, 3, 2, 1, 6, 5};  // <↔>=, <=↔>, ==↔!=
             base = kInvMap[base];
         }
         out.cmpBlock = c;
@@ -914,14 +1115,70 @@ bool finalize(Compiler& c, std::string* why) {
     cprog.code.push_back(0);
     const size_t n = cprog.code.size() / 2;
     Program& p = cprog;
-    if (p.nSlots > 96 || p.wbVars.size() > 128) {
+    if (p.nSlots > kMaxSlots || p.wbVars.size() > kMaxWb) {
         if (why) *why = "too many slots/wb";
         return false;
     }
     std::string vwhy;
+    const uint32_t nConst = uint32_t(p.constants.size());
+    const uint32_t nReadLists = uint32_t(p.readLists.size());
+    const uint32_t nWriteLists = uint32_t(p.writeLists.size());
+    if (nReadLists > 128 || nWriteLists > 128) {
+        if (why) *why = "too many lists";
+        return false;
+    }
+    {
+        auto isReadListOp = [](uint32_t op) {
+            return op == OP_LIST_LEN || op == OP_LIST_ITEM ||
+                   op == OP_LIST_INDEXOF || op == OP_LIST_CONTAINS;
+        };
+        auto isWriteListOp = [](uint32_t op) {
+            return op == OP_LIST_APPEND || op == OP_LIST_REPLACE ||
+                   op == OP_LIST_INSERT || op == OP_LIST_DELETE ||
+                   op == OP_LIST_DELETEALL;
+        };
+        auto firstIsDeleteAll = [&](uint32_t ri, uint32_t wi) {
+            for (size_t i = 0; i + 1 < p.code.size(); i += 2) {
+                uint32_t op = p.code[i], ar = p.code[i + 1];
+                if (isReadListOp(op) && ar == ri) return false;
+                if (isWriteListOp(op) && ar == wi)
+                    return op == OP_LIST_DELETEALL;
+            }
+            return false;
+        };
+        std::vector<PrivateList> priv, snap;
+        for (const auto& [id, wi] : c.writeListMap) {
+            auto it = c.readListMap.find(id);
+            if (it == c.readListMap.end()) continue;
+            PrivateList pl{it->second, wi};
+            if (firstIsDeleteAll(pl.readIdx, pl.writeIdx)) {
+                priv.push_back(pl);
+            } else {
+                if (c.readListNested.count(id) ||
+                    c.writeListNested.count(id)) {
+                    if (why) *why = "snapshot list access in nested loop";
+                    return false;
+                }
+                snap.push_back(pl);
+            }
+        }
+        if (priv.size() > kMaxPrivateLists ||
+            snap.size() > kMaxSnapshotRWLists) {
+            if (why) *why = "too many private/snapshot lists";
+            return false;
+        }
+        auto byWrite = [](const PrivateList& a, const PrivateList& b) {
+            return a.writeIdx < b.writeIdx;
+        };
+        std::sort(priv.begin(), priv.end(), byWrite);
+        std::sort(snap.begin(), snap.end(), byWrite);
+        p.privateLists = std::move(priv);
+        p.snapshotRWLists = std::move(snap);
+    }
     if (!validateBytecode(p.code.data(), n, p.nSlots,
                           uint32_t(p.globals.size()),
-                          uint32_t(p.wbVars.size()), &vwhy)) {
+                          uint32_t(p.wbVars.size()), &vwhy, nConst,
+                          nReadLists, nWriteLists)) {
         if (why) *why = "bytecode: " + vwhy;
         return false;
     }
@@ -930,7 +1187,26 @@ bool finalize(Compiler& c, std::string* why) {
     for (size_t i = 0; i < c.slotStored.size(); ++i)
         c.scan.slotWritten[i] = c.scan.slotWritten[i] || c.slotStored[i];
 
-    CfgResult r = analyzeCfg(p.code.data(), n, p.nSlots, c.scan);
+    p.carriedY = c.carriedY;
+    p.posStepYConst = c.posStepYConst;
+    p.posStepYGlobal = c.posStepYGlobal;
+    bool assumeUpStart = false;
+    CfgResult r = analyzeCfg(p.code.data(), n, p.nSlots, c.scan,
+                             {}, nConst, nReadLists, nWriteLists, false,
+                             c.carriedY);
+    if (!r.ok && r.why == "stroke may observe carried pen state") {
+        // 呼出し側が dispatch 時の penUp を実行時に検査する条件で、
+        // 全レーンが penUp から開始するものとして再解析する。内側ループが
+        // 「実行されれば penUp で終わる」本体を受理できる。
+        CfgResult rUp = analyzeCfg(p.code.data(), n, p.nSlots, c.scan, {},
+                                   nConst, nReadLists, nWriteLists, true,
+                                   c.carriedY);
+        if (rUp.ok) {
+            r = std::move(rUp);
+            assumeUpStart = true;
+            p.penUpStartRequired = true;
+        }
+    }
     // pen 終端事実は最終成功解析から取る（induction 再検証が走れば r2）
     if (!r.ok) {
         if (why) *why = r.why;
@@ -940,51 +1216,83 @@ bool finalize(Compiler& c, std::string* why) {
     }
     // 読み取り前に確定できなかったスロット → affine 再帰を試行
     std::vector<uint32_t> indSlots;
+    std::vector<GuardedSlot> guarded;
     for (uint32_t slot : r.needsRecurrence) {
         if (slot >= p.nSlots) {
             if (why) *why = "bad slot";
             return false;
         }
-        if (std::getenv("XYO_GPU_DEBUG")) {
+        if (std::getenv("XYO_GPU_DUMP")) {
             for (size_t q = 0; q + 1 < p.code.size(); q += 2)
                 std::fprintf(stderr, "  code[%zu]=%u %u\n", q/2,
                              p.code[q], p.code[q+1]);
         }
         Recurrence rec = analyzeRecurrence(p.code.data(), n, p.nSlots, slot,
-                                           &c.roundedPushes);
-        if (!rec.proven) {
-            if (why) *why = "var read before write in iteration";
-            if (std::getenv("XYO_GPU_DEBUG"))
-                std::fprintf(stderr, "gpu-recur: slot %u not proven\n",
-                             slot);
-            return false;
-        }
-        indSlots.push_back(slot);
+                                           nullptr, p.constants.data(),
+                                           nConst, nReadLists, nWriteLists);
+        const bool affine = rec.proven;
         auto it = c.slotVar.find(slot);
         if (it == c.slotVar.end()) {
             if (why) *why = "internal slot carried";
             return false;
         }
-        InductionVar iv;
-        iv.slot = slot;
-        iv.step = float(rec.step);
-        iv.minOff = float(rec.minOff);
-        iv.maxOff = float(rec.maxOff);
-        iv.globalIdx = uint32_t(p.globals.size());
-        c.globals.emplace(it->second.first, iv.globalIdx);
-        p.globals.push_back({it->second.first, it->second.second});
-        p.induction.push_back(iv);
+        if (!affine && std::getenv("XYO_GPU_DEBUG"))
+            std::fprintf(stderr,
+                         "gpu-recur: slot %u guarded (non-affine) var=%s\n",
+                         slot, SStr::toUtf8(it->second.second).c_str());
+        // 非 affine な carried 変数も slot を 0 初期化し、shader の
+        // defined ビットで初回読み取り前に書込みが無いレーンは実行時
+        // guarded → CPU へ戻す（全レーンが読む前に書くなら lane 局所で安全）。
+        indSlots.push_back(slot);
+        if (affine) {
+            InductionVar iv;
+            iv.slot = slot;
+            iv.step = double(rec.step);
+            iv.minOff = double(rec.minOff);
+            iv.maxOff = double(rec.maxOff);
+            if (rec.stepGlobal >= 0) {
+                if (size_t(rec.stepGlobal) >= p.globals.size()) {
+                    if (why) *why = "bad step global";
+                    return false;
+                }
+                iv.stepGlobal = rec.stepGlobal;
+                iv.stepSign = rec.stepSign;
+            }
+            iv.globalIdx = uint32_t(p.globals.size());
+            c.globals.emplace(it->second.first, iv.globalIdx);
+            p.globals.push_back({it->second.first, it->second.second});
+            p.induction.push_back(iv);
+        } else {
+            uint32_t gi;
+            auto git = c.globals.find(it->second.first);
+            if (git == c.globals.end()) {
+                gi = uint32_t(p.globals.size());
+                c.globals.emplace(it->second.first, gi);
+                p.globals.push_back({it->second.first, it->second.second});
+            } else {
+                gi = git->second;
+            }
+            guarded.push_back({slot, gi});
+        }
     }
+    if (guarded.size() > kMaxGuardedSlots) {
+        if (why) *why = "too many guarded slots";
+        return false;
+    }
+    p.guardedSlots = std::move(guarded);
     if (!indSlots.empty()) {
         // induction スロットは preheader で初期化 → definite 扱いで再検証
         CfgResult r2 = analyzeCfg(p.code.data(), n, p.nSlots, c.scan,
-                                  indSlots);
+                                  indSlots, nConst, nReadLists, nWriteLists,
+                                  assumeUpStart);
         if (!r2.ok || !r2.needsRecurrence.empty()) {
             if (why) *why = !r2.ok ? r2.why : "unresolved carried var";
             return false;
         }
-        // preheader: slot = globals[g] + ITER*step（各 induction で 6 命令）
-        const uint32_t nPre = uint32_t(indSlots.size()) * 6;
+        // preheader: slot = globals[g] + ITER*(step または globals[gStep]*sign)
+        uint32_t nPre = 0;
+        for (const InductionVar& iv : p.induction)
+            nPre += (iv.stepGlobal >= 0 && iv.stepSign < 0) ? 7u : 6u;
         std::vector<uint32_t> pre;
         pre.reserve(size_t(nPre) * 2);
         auto emitP = [&](uint32_t op, uint32_t ar) {
@@ -994,10 +1302,19 @@ bool finalize(Compiler& c, std::string* why) {
         for (const InductionVar& iv : p.induction) {
             emitP(OP_LOADG, iv.globalIdx);
             emitP(OP_ITER, 0);
-            float fs = iv.step;
-            uint32_t ub;
-            std::memcpy(&ub, &fs, 4);
-            emitP(OP_PUSH, ub);
+            if (iv.stepGlobal >= 0) {
+                emitP(OP_LOADG, uint32_t(iv.stepGlobal));
+                if (iv.stepSign < 0) emitP(OP_NEG, 0);
+            } else if (double(float(iv.step)) == iv.step) {
+                // step は二重化済み（f64）— 正確に表現できる形で埋め込む
+                float fs = float(iv.step);
+                uint32_t ub;
+                std::memcpy(&ub, &fs, 4);
+                emitP(OP_PUSH, ub);
+            } else {
+                emitP(OP_PUSH64, uint32_t(p.constants.size()));
+                p.constants.push_back(iv.step);
+            }
             emitP(OP_MUL, 0);
             emitP(OP_ADD, 0);
             emitP(OP_STOREV, iv.slot);   // 初期化は writeback しない
@@ -1027,6 +1344,7 @@ std::optional<Program> compileParallelRepeat(Blocks* blocks,
         c.collectWritten(headId, seen);
         c.inlining.clear();
     }
+    if (c.ok) c.checkListConflict();
     if (!headId.empty())
         c.compileChain(headId);
     if (!c.ok) {
@@ -1043,9 +1361,7 @@ std::optional<Program> compileParallelRepeat(Blocks* blocks,
         if (why) *why = "too many writeback vars";
         return std::nullopt;
     }
-    c.prog.hasPenOps = c.scan.hasPenOps;
-    c.prog.maxPerLane =
-        std::max(32u, std::min(2048u, c.estRecords + 8u));
+    c.finishProgramLimits();
     return std::move(c.prog);
 }
 
@@ -1087,6 +1403,7 @@ std::optional<ParallelLoop> compileParallelLoop(Blocks* blocks,
         }
         c.inlining.clear();
     }
+    if (c.ok) c.checkListConflict();
 
     // while/until: 条件を正規化し counted loop に帰着できるか確認。
     Compiler::NormCond nc;
@@ -1109,6 +1426,31 @@ std::optional<ParallelLoop> compileParallelLoop(Blocks* blocks,
     if (!c.ok) {
         if (why) *why = c.why;
         return std::nullopt;
+    }
+    if (c.yTopChangeCount == 1 && c.yStepCandValid) {
+        size_t yOps = 0;
+        uint32_t yOp = 0;
+        for (size_t i = 0; i + 1 < c.prog.code.size(); i += 2) {
+            uint32_t op = c.prog.code[i];
+            if (op == OP_GOTOXY || op == OP_SETY || op == OP_CHANGEY ||
+                op == OP_MOVESTEPS) {
+                ++yOps;
+                yOp = op;
+            }
+        }
+        if (yOps == 1 && yOp == OP_CHANGEY) {
+            if (c.yStepCandIsVar) {
+                auto it = c.globals.find(c.yStepCandId);
+                if (it != c.globals.end()) {
+                    c.posStepYGlobal = int32_t(it->second);
+                    c.carriedY = true;
+                }
+            } else {
+                c.posStepYGlobal = -1;
+                c.posStepYConst = c.yStepCandConst;
+                c.carriedY = true;
+            }
+        }
     }
     c.prog.mode = mode;
 
@@ -1151,9 +1493,7 @@ std::optional<ParallelLoop> compileParallelLoop(Blocks* blocks,
         if (why) *why = "too many writeback vars";
         return std::nullopt;
     }
-    c.prog.hasPenOps = c.scan.hasPenOps;
-    c.prog.maxPerLane =
-        std::max(32u, std::min(2048u, c.estRecords + 8u));
+    c.finishProgramLimits();
 
     ParallelLoop out;
     out.program = std::move(c.prog);

@@ -785,6 +785,13 @@ SStr* sstrCons(SStr* a, SStr* b) {
     s->hash = 0;
     s->initCaches();
     s->flags = SStr::kConsFlag;
+    if (a && a->len != 0) {
+        const uint32_t af = std::atomic_ref<uint32_t>(a->flags)
+                                .load(std::memory_order_acquire);
+        if ((af & (SStr::kNumDeadKnown | SStr::kNumDeadValue)) ==
+            (SStr::kNumDeadKnown | SStr::kNumDeadValue))
+            s->flags |= SStr::kNumDeadKnown | SStr::kNumDeadValue;
+    }
     s->left = a;
     s->right = b;
     return s;
@@ -1507,6 +1514,68 @@ static bool containsLatin1Ascii(const SStr* hay, const SStr* needle) {
         pos += skip[fold(h[pos + length - 1])];
     }
     return false;
+}
+
+bool SStr::numPrefixDefinitelyDead() {
+    auto flagsRef = std::atomic_ref<uint32_t>(flags);
+    uint32_t f = flagsRef.load(std::memory_order_acquire);
+    if (f & kNumDeadKnown) return (f & kNumDeadValue) != 0;
+    // Conservative prefix scan without flattening. A character outside the
+    // union of every valid numeric-literal character, or a valid literal's
+    // first non-space character outside [0-9.+-I], can never become valid by
+    // appending more characters, so the "dead" result is monotonic.
+    bool leading = true;
+    bool dead = false;
+    auto checkUnit = [&](char16_t c) {
+        if (dead) return;
+        if (leading) {
+            if (jsnum::isStrWhiteSpace(c)) return;
+            leading = false;
+            const bool startOk = (c >= u'0' && c <= u'9') || c == u'.' ||
+                                 c == u'+' || c == u'-' || c == u'I';
+            if (!startOk) { dead = true; return; }
+        }
+        if (jsnum::isStrWhiteSpace(c)) return;
+        const bool digit = c >= u'0' && c <= u'9';
+        const bool hexLetter = (c >= u'a' && c <= u'f') ||
+                               (c >= u'A' && c <= u'F');
+        const bool infLetter = c == u'n' || c == u'f' || c == u'i' ||
+                               c == u't' || c == u'y';
+        if (digit || hexLetter || infLetter || c == u'.' || c == u'+' ||
+            c == u'-' || c == u'x' || c == u'X' || c == u'o' || c == u'O' ||
+            c == u'b' || c == u'B' || c == u'I')
+            return;
+        dead = true;
+    };
+    std::vector<const SStr*> stack;
+    stack.push_back(this);
+    while (!stack.empty() && !dead) {
+        const SStr* node = stack.back();
+        stack.pop_back();
+        if (node->isCons()) {
+            stack.push_back(node->right);
+            stack.push_back(node->left);
+            continue;
+        }
+        if (node->isAppend()) {
+            for (uint32_t i = 0; i < node->len && !dead; ++i)
+                checkUnit(node->unitAt(i));
+            continue;
+        }
+        if (node->isLatin1()) {
+            const uint8_t* d = node->latin1Bytes();
+            for (uint32_t i = 0; i < node->len && !dead; ++i)
+                checkUnit(static_cast<char16_t>(d[i]));
+            continue;
+        }
+        const char16_t* d = node->inlineBody();
+        for (uint32_t i = 0; i < node->len && !dead; ++i)
+            checkUnit(d[i]);
+    }
+    if (dead)
+        flagsRef.fetch_or(kNumDeadKnown | kNumDeadValue,
+                          std::memory_order_release);
+    return dead;
 }
 
 bool sstrContains(const SStr* hay, const SStr* needle) {

@@ -28,6 +28,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -67,6 +68,11 @@
 #endif
 
 namespace xyo {
+
+// kRtSymbols 表は src/jit/rt_symbols.cpp（LLVM 非依存ビルドと共有）。
+std::pair<const char*, void*> const* rtSymbolsBegin();
+std::pair<const char*, void*> const* rtSymbolsEnd();
+
 
 // OSR-010. A nested native body is recoverable at its enclosing repeat
 // boundary only if every INNER repeat is short, statically bounded and
@@ -397,7 +403,7 @@ void xyo_mot_glidebegin_to(JitCtx*, uint64_t, uint64_t);
 int32_t xyo_mot_glidestep(JitCtx*);
 void xyo_looks_saybegin(JitCtx*, uint64_t, uint64_t);
 void xyo_looks_thinkbegin(JitCtx*, uint64_t, uint64_t);
-void xyo_snd_playbegin(JitCtx*, uint64_t);
+int32_t xyo_snd_playbegin(JitCtx*, uint64_t);
 void xyo_mot_glideto(JitCtx*, uint64_t, uint64_t);
 void xyo_mot_edgebounce(JitCtx*);
 void xyo_mot_setrotstyle(JitCtx*, uint64_t);
@@ -497,6 +503,13 @@ int xyo_matpow(void*, double n, const Value* const* vars, int64_t k,
                double* out, const int32_t* postSrc, const uint8_t* writ,
                int32_t flags, int32_t condKind, int32_t cmpKind,
                const int64_t* diff);
+#ifdef XYO_SAIKYO
+// SAIKYO 閉形式ループ評価 — saikyo_bridge.cpp（libxyo_saikyo_bridge）。
+int xyo_saikyo_eval(void* ctx, const uint8_t* blob, int64_t blobLen,
+                    const Value* const* vars, int64_t k, int64_t wSlot,
+                    int64_t trip, const uint8_t* written,
+                    const int32_t* postSrc, double* out);
+#endif
 }
 
 // Native-only guard slow-path telemetry. This function is referenced by
@@ -693,288 +706,13 @@ extern "C" void xyo_ir001_effect_checkpoint(
 
 namespace {
 
-// 生成コードが直接参照する extern "C" シンボル
-const std::pair<const char*, void*> kRtSymbols[] = {
-    {"xyo_jit_guard_slow", (void*)&xyo_jit_guard_slow},
-    // リスト長上限（データシンボル: 生成コードが直接ロードする）
-    {"xyo_list_limit", (void*)&xyo::xyo_list_limit},
-    {"xyo_proc_frame_init_root_verified",
-     (void*)&xyo_proc_frame_init_root_verified},
-    {"xyo_rt_capture_llvm_ssa", (void*)&xyo_rt_capture_llvm_ssa},
-    {"xyo_proc_frame_enter", (void*)&xyo_proc_frame_enter},
-    {"xyo_proc_frame_enter_rev", (void*)&xyo_proc_frame_enter_rev},
-    {"xyo_proc_frame_enter_verified",
-     (void*)&xyo_proc_frame_enter_verified},
-    {"xyo_proc_frame_enter_verified_rootpath",
-     (void*)&xyo_proc_frame_enter_verified_rootpath},
-    {"xyo_proc_frame_leave", (void*)&xyo_proc_frame_leave},
-    {"xyo_proc_frame_body_started", (void*)&xyo_proc_frame_body_started},
-    {"xyo_proc_frame_statement_started",
-     (void*)&xyo_proc_frame_statement_started},
-    {"xyo_proc_frame_checkpoint", (void*)&xyo_proc_frame_checkpoint},
-    {"xyo_proc_frame_checkpoint_path", (void*)&xyo_proc_frame_checkpoint_path},
-    {"xyo_proc_frame_checkpoint_path_phase",
-     (void*)&xyo_proc_frame_checkpoint_path_phase},
-    {"xyo_yield", (void*)&xyo_yield},
-    {"xyo_yield_fast", (void*)&xyo_yield_fast},
-    {"xyo_is_stuck", (void*)&xyo_is_stuck},
-    {"xyo_wait_should_yield", (void*)&xyo_wait_should_yield},
-    {"xyo_wait_yield", (void*)&xyo_wait_yield},
-    {"xyo_wait_event_yield", (void*)&xyo_wait_event_yield},
-    {"xyo_wait_event_done", (void*)&xyo_wait_event_done},
-    {"xyo_loop_yield", (void*)&xyo_loop_yield},
-    {"xyo_warp_yield_due", (void*)&xyo_warp_yield_due},
-    {"xyo_rt_gc_soft_budget_due", (void*)&xyo_rt_gc_soft_budget_due},
-    {"xyo_empty_repeat_warp", (void*)&xyo_empty_repeat_warp},
-    {"xyo_gc_epoch", (void*)&xyo_gc_epoch},
-    {"xyo_to_num", (void*)&xyo_to_num},
-    {"xyo_to_num_uncached", (void*)&xyo_to_num_uncached},
-    {"xyo_truthy", (void*)&xyo_truthy},
-    {"xyo_num", (void*)&xyo_num},
-    {"xyo_undefined", (void*)&xyo_undefined},
-    {"xyo_to_str", (void*)&xyo_to_str},
-    {"xyo_add", (void*)&xyo_add},
-    {"xyo_sub", (void*)&xyo_sub},
-    {"xyo_mul", (void*)&xyo_mul},
-    {"xyo_div", (void*)&xyo_div},
-    {"xyo_mod", (void*)&xyo_mod},
-    {"xyo_lt", (void*)&xyo_lt},
-    {"xyo_gt", (void*)&xyo_gt},
-    {"xyo_eq", (void*)&xyo_eq},
-    {"xyo_not", (void*)&xyo_not},
-    {"xyo_and", (void*)&xyo_and},
-    {"xyo_or", (void*)&xyo_or},
-    {"xyo_random", (void*)&xyo_random},
-    {"xyo_mathop", (void*)&xyo_mathop},
-    {"xyo_math_abs", (void*)&xyo_math_abs},
-    {"xyo_math_floor", (void*)&xyo_math_floor},
-    {"xyo_math_ceil", (void*)&xyo_math_ceil},
-    {"xyo_math_sqrt", (void*)&xyo_math_sqrt},
-    {"xyo_math_sin", (void*)&xyo_math_sin},
-    {"xyo_math_cos", (void*)&xyo_math_cos},
-    {"xyo_math_tan", (void*)&xyo_math_tan},
-    {"xyo_math_asin", (void*)&xyo_math_asin},
-    {"xyo_math_acos", (void*)&xyo_math_acos},
-    {"xyo_math_atan", (void*)&xyo_math_atan},
-    {"xyo_math_ln", (void*)&xyo_math_ln},
-    {"xyo_math_log", (void*)&xyo_math_log},
-    {"xyo_math_exp", (void*)&xyo_math_exp},
-    {"xyo_math_pow10", (void*)&xyo_math_pow10},
-    {"xyo_letter_eq", (void*)&xyo_letter_eq},
-    {"xyo_letter_eq_i", (void*)&xyo_letter_eq_i},
-    {"xyo_round", (void*)&xyo_round},
-    {"xyo_log", (void*)&xyo_log},
-        {"xyo_asin", (void*)&xyo_asin},
-        {"xyo_acos", (void*)&xyo_acos},
-        {"xyo_atan", (void*)&xyo_atan},
-        {"xyo_exp", (void*)&xyo_exp},
-    {"xyo_var_get", (void*)&xyo_var_get},
-    {"xyo_var_set", (void*)&xyo_var_set},
-    {"xyo_wait_notify_var_store", (void*)&xyo_wait_notify_var_store},
-    {"xyo_var_change", (void*)&xyo_var_change},
-    {"xyo_jitVar", (void*)&xyo_jitVar},
-    {"xyo_varslot_init", (void*)&xyo_varslot_init},
-    {"xyo_varslot_checked", (void*)&xyo_varslot_checked},
-    {"xyo_varslot_guard_stage", (void*)&xyo_varslot_guard_stage},
-    {"xyo_pen_up", (void*)&xyo_pen_up},
-    {"xyo_pen_down", (void*)&xyo_pen_down},
-    {"xyo_pen_clear", (void*)&xyo_pen_clear},
-    {"xyo_pen_stamp", (void*)&xyo_pen_stamp},
-    {"xyo_pen_setcolor", (void*)&xyo_pen_setcolor},
-    {"xyo_pen_setcolor_ps", (void*)&xyo_pen_setcolor_ps},
-    {"xyo_pen_changeparam", (void*)&xyo_pen_changeparam},
-    {"xyo_pen_setparam", (void*)&xyo_pen_setparam},
-    {"xyo_pen_setsize", (void*)&xyo_pen_setsize},
-    {"xyo_pen_changesize", (void*)&xyo_pen_changesize},
-    {"xyo_pen_recolor", (void*)&xyo_pen_recolor},
-    {"xyo_pen_paramnum", (void*)&xyo_pen_paramnum},
-    {"xyo_gpu_repeat", (void*)&xyo_gpu_repeat},
-    {"xyo_list_reserve", (void*)&xyo_list_reserve},
-    {"xyo_par_slot", (void*)&xyo_par_slot},
-    {"xyo_par_for", (void*)&xyo_par_for},
-    {"xyo_matpow", (void*)&xyo_matpow},
-    {"xyo_arg_get", (void*)&xyo_arg_get},
-    {"xyo_rt_wait", (void*)&xyo_rt_wait},
-    {"xyo_wait_begin", (void*)&xyo_wait_begin},
-    {"xyo_wait_poll", (void*)&xyo_wait_poll},
-    {"xyo_stop_all", (void*)&xyo_stop_all},
-    {"xyo_stop_script_begin", (void*)&xyo_stop_script_begin},
-    {"xyo_stop_all_begin", (void*)&xyo_stop_all_begin},
-    {"xyo_stop_others", (void*)&xyo_stop_others},
-    {"xyo_stop_script", (void*)&xyo_stop_script},
-    {"xyo_broadcast_v", (void*)&xyo_broadcast_v},
-    {"xyo_ir001_broadcast_v_source",
-     (void*)&xyo_ir001_broadcast_v_source},
-    {"xyo_ir001_pen_stamp_source",
-     (void*)&xyo_ir001_pen_stamp_source},
-    {"xyo_ir001_effect_checkpoint",
-     (void*)&xyo_ir001_effect_checkpoint},
-    {"xyo_ir001_vm_write", (void*)&xyo_ir001_vm_write},
-    {"xyo_broadcast_wait_v", (void*)&xyo_broadcast_wait_v},
-    {"xyo_broadcast_wait_lit", (void*)&xyo_broadcast_wait_lit},
-    {"xyo_bcastwait_begin_v", (void*)&xyo_bcastwait_begin_v},
-    {"xyo_bcastwait_begin_lit", (void*)&xyo_bcastwait_begin_lit},
-    {"xyo_bcastwait_step", (void*)&xyo_bcastwait_step},
-    {"xyo_timer", (void*)&xyo_timer},
-    {"xyo_rt_compat", (void*)&xyo_rt_compat},
-    {"xyo_rt_aot_cached", (void*)&xyo_rt_aot_cached},
-    {"xyo_rt_reporter", (void*)&xyo_rt_reporter},
-    {"xyo_rt_async_reporter", (void*)&xyo_rt_async_reporter},
-    {"xyo_rt_async_reporter_rooted",
-     (void*)&xyo_rt_async_reporter_rooted},
-    {"xyo_rt_nested_osr_arg_get", (void*)&xyo_rt_nested_osr_arg_get},
-    {"xyo_rt_nested_osr_arg_peek", (void*)&xyo_rt_nested_osr_arg_peek},
-    {"xyo_rt_nested_osr_yield_checkpoint",
-     (void*)&xyo_rt_nested_osr_yield_checkpoint},
-    {"xyo_rt_nested_osr_inner_yield_checkpoint",
-     (void*)&xyo_rt_nested_osr_inner_yield_checkpoint},
-    {"xyo_rt_nested_osr_triple_yield_checkpoint",
-     (void*)&xyo_rt_nested_osr_triple_yield_checkpoint},
-    {"xyo_rt_nested_osr_quad_yield_checkpoint",
-     (void*)&xyo_rt_nested_osr_quad_yield_checkpoint},
-    {"xyo_proc_push", (void*)&xyo_proc_push},
-    {"xyo_proc_push_ex", (void*)&xyo_proc_push_ex},
-    {"xyo_recursion_yield_due", (void*)&xyo_recursion_yield_due},
-    {"xyo_coro_push_frame", (void*)&xyo_coro_push_frame},
-    {"xyo_coro_top_frame", (void*)&xyo_coro_top_frame},
-    {"xyo_coro_pop_frame", (void*)&xyo_coro_pop_frame},
-    {"xyo_proc_pop", (void*)&xyo_proc_pop},
-    {"xyo_rt_setarg", (void*)&xyo_rt_setarg},
-    {"xyo_join", (void*)&xyo_join},
-    {"xyo_join_suffix", (void*)&xyo_join_suffix},
-    {"xyo_transient_begin", (void*)&xyo_transient_begin},
-    {"xyo_transient_append", (void*)&xyo_transient_append},
-    {"xyo_transient_append_value", (void*)&xyo_transient_append_value},
-    {"xyo_transient_append_packed", (void*)&xyo_transient_append_packed},
-    {"xyo_transient_append_repeat_packed",
-        (void*)&xyo_transient_append_repeat_packed},
-    {"xyo_transient_append_repeat_string",
-        (void*)&xyo_transient_append_repeat_string},
-    {"xyo_transient_append_repeat_value",
-        (void*)&xyo_transient_append_repeat_value},
-    {"xyo_transient_flush", (void*)&xyo_transient_flush},
-    {"xyo_transient_finish", (void*)&xyo_transient_finish},
-    {"xyo_transient_resume", (void*)&xyo_transient_resume},
-
-#if defined(XYO_STRING_JOIN_SPECIALIZED)
-    {"xyo_join_strings", (void*)&xyo_join_strings},
-#endif
-    {"xyo_letterof", (void*)&xyo_letterof},
-    {"xyo_strlen", (void*)&xyo_strlen},
-    {"xyo_strcontains", (void*)&xyo_strcontains},
-    {"xyo_list_add", (void*)&xyo_list_add},
-    {"xyo_mega_bench_end", (void*)&xyo_mega_bench_end},
-    {"xyo_list_delete", (void*)&xyo_list_delete},
-    {"xyo_list_deleteall", (void*)&xyo_list_deleteall},
-    {"xyo_list_insert", (void*)&xyo_list_insert},
-    {"xyo_list_replace", (void*)&xyo_list_replace},
-    {"xyo_ir001_scalar_read_eval",
-        (void*)&xyo_ir001_scalar_read_eval},
-    {"xyo_ir001_list_read_epoch",
-        (void*)&xyo_ir001_list_read_epoch},
-    {"xyo_ir001_list_read_eval",
-        (void*)&xyo_ir001_list_read_eval},
-    {"xyo_ir001_list_content_write_begin",
-        (void*)&xyo_ir001_list_content_write_begin},
-    {"xyo_ir001_list_content_write_end",
-        (void*)&xyo_ir001_list_content_write_end},
-    {"xyo_list_item", (void*)&xyo_list_item},
-    {"xyo_list_itemnum", (void*)&xyo_list_itemnum},
-    {"xyo_list_length", (void*)&xyo_list_length},
-    {"xyo_list_contains", (void*)&xyo_list_contains},
-    {"xyo_list_contents", (void*)&xyo_list_contents},
-    {"xyo_var_monitor", (void*)&xyo_var_monitor},
-    {"xyo_mot_movesteps", (void*)&xyo_mot_movesteps},
-    {"xyo_mot_gotoxy", (void*)&xyo_mot_gotoxy},
-    {"xyo_mot_setxy_num", (void*)&xyo_mot_setxy_num},
-    {"xyo_mot_goto", (void*)&xyo_mot_goto},
-    {"xyo_mot_turnright", (void*)&xyo_mot_turnright},
-    {"xyo_mot_turnleft", (void*)&xyo_mot_turnleft},
-    {"xyo_mot_pointdir", (void*)&xyo_mot_pointdir},
-    {"xyo_mot_pointtowards", (void*)&xyo_mot_pointtowards},
-    {"xyo_mot_glidexy", (void*)&xyo_mot_glidexy},
-    {"xyo_mot_glidebegin_xy", (void*)&xyo_mot_glidebegin_xy},
-    {"xyo_mot_glidebegin_to", (void*)&xyo_mot_glidebegin_to},
-    {"xyo_mot_glidestep", (void*)&xyo_mot_glidestep},
-    {"xyo_looks_saybegin", (void*)&xyo_looks_saybegin},
-    {"xyo_looks_thinkbegin", (void*)&xyo_looks_thinkbegin},
-    {"xyo_snd_playbegin", (void*)&xyo_snd_playbegin},
-    {"xyo_mot_glideto", (void*)&xyo_mot_glideto},
-    {"xyo_mot_edgebounce", (void*)&xyo_mot_edgebounce},
-    {"xyo_mot_setrotstyle", (void*)&xyo_mot_setrotstyle},
-    {"xyo_mot_changex", (void*)&xyo_mot_changex},
-    {"xyo_mot_setx", (void*)&xyo_mot_setx},
-    {"xyo_mot_changey", (void*)&xyo_mot_changey},
-    {"xyo_mot_sety", (void*)&xyo_mot_sety},
-    {"xyo_mot_getx", (void*)&xyo_mot_getx},
-    {"xyo_mot_gety", (void*)&xyo_mot_gety},
-    {"xyo_mot_getdir", (void*)&xyo_mot_getdir},
-    {"xyo_looks_say", (void*)&xyo_looks_say},
-    {"xyo_looks_think", (void*)&xyo_looks_think},
-    {"xyo_looks_saysecs", (void*)&xyo_looks_saysecs},
-    {"xyo_looks_thinksecs", (void*)&xyo_looks_thinksecs},
-    {"xyo_looks_show", (void*)&xyo_looks_show},
-    {"xyo_looks_hide", (void*)&xyo_looks_hide},
-    {"xyo_looks_switchcostume", (void*)&xyo_looks_switchcostume},
-    {"xyo_looks_nextcostume", (void*)&xyo_looks_nextcostume},
-    {"xyo_looks_switchbackdrop", (void*)&xyo_looks_switchbackdrop},
-    {"xyo_looks_nextbackdrop", (void*)&xyo_looks_nextbackdrop},
-    {"xyo_looks_switchbackdropwait", (void*)&xyo_looks_switchbackdropwait},
-    {"xyo_looks_backdropbegin", (void*)&xyo_looks_backdropbegin},
-    {"xyo_looks_backdropstep", (void*)&xyo_looks_backdropstep},
-    {"xyo_looks_changeeffect", (void*)&xyo_looks_changeeffect},
-    {"xyo_looks_seteffect", (void*)&xyo_looks_seteffect},
-    {"xyo_looks_cleareffects", (void*)&xyo_looks_cleareffects},
-    {"xyo_looks_changesize", (void*)&xyo_looks_changesize},
-    {"xyo_looks_setsize", (void*)&xyo_looks_setsize},
-    {"xyo_looks_frontback", (void*)&xyo_looks_frontback},
-    {"xyo_looks_fwdbacklayers", (void*)&xyo_looks_fwdbacklayers},
-    {"xyo_looks_size", (void*)&xyo_looks_size},
-    {"xyo_looks_costumenumname", (void*)&xyo_looks_costumenumname},
-    {"xyo_looks_backdropnumname", (void*)&xyo_looks_backdropnumname},
-    {"xyo_sns_touchingobj", (void*)&xyo_sns_touchingobj},
-    {"xyo_sns_touchingcolor", (void*)&xyo_sns_touchingcolor},
-    {"xyo_sns_coloristouching", (void*)&xyo_sns_coloristouching},
-    {"xyo_sns_distanceto", (void*)&xyo_sns_distanceto},
-    {"xyo_sns_mousex", (void*)&xyo_sns_mousex},
-    {"xyo_sns_mousey", (void*)&xyo_sns_mousey},
-    {"xyo_sns_mousedown", (void*)&xyo_sns_mousedown},
-    {"xyo_sns_keypressed", (void*)&xyo_sns_keypressed},
-    {"xyo_sns_setdragmode", (void*)&xyo_sns_setdragmode},
-    {"xyo_sns_resettimer", (void*)&xyo_sns_resettimer},
-    {"xyo_sns_current", (void*)&xyo_sns_current},
-    {"xyo_sns_dayssince2000", (void*)&xyo_sns_dayssince2000},
-    {"xyo_sns_dayssince2000_f64", (void*)&xyo_sns_dayssince2000_f64},
-    {"xyo_sns_loudness", (void*)&xyo_sns_loudness},
-    {"xyo_sns_loud", (void*)&xyo_sns_loud},
-    {"xyo_sns_answer", (void*)&xyo_sns_answer},
-    {"xyo_sns_askwait", (void*)&xyo_sns_askwait},
-    {"xyo_sns_askbegin", (void*)&xyo_sns_askbegin},
-    {"xyo_sns_of", (void*)&xyo_sns_of},
-    {"xyo_sns_username", (void*)&xyo_sns_username},
-    {"xyo_sns_online", (void*)&xyo_sns_online},
-    {"xyo_ctl_getcounter", (void*)&xyo_ctl_getcounter},
-    {"xyo_ctl_incrcounter", (void*)&xyo_ctl_incrcounter},
-    {"xyo_ctl_clearcounter", (void*)&xyo_ctl_clearcounter},
-    {"xyo_ctl_createclone", (void*)&xyo_ctl_createclone},
-    {"xyo_ctl_deleteclone", (void*)&xyo_ctl_deleteclone},
-    {"xyo_ctl_deleteclone_begin", (void*)&xyo_ctl_deleteclone_begin},
-    {"xyo_snd_play", (void*)&xyo_snd_play},
-    {"xyo_snd_playwait", (void*)&xyo_snd_playwait},
-    {"xyo_snd_stopall", (void*)&xyo_snd_stopall},
-    {"xyo_snd_seteffect", (void*)&xyo_snd_seteffect},
-    {"xyo_snd_seteffect_begin", (void*)&xyo_snd_seteffect_begin},
-    {"xyo_snd_changeeffect_begin", (void*)&xyo_snd_changeeffect_begin},
-    {"xyo_snd_setvolume_begin", (void*)&xyo_snd_setvolume_begin},
-    {"xyo_snd_changevolume_begin", (void*)&xyo_snd_changevolume_begin},
-    {"xyo_snd_changeeffect", (void*)&xyo_snd_changeeffect},
-    {"xyo_snd_cleareffects", (void*)&xyo_snd_cleareffects},
-    {"xyo_snd_setvolume", (void*)&xyo_snd_setvolume},
-    {"xyo_snd_changevolume", (void*)&xyo_snd_changevolume},
-    {"xyo_snd_getvolume", (void*)&xyo_snd_getvolume},
-};
 
 } // namespace
+
+
+// xyoRtSymbolLookup と kRtSymbols 表は src/jit/rt_symbols.cpp へ移動
+// （LLVM 非依存ビルドと共有するため）。
+
 namespace {
 
 /// バックエンドが libcall として生成する libc/libm シンボル。
@@ -1044,6 +782,12 @@ struct LLVMBackend final : JitBackend {
     std::unique_ptr<llvm::orc::LLLazyJIT> lazyJit;
     bool lazyProcedures = false;
     JitPinned pinned;
+    // LLJIT's default compile layer uses one shared TargetMachine
+    // (TMOwningSimpleCompiler), which is not safe for simultaneous
+    // addIRModule/lookup from the async worker and synchronous compile.
+    // Serialize ORC layer entry points; optimization itself can still
+    // overlap outside this lock.
+    std::mutex layerMutex;
 
     LLVMBackend();
     ~LLVMBackend() override;
@@ -1563,6 +1307,7 @@ struct LLVMPreparedCompilation final : PendingJitCompilation {
             if (const char* d = std::getenv("XYO_JIT_DUMP2"))
                 if (*d) ir.print(llvm::errs(), nullptr);
         });
+        std::lock_guard<std::mutex> layerLock(backend->layerMutex);
         if (auto error = backend->jit->addIRModule(std::move(module))) {
             llvm::consumeError(std::move(error));
             return {};
@@ -1801,7 +1546,8 @@ static void registerRuntimeSymbols(llvm::orc::LLJIT& jit) {
         flagEnabled("XYO_JIT_DIRECT_SWITCH", '1') &&
         flagEnabled("XYO_FIBER_DIRECT_YIELD", '1') &&
         flagEnabled("XYO_FIBER_CHAIN", '0');
-    for (auto& [name, addr] : kRtSymbols) {
+    for (auto it = rtSymbolsBegin(); it != rtSymbolsEnd(); ++it) {
+        auto& [name, addr] = *it;
         void* target = (directSwitch &&
             std::strcmp(name, "xyo_yield_fast") == 0)
             ? reinterpret_cast<void*>(&xyo_yield_fast_direct) : addr;
@@ -2198,6 +1944,7 @@ std::shared_ptr<MegaDispatchCode> LLVMBackend::compileMegaDispatch(
         }
     });
     if (!okay || blocks->revision() != revision) return {};
+    std::lock_guard<std::mutex> layerLock(layerMutex);
     llvm::Error err = jit->addIRModule(
         llvm::orc::ThreadSafeModule(std::move(module), context));
     if (err) {
@@ -3617,6 +3364,7 @@ std::shared_ptr<MegaDispatchCode> LLVMBackend::compileMegaYieldBatch(
         }
     });
     if (!valid || blocks->revision() != revision) return {};
+    std::lock_guard<std::mutex> layerLock(layerMutex);
     if (auto err = jit->addIRModule(
             llvm::orc::ThreadSafeModule(std::move(module), context))) {
         llvm::consumeError(std::move(err));
@@ -3815,6 +3563,7 @@ std::shared_ptr<NumericJitCode> LLVMBackend::compileNumeric(
     pb.buildPerModuleDefaultPipeline(jitIrOptimizationLevel())
         .run(*module, mam);
     if (llvm::verifyModule(*module)) return {};
+    std::lock_guard<std::mutex> layerLock(layerMutex);
     if (auto error = jit->addIRModule(
             llvm::orc::ThreadSafeModule(
                 std::move(module), std::move(context)))) {
@@ -3838,6 +3587,7 @@ std::shared_ptr<NumericJitCode> LLVMBackend::compileNumeric(
 
 bool LLVMBackend::addObjectFile(const void* bytes, size_t len) {
     if (!jit || !bytes || !len) return false;
+    std::lock_guard<std::mutex> layerLock(layerMutex);
     auto mb = llvm::MemoryBuffer::getMemBufferCopy(
         llvm::StringRef(static_cast<const char*>(bytes), len));
     if (auto err = jit->addObjectFile(std::move(mb))) {
@@ -3849,6 +3599,7 @@ bool LLVMBackend::addObjectFile(const void* bytes, size_t len) {
 
 void* LLVMBackend::lookupSymbol(const std::string& symbol) {
     if (!jit) return nullptr;
+    std::lock_guard<std::mutex> layerLock(layerMutex);
     auto found = jit->lookup(symbol);
     if (!found) {
         llvm::consumeError(found.takeError());
@@ -4129,6 +3880,8 @@ std::unique_ptr<CompiledScript> LLVMBackend::compile(
             ? llvm::orc::ThreadSafeContext(
                   std::make_unique<llvm::LLVMContext>())
             : tsc;
+    std::unique_lock<std::mutex> compileLayerLock(layerMutex,
+                                                  std::defer_lock);
     llvmc::withContext(scriptContext, [&](llvm::LLVMContext* lc) {
         // Names for temporary SSA values are never used by native code.
         // LLVM otherwise allocates and uniques a string for each one.
@@ -4400,6 +4153,7 @@ std::unique_ptr<CompiledScript> LLVMBackend::compile(
             lazyThisScript = deferIR;
             llvm::orc::ThreadSafeModule tsm(
                 std::move(mod), scriptContext);
+            compileLayerLock.lock();
             llvm::Error err = lazyThisScript
                 ? lazyJit->addLazyIRModule(std::move(tsm))
                 : jit->addIRModule(std::move(tsm));
@@ -4494,7 +4248,15 @@ extern "C" int xyo_rt001_orc_fde_live_pc(
 }
 
 namespace xyo {
+std::unique_ptr<JitBackend> createNativeBackend();
+
 std::unique_ptr<JitBackend> createJitBackend() {
+    // XYO_JIT_BACKEND=native で LLVM 非依存の x86-64 直接 lowering へ
+    // 切り替える（既定は従来通り。native が扱えないスクリプトは
+    // compile が nullptr を返し、interpreter へフォールバックする）。
+    if (const char* backend = std::getenv("XYO_JIT_BACKEND");
+        backend && std::strcmp(backend, "native") == 0)
+        return createNativeBackend();
     return std::make_unique<LLVMBackend>();
 }
 } // namespace xyo

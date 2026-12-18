@@ -14,7 +14,7 @@
 // translation units, which have no LLVM headers. Keep the compiler-only
 // tracing declarations behind the same availability check that the LLVM
 // include path satisfies, so a non-LLVM build never fails to compile.
-#if __has_include(<llvm/IR/Module.h>)
+#if !defined(XYO_JIT_NO_LLVM_HEADERS) && __has_include(<llvm/IR/Module.h>)
 #include "llvm_source_numeric_bindings.hpp"
 
 #include <llvm/IR/Constants.h>

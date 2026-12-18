@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace xyo::wasm {
 
@@ -13,6 +14,11 @@ namespace xyo::wasm {
 /// imports は env.memory（ランタイムの線形メモリ）と env.h（ヘルパ
 /// ディスパッチャ）。失敗時は -1。
 // A synchronous host optimizer may rewrite the module before instantiation.
+// Build-time capture only: retain emitted bytes until the exporter serializes
+// a HotCode tree. Normal execution does not retain an extra binary copy.
+void beginAotCapture();
+void endAotCapture();
+const std::vector<uint8_t>& aotCapturedBytes(int handle);
 bool hasHostOptimizer();
 int instantiate(const void* bytes, int len, bool optimizeWithHost = false);
 

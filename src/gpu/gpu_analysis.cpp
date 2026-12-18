@@ -17,7 +17,12 @@ GlChunkPlan planGlChunks(const ExecRequest& req, uint64_t ssboLimit,
                          bool allowChunks, uint64_t scratchBytes) {
     GlChunkPlan plan;
     if (!req.lanes || req.lanes > (1u << 24) || !req.maxPerLane ||
-        req.maxPerLane > 2048 || req.nSlots > 96 || req.nWb > 128 ||
+        req.maxPerLane > 2048 || req.nSlots > 256 || req.nWb > 256 ||
+        req.nConstants > 65536 || req.nReadLists > 128 ||
+        req.nPrivateLists > kMaxPrivateLists ||
+        req.nSnapshotRW > kMaxSnapshotRWLists ||
+        req.nGuardedSlots > kMaxGuardedSlots ||
+        req.maxListEvents > 2048 ||
         !req.codeLen || (req.codeLen & 1) || req.codeLen > 131072)
         return plan;
 
@@ -26,23 +31,51 @@ GlChunkPlan planGlChunks(const ExecRequest& req, uint64_t ssboLimit,
     // All products below fit uint64_t after the structural checks above;
     // nGlobals is uint32_t. Subtraction-before-addition handles scratchBytes,
     // the sole unrestricted uint64_t input, without wraparound.
-    const uint64_t strideBytes = uint64_t(laneOutStride(req.nWb)) * 4;
+    const uint64_t strideBytes =
+        uint64_t(laneOutStride(req.nWb, req.maxListEvents)) * 8;
     plan.hostOutputBytes = uint64_t(req.lanes) * strideBytes;
     if (plan.hostOutputBytes > hostLimit) return plan;
+    if (req.nPrivateLists &&
+        (!req.privateReadIdx || !req.privateWriteIdx || !req.privateOut))
+        return plan;
+    if (req.nSnapshotRW &&
+        (!req.snapshotRWReadIdx || !req.snapshotRWWriteIdx))
+        return plan;
+    if (req.nGuardedSlots &&
+        (!req.guardedSlotIdx || !req.guardedSlotGlobal))
+        return plan;
     const uint64_t codeBytes = uint64_t(req.codeLen) * 4;
-    const uint64_t paramBytes = uint64_t(28 + req.nWb) * 4;
-    const uint64_t globalBytes = uint64_t(std::max(req.nGlobals, 1u)) * 4;
-    const uint64_t fixedBytes = codeBytes + paramBytes + globalBytes;
+    const uint64_t paramBytes =
+        gpuParamDoubles(req.nWb, req.nReadLists, req.nPrivateLists,
+                        req.nSnapshotRW, req.nGuardedSlots) *
+        8;
+    const uint64_t globalBytes = uint64_t(std::max(req.nGlobals, 1u)) * 8;
+    const uint64_t constBytes = uint64_t(std::max(req.nConstants, 1u)) * 8;
+    const uint64_t listBytes = uint64_t(std::max(req.nListItems, 1u)) * 8;
+    const uint64_t poutBytes =
+        req.nPrivateLists
+            ? uint64_t(req.nPrivateLists) * (kPrivateListCap + 1) * 8
+            : 0;
+    const uint64_t fixedBytes = codeBytes + paramBytes + globalBytes +
+                                constBytes + listBytes + poutBytes;
     const uint64_t recLaneBytes = uint64_t(req.maxPerLane) * 48;
     const uint64_t idLaneBytes = uint64_t(req.maxPerLane) * 8;
-    const uint64_t laneBytes = recLaneBytes + idLaneBytes + 8 + strideBytes;
+    const uint64_t privLaneBytes =
+        req.nPrivateLists
+            ? uint64_t(req.nPrivateLists) * (kPrivateListCap + 1) * 8
+            : 0;
+    const uint64_t laneBytes =
+        recLaneBytes + idLaneBytes + privLaneBytes + 8 + strideBytes;
     uint64_t hardwareLanes = req.lanes;
     if (ssboLimit) {
         if (codeBytes > ssboLimit || paramBytes > ssboLimit ||
-            globalBytes > ssboLimit) return plan;
-        for (uint64_t bytes : {recLaneBytes, idLaneBytes, strideBytes,
-                               uint64_t(4)})
+            globalBytes > ssboLimit || constBytes > ssboLimit ||
+            listBytes > ssboLimit || poutBytes > ssboLimit) return plan;
+        for (uint64_t bytes : {recLaneBytes, idLaneBytes, privLaneBytes,
+                               strideBytes, uint64_t(4)}) {
+            if (!bytes) continue;
             hardwareLanes = std::min(hardwareLanes, ssboLimit / bytes);
+        }
     }
     if (groupLimit)
         hardwareLanes = std::min(hardwareLanes, uint64_t(groupLimit) * 64);
@@ -82,8 +115,9 @@ bool stackEffect(uint32_t op, int& pops, int& pushes) {
     pops = pushes = 0;
     switch (op) {
     case OP_HALT: return true;
-    case OP_PUSH: case OP_ITER: case OP_LOADV: case OP_LOADG:
-    case OP_POSX: case OP_POSY:
+    case OP_PUSH: case OP_PUSH64: case OP_ITER: case OP_LOADV:
+    case OP_LOADG: case OP_POSX: case OP_POSY: case OP_DIR:
+    case OP_LIST_LEN:
         pushes = 1; return true;
     case OP_STOREV: case OP_STOREVM:
         pops = 1; return true;
@@ -97,9 +131,17 @@ bool stackEffect(uint32_t op, int& pops, int& pushes) {
     case OP_JMPIF0: pops = 1; return true;
     case OP_GOTOXY: pops = 2; return true;
     case OP_SETX: case OP_SETY: case OP_CHANGEX: case OP_CHANGEY:
+    case OP_MOVESTEPS: case OP_SETDIR: case OP_TURNRIGHT: case OP_TURNLEFT:
     case OP_PENSIZE: case OP_PENSIZED: case OP_PENCOLN:
-    case OP_PENCOLP: case OP_PENCOLPB:
+    case OP_PENCOLP: case OP_PENCOLPB: case OP_LIST_APPEND:
+    case OP_LIST_DELETE:
         pops = 1; return true;
+    case OP_LIST_REPLACE: case OP_LIST_INSERT:
+        pops = 2; return true;
+    case OP_LIST_ITEM: case OP_LIST_INDEXOF: case OP_LIST_CONTAINS:
+        pops = 1; pushes = 1; return true;
+    case OP_LIST_DELETEALL:
+        return true;
     case OP_PENDOWN: case OP_PENUP: return true;
     default: return false;
     }
@@ -108,7 +150,10 @@ bool stackEffect(uint32_t op, int& pops, int& pushes) {
 // 命令の後続 pc を列挙（戻り値 false = 不正 op/オペランド）。
 bool successors(const uint32_t* code, size_t nInstr, size_t pc,
                 uint32_t nSlots, uint32_t nGlobals, uint32_t nWb,
-                uint32_t* succ, int& nSucc, std::string* why) {
+                uint32_t* succ, int& nSucc, std::string* why,
+                uint32_t nConstants = UINT32_MAX,
+                uint32_t nReadLists = UINT32_MAX,
+                uint32_t nWriteLists = UINT32_MAX) {
     const uint32_t op = code[pc * 2], ar = code[pc * 2 + 1];
     auto bad = [&](const char* m) {
         if (why && why->empty()) {
@@ -133,6 +178,17 @@ bool successors(const uint32_t* code, size_t nInstr, size_t pc,
         break;
     case OP_LOADG:
         if (ar >= nGlobals) return bad("global oob");
+        break;
+    case OP_PUSH64:
+        if (ar >= nConstants) return bad("constant oob");
+        break;
+    case OP_LIST_LEN: case OP_LIST_ITEM: case OP_LIST_INDEXOF:
+    case OP_LIST_CONTAINS:
+        if (ar >= nReadLists) return bad("read list oob");
+        break;
+    case OP_LIST_APPEND: case OP_LIST_REPLACE: case OP_LIST_INSERT:
+    case OP_LIST_DELETE: case OP_LIST_DELETEALL:
+        if (ar >= nWriteLists) return bad("write list oob");
         break;
     case OP_MATH:
         if (ar >= _M_MAX) return bad("math kind oob");
@@ -162,12 +218,13 @@ bool successors(const uint32_t* code, size_t nInstr, size_t pc,
 
 bool validateBytecode(const uint32_t* code, size_t nInstr,
                       uint32_t nSlots, uint32_t nGlobals, uint32_t nWb,
-                      std::string* why) {
+                      std::string* why, uint32_t nConstants,
+                      uint32_t nReadLists, uint32_t nWriteLists) {
     if (!code || nInstr == 0 || nInstr > 65536) {
         if (why) *why = "bad code length";
         return false;
     }
-    if (nSlots > 96 || nWb > 128) {
+    if (nSlots > 256 || nWb > 256) {
         if (why) *why = "too many slots/wb";
         return false;
     }
@@ -191,7 +248,8 @@ bool validateBytecode(const uint32_t* code, size_t nInstr,
         uint32_t succ[2];
         int nSucc = 0;
         if (!successors(code, nInstr, pc, nSlots, nGlobals, nWb,
-                        succ, nSucc, why))
+                        succ, nSucc, why, nConstants, nReadLists,
+                        nWriteLists))
             return false;
         int h = height[pc];
         if (h < pops) return fail("stack underflow");
@@ -215,10 +273,11 @@ bool validateBytecode(const uint32_t* code, size_t nInstr,
 namespace {
 
 struct DState {
-    // definite スロット（最大96 — kMaxSlots 一致）
+    // definite スロット（最大256 — kMaxSlots 一致）
     uint64_t defLo = 0;   // slot 0..63
     uint64_t defHi = 0;   // slot 64..127
     bool px = false, py = false;
+    bool dirSet = false;
     bool at[5] = {};
     // lanes>0 の入口状態は penUp — mayDown は「レーン>0 が
     // この点で down になり得る」か。carriedMayDown は「この点で
@@ -256,15 +315,18 @@ struct Cfg {
         if (!dst.live) { dst = src; dst.live = true; changed = true; return; }
         uint64_t lo = dst.defLo & src.defLo, hi = dst.defHi & src.defHi;
         bool px = dst.px && src.px, py = dst.py && src.py;
+        bool ds = dst.dirSet && src.dirSet;
         bool at[5];
         for (int k = 0; k < 5; ++k) at[k] = dst.at[k] && src.at[k];
         bool md = dst.mayDown || src.mayDown;
         bool cmd = dst.carriedMayDown || src.carriedMayDown;
         bool ps = dst.pdSet && src.pdSet;
         if (lo != dst.defLo || hi != dst.defHi || px != dst.px ||
-            py != dst.py || md != dst.mayDown || cmd != dst.carriedMayDown ||
+            py != dst.py || ds != dst.dirSet || md != dst.mayDown ||
+            cmd != dst.carriedMayDown ||
             ps != dst.pdSet || std::memcmp(at, dst.at, sizeof(at)) != 0) {
             dst.defLo = lo; dst.defHi = hi; dst.px = px; dst.py = py;
+            dst.dirSet = ds;
             dst.mayDown = md; dst.carriedMayDown = cmd; dst.pdSet = ps;
             std::memcpy(dst.at, at, sizeof(at));
             changed = true;
@@ -311,6 +373,27 @@ struct Cfg {
         case OP_POSY:
             if (!s.py && scan.writtenY) fail("ypos carried read");
             break;
+        case OP_DIR:
+            if (!s.dirSet && scan.writtenDir) fail("direction carried read");
+            break;
+        case OP_SETDIR:
+            s.dirSet = true;
+            break;
+        case OP_TURNRIGHT: case OP_TURNLEFT:
+            if (!s.dirSet && scan.writtenDir)
+                fail("direction carried accumulation");
+            s.dirSet = true;
+            break;
+        case OP_MOVESTEPS:
+            if (!s.dirSet && scan.writtenDir)
+                fail("move before direction set");
+            if ((!s.px && scan.writtenX) || (!s.py && scan.writtenY)) {
+                fail("move before position set");
+                break;
+            }
+            strokeGate();
+            s.px = s.py = true;
+            break;
         case OP_GOTOXY:
             strokeGate();
             s.px = s.py = true;
@@ -326,8 +409,9 @@ struct Cfg {
             s.py = true;
             break;
         case OP_PENDOWN:
-            // CPU 意味論では up→down 遷移でのみドット打刻。
-            // lanes>0 は up 開始なので必ず打刻 — carried 観測でもある。
+            // Scratch の pen down は既に down でも常に現在位置へ点を
+            // 打つ（shift+pen point）。lanes>0 は up 開始なので必ず
+            // 打刻 — carried 観測でもある。
             if (!s.pdSet) carriedObs = true;
             if (!posOk()) { fail("pendown before position set"); break; }
             if (!attrOk()) { fail("pendown before attributes set"); break; }
@@ -371,11 +455,15 @@ struct Cfg {
 
 CfgResult analyzeCfg(const uint32_t* code, size_t nInstr,
                      uint32_t nSlots, const BodyScan& scan,
-                     const std::vector<uint32_t>& initiallyDefined) {
+                     const std::vector<uint32_t>& initiallyDefined,
+                     uint32_t nConstants, uint32_t nReadLists,
+                     uint32_t nWriteLists, bool assumeUpStart,
+                     bool carriedY) {
     CfgResult bad;
     {
         std::string vw;
-        if (!validateBytecode(code, nInstr, nSlots, UINT32_MAX, 128, &vw)) {
+        if (!validateBytecode(code, nInstr, nSlots, UINT32_MAX, 256, &vw,
+                              nConstants, nReadLists, nWriteLists)) {
             bad.ok = false; bad.why = vw; return bad;
         }
     }
@@ -386,6 +474,8 @@ CfgResult analyzeCfg(const uint32_t* code, size_t nInstr,
     DState entry;
     Cfg tmp{code, nInstr, nSlots, scan};
     for (uint32_t s : initiallyDefined) tmp.setDef(entry, s);
+    if (assumeUpStart) entry.carriedMayDown = false;
+    if (carriedY) entry.py = true;
     entry.live = true;
     c.st[0] = entry;
     std::vector<uint32_t> wl{0};
@@ -403,7 +493,8 @@ CfgResult analyzeCfg(const uint32_t* code, size_t nInstr,
         int nSucc = 0;
         std::string sw;
         if (!successors(code, nInstr, pc, nSlots, 1u << 20, 1u << 20,
-                        succ, nSucc, &sw)) {
+                        succ, nSucc, &sw, nConstants, nReadLists,
+                        nWriteLists)) {
             c.fail(sw.empty() ? "bad successor" : sw);
             break;
         }
@@ -437,8 +528,9 @@ CfgResult analyzeCfg(const uint32_t* code, size_t nInstr,
 namespace {
 
 struct AbsV {
-    enum K : uint8_t { Unk, Const, Self } k = Unk;
-    int64_t v = 0;   // Const: 値 / Self: オフセット
+    enum K : uint8_t { Unk, Const, Self, Global, SelfG } k = Unk;
+    int64_t v = 0;   // Const:値 / Self:オフセット / Global:index / SelfG:index
+    int8_t sg = 1;   // SelfG: global ステップの符号
     bool operator==(const AbsV&) const = default;
 };
 
@@ -448,9 +540,12 @@ struct SState {
     std::vector<AbsV> stack;
 };
 
+// f64 の厳密整数範囲（2^53）。ここまでの整数は加減算・積が厳密。
+constexpr double kExactIntLimit = 9007199254740992.0;   // 2^53
+
 bool constInt(double d, int64_t& out) {
     if (!std::isfinite(d) || d != std::floor(d) ||
-        d < -16777216.0 || d > 16777216.0)
+        d < -kExactIntLimit || d > kExactIntLimit)
         return false;
     out = int64_t(d);
     return true;
@@ -461,9 +556,12 @@ struct Sym {
     size_t n;
     uint32_t nSlots, target;
     const std::vector<uint32_t>* rounded = nullptr;
+    const double* constants = nullptr;
+    uint32_t nConstants = 0;
     std::vector<SState> st;
     int64_t step = 0;
-    bool haveStep = false, conflict = false;
+    bool haveStep = false, haveGlobalStep = false, conflict = false;
+    int32_t stepGlobal = -1, stepSign = 1;
     int64_t minOff = 0, maxOff = 0;
     uint64_t work = 0;
     static constexpr uint64_t kWork = 2000000;
@@ -492,18 +590,19 @@ struct Sym {
     void transfer(size_t pc, SState& s) {
         const uint32_t op = code[pc * 2], ar = code[pc * 2 + 1];
         switch (op) {
-        case OP_PUSH: {
-            float f;
-            std::memcpy(&f, &ar, 4);
+        case OP_PUSH: case OP_PUSH64: {
+            double f;
+            if (op == OP_PUSH64) {
+                if (!constants || ar >= nConstants) { s.stack.push_back(AbsV{}); break; }
+                f = constants[ar];
+            } else {
+                float ff;
+                std::memcpy(&ff, &ar, 4);
+                f = double(ff);
+            }
             AbsV v;
             int64_t iv;
-            // ソースリテラルが f32 に丸められた PUSH は厳密整数
-            // として扱えない（double ソースの情報損失）
-            bool rounded_ = false;
-            if (rounded)
-                for (uint32_t q : *rounded)
-                    if (q == uint32_t(pc)) { rounded_ = true; break; }
-            if (!rounded_ && constInt(f, iv)) {
+            if (constInt(f, iv)) {
                 v.k = AbsV::Const; v.v = iv;
             }
             s.stack.push_back(v);
@@ -521,33 +620,59 @@ struct Sym {
             }
             break;
         }
-        case OP_ITER: case OP_LOADG: case OP_POSX: case OP_POSY:
-        case OP_RAND:
-            if (op == OP_RAND) { pop(s); pop(s); }
+        case OP_LOADG: {
+            AbsV v; v.k = AbsV::Global; v.v = ar;
+            s.stack.push_back(v);
+            break;
+        }
+        case OP_ITER: case OP_POSX: case OP_POSY:
+        case OP_DIR: case OP_LIST_LEN:
             s.stack.push_back(AbsV{});
+            break;
+        case OP_RAND:
+            pop(s); pop(s);
+            s.stack.push_back(AbsV{});
+            break;
+        case OP_LIST_ITEM: case OP_LIST_INDEXOF: case OP_LIST_CONTAINS:
+            pop(s);
+            s.stack.push_back(AbsV{});
+            break;
+        case OP_MOVESTEPS: case OP_SETDIR: case OP_TURNRIGHT: case OP_TURNLEFT:
+        case OP_LIST_APPEND: case OP_LIST_DELETE:
+            pop(s);
+            break;
+        case OP_LIST_REPLACE: case OP_LIST_INSERT:
+            pop(s); pop(s);
             break;
         case OP_ADD: case OP_SUB: {
             AbsV b = pop(s), a = pop(s), r;
             int64_t sign = op == OP_ADD ? 1 : -1;
             if (a.k == AbsV::Const && b.k == AbsV::Const) {
                 int64_t vv = a.v + sign * b.v;
-                if (vv >= -16777216 && vv <= 16777216) {
+                if (vv >= -int64_t(kExactIntLimit) && vv <= int64_t(kExactIntLimit)) {
                     r.k = AbsV::Const; r.v = vv;
                 }
             } else if (a.k == AbsV::Self && b.k == AbsV::Const) {
                 int64_t vv = a.v + sign * b.v;
-                if (vv >= -16777216 && vv <= 16777216) {
+                if (vv >= -int64_t(kExactIntLimit) && vv <= int64_t(kExactIntLimit)) {
                     r.k = AbsV::Self; r.v = vv;
                 }
             } else if (op == OP_ADD && a.k == AbsV::Const &&
                        b.k == AbsV::Self) {
                 int64_t vv = b.v + a.v;
-                if (vv >= -16777216 && vv <= 16777216) {
+                if (vv >= -int64_t(kExactIntLimit) && vv <= int64_t(kExactIntLimit)) {
                     r.k = AbsV::Self; r.v = vv;
                 }
             } else if (op == OP_SUB && a.k == AbsV::Const &&
                        b.k == AbsV::Self) {
                 // const - self は self の affine ではない
+            } else if (a.k == AbsV::Self && b.k == AbsV::Global) {
+                // self ± global（オフセット 0 の affine ステップ）
+                r.k = AbsV::SelfG; r.v = b.v;
+                r.sg = op == OP_ADD ? 1 : -1;
+            } else if (op == OP_ADD && a.k == AbsV::Global &&
+                       b.k == AbsV::Self) {
+                r.k = AbsV::SelfG; r.v = a.v; r.sg = 1;
             }
             s.stack.push_back(r);
             break;
@@ -557,8 +682,14 @@ struct Sym {
             if (a.k == AbsV::Const && b.k == AbsV::Const) {
                 int64_t vv = 0;
                 bool okv = true;
-                if (op == OP_MUL) vv = a.v * b.v;
-                else if (op == OP_DIV) {
+                if (op == OP_MUL) {
+                    __int128 prod = (__int128)a.v * (__int128)b.v;
+                    if (prod < -__int128(int64_t(kExactIntLimit)) ||
+                        prod > __int128(int64_t(kExactIntLimit)))
+                        okv = false;
+                    else
+                        vv = int64_t(prod);
+                } else if (op == OP_DIV) {
                     if (b.v != 0 && a.v % b.v == 0) vv = a.v / b.v;
                     else okv = false;
                 } else {
@@ -566,7 +697,7 @@ struct Sym {
                     // なる — 証明では保守的に Unknown
                     okv = false;
                 }
-                if (okv && vv >= -16777216 && vv <= 16777216) {
+                if (okv && vv >= -int64_t(kExactIntLimit) && vv <= int64_t(kExactIntLimit)) {
                     r.k = AbsV::Const; r.v = vv;
                 }
             }
@@ -586,7 +717,7 @@ struct Sym {
                  ar == M_ROUND)) {
                 int64_t vv = a.v;
                 if (ar == M_ABS) vv = vv < 0 ? -vv : vv;
-                if (vv >= -16777216 && vv <= 16777216) {
+                if (vv >= -int64_t(kExactIntLimit) && vv <= int64_t(kExactIntLimit)) {
                     r.k = AbsV::Const; r.v = vv;
                 }
             }
@@ -616,9 +747,23 @@ struct Sym {
         case OP_HALT: {
             AbsV v = s.slots[target];
             noteSelf(v);
-            if (v.k != AbsV::Self) { conflict = true; break; }
-            if (!haveStep) { haveStep = true; step = v.v; }
-            else if (step != v.v) conflict = true;
+            if (v.k == AbsV::Self) {
+                if (haveGlobalStep) { conflict = true; break; }
+                if (!haveStep) { haveStep = true; step = v.v; }
+                else if (step != v.v) conflict = true;
+            } else if (v.k == AbsV::SelfG) {
+                if (haveStep) { conflict = true; break; }
+                if (!haveGlobalStep) {
+                    haveGlobalStep = true;
+                    stepGlobal = int32_t(v.v);
+                    stepSign = int32_t(v.sg);
+                } else if (stepGlobal != int32_t(v.v) ||
+                           stepSign != int32_t(v.sg)) {
+                    conflict = true;
+                }
+            } else {
+                conflict = true;
+            }
             break;
         }
         default:
@@ -636,16 +781,21 @@ struct Sym {
 
 Recurrence analyzeRecurrence(const uint32_t* code, size_t nInstr,
                              uint32_t nSlots, uint32_t slot,
-                             const std::vector<uint32_t>* roundedPushes) {
+                             const std::vector<uint32_t>* roundedPushes,
+                             const double* constants, uint32_t nConstants,
+                             uint32_t nReadLists, uint32_t nWriteLists) {
     Recurrence out;
     if (slot >= nSlots) return out;
     {
         std::string vw;
-        if (!validateBytecode(code, nInstr, nSlots, UINT32_MAX, 128, &vw))
+        if (!validateBytecode(code, nInstr, nSlots, UINT32_MAX, 256, &vw,
+                              nConstants, nReadLists, nWriteLists))
             return out;
     }
     Sym c{code, nInstr, nSlots, slot};
     c.rounded = roundedPushes;
+    c.constants = constants;
+    c.nConstants = nConstants;
     c.st.resize(nInstr);
     for (auto& s : c.st) s.slots.assign(nSlots, AbsV{});
     SState entry;
@@ -671,7 +821,8 @@ Recurrence analyzeRecurrence(const uint32_t* code, size_t nInstr,
         int nSucc = 0;
         std::string sw;
         if (!successors(code, nInstr, pc, nSlots, 1u << 20, 1u << 20,
-                        succ, nSucc, &sw))
+                        succ, nSucc, &sw, nConstants, nReadLists,
+                        nWriteLists))
             break;
         for (int i = 0; i < nSucc; ++i) {
             bool changed = false;
@@ -683,8 +834,10 @@ Recurrence analyzeRecurrence(const uint32_t* code, size_t nInstr,
         }
     }
     if (c.work >= Sym::kWork) return out;   // 収束しない → 昇格しない
-    out.proven = c.haveStep && !c.conflict && sawHalt;
+    out.proven = (c.haveStep || c.haveGlobalStep) && !c.conflict && sawHalt;
     out.step = c.step;
+    out.stepGlobal = c.haveGlobalStep ? c.stepGlobal : -1;
+    out.stepSign = c.stepSign;
     out.minOff = c.minOff;
     out.maxOff = c.maxOff;
     return out;

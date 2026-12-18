@@ -50,6 +50,8 @@ struct NativeRequest {
     uint32_t nVars = 0;
     const float* listData = nullptr;
     size_t listElems = 0;
+    const uint32_t* listNone = nullptr;
+    size_t listNoneWords = 0;
     const uint32_t* listMeta = nullptr;
     uint32_t nLists = 0;
     uint64_t sceneVersion = 0;

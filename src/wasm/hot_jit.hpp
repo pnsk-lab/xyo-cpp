@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "../core/json.hpp"
 
 namespace xyo {
 class Thread;
@@ -40,6 +41,8 @@ struct HotCode {
     // three helper words, so the invocation buffer must reserve them even
     // though they are not Scratch variable slots.
     uint32_t recursionFrameWords = 0;
+    bool fullAot = false;
+    JsonValue fullRecord;
     struct Loop {
         enum class Kind : uint8_t { Repeat, Until, While, Forever, ForEach };
         Kind kind = Kind::Repeat;

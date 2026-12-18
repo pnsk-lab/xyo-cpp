@@ -106,7 +106,14 @@ void Thread::releaseFinished() {
     wasmRegionIndex = 0;
     nestedWasmEligible = false;
     nestedWasmBindings.reset();
-    wasmSlotBits.clear();
+    // A backdrop/broadcast helper can synchronously stop this activation.
+    // Its emitted Wasm still owns the register pointer until f() returns.
+    if (!fullAotExecuting) {
+        fullAotState.reset();
+        wasmSlotBits.clear();
+        wasmSlotStack.clear();
+        fullAotLiterals.clear();
+    }
     stack.clear();
     stackFrames.clear();
     trashFrames.clear();

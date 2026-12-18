@@ -49,6 +49,15 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
 /// テスト用: 直近に生成した MLIR テキストを返す。
 std::string lastDump();
 
+class Module;
+
+/// 型推論・整数適格解析（frontend.cpp 内部処理の公開版）。
+/// LLVM 非依存バックエンド（src/jit/native/backend_native.cpp）が使う。
+void computeIntEligibilityForBackend(Runtime& runtime, Target* target,
+                                     Blocks* blocks, Module& m);
+void computeNumericTypesForBackend(Runtime& runtime, Target* target,
+                                   Blocks* blocks, Module& m);
+
 } // namespace mlir
 } // namespace xyo
 

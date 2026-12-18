@@ -7,6 +7,7 @@
 #include "../wasm/hot_jit.hpp"
 #include "../wasm/wasm_compile.hpp"
 #include "../wasm/wasm_emit.hpp"
+#include "../wasm/web_aot.hpp"
 #include "../ir/cfg_lower_wasm.hpp"
 #include "../ir/scratch_numeric_kernel.hpp"
 #include "../ir/execution_abi.hpp"
@@ -309,12 +310,15 @@ public:
     }
 
     std::unique_ptr<CompiledScript> compile(
-        Thread& thread, Runtime&, const Block* top, uint64_t,
+        Thread& thread, Runtime& runtime, const Block* top, uint64_t,
         const ir::ScratchCompilationUnit& source) override {
 #if !defined(__EMSCRIPTEN__) || !defined(XYO_WASM_HOTSPOT)
         (void)thread; (void)top;
         return {};
 #else
+        // In a packaged AOT app never invoke the compiler on a cache miss.
+        // Unsupported scripts preserve the exact interpreter path.
+        if (wasm::webAotMode()) return wasm::loadWebAot(thread, runtime, top);
         // Match the event dispatch of the LLVM backend. Static hats are
         // already filtered/activated by Runtime::startHats, so their bodies
         // can run directly in WASM. Edge-activated hats require evaluation
@@ -647,6 +651,7 @@ public:
         (void)kernel;
         return {};
 #else
+        if (wasm::webAotMode()) return {};
         if (!kernel || !kernel->executable.resumable ||
             !kernel->executable.externalValueSlots ||
             kernel->executable.yieldBoundaries.empty() ||
@@ -708,3 +713,5 @@ std::unique_ptr<JitBackend> createJitBackend() {
     return std::make_unique<WasmJitBackend>();
 }
 } // namespace xyo
+
+#include "../wasm/web_aot.inc"

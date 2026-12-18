@@ -34,6 +34,7 @@
 #include "source_continuation_handoff.hpp"
 #include "mega_preset.hpp"
 #include "../wasm/hot_jit.hpp"
+#include "../wasm/full_aot.hpp"
 #include "../wasm/nested_jit.hpp"
 #include "../model/target.hpp"
 #include "deps.hpp"
@@ -3246,6 +3247,10 @@ void Sequencer::numericStepThread(Thread& thread) {
 void Sequencer::jitStepThread(Thread& thread) {
     thread.pendingShortBroadcast = false;
     const auto* compiled = static_cast<const CompiledScript*>(thread.compiled);
+    if (compiled && compiled->wasm && compiled->wasm->fullAot) {
+        wasm::resumeFullAot(thread, runtime);
+        return;
+    }
     // Defense in depth: even a directly attached CompiledScript must not
     // enter a native Fiber in fiberless mode. Only a fresh script may start
     // in the interpreter; never replay a mid-procedure/OSR continuation.

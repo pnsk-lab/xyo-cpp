@@ -32,6 +32,10 @@ struct BuildOptions {
     /// スタックレス・コルーチン化を前提とした IR を作る
     /// （ループ yield を予算判定なしの直接 yield にする等）。
     bool coroMode = false;
+    /// 実行対象スプライト。broadcast メニュー shadow を id/名前で
+    /// broadcastMsg 解決するのに使う（legacy codegen の shadowConstant
+    /// と同じ）。null なら生の shadow 値のまま定数化する。
+    const void* target = nullptr;
 };
 
 /// 文字列リテラルを GC ルートへ固定するコールバック（boxed bits を返す）。

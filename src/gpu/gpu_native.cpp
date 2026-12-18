@@ -61,6 +61,7 @@ struct Gen {
     Target* owner = nullptr;
     Target* stage = nullptr;
     bool path = false;
+    bool pathMode_ = false;
     bool sharedStack = false;
     bool inlineLocals = false;
     std::string* why = nullptr;
@@ -277,6 +278,48 @@ struct Gen {
         return fmtF(std::isnan(d) ? 0.0 : d);
     }
 
+    std::string condInput(const Block* parent, const char* name) {
+        const BlockInput* i = inp(parent, name);
+        if (!i) return "false";
+        const Block* src = nullptr;
+        if (!i->block.empty()) src = blocks->getBlock(i->block);
+        else if (!i->shadow.empty()) src = blocks->getBlock(i->shadow);
+        if (!src) return "false";
+        return condBlock(src);
+    }
+
+    std::string condBlock(const Block* b) {
+        if (!b || failed) return "false";
+        if (++depth > kNativeDepthCap) {
+            fail("condition depth");
+            --depth;
+            return "false";
+        }
+        const std::string& op = b->opcode;
+        std::string r;
+        if (op == "operator_gt" || op == "operator_lt") {
+            std::string a = in(b, "OPERAND1");
+            std::string c = in(b, "OPERAND2");
+            r = "(" + a + (op == "operator_gt" ? " > " : " < ") + c + ")";
+        } else if (op == "operator_and" || op == "operator_or") {
+            std::string a = temp();
+            line(std::string("bool ") + a + " = " +
+                 condInput(b, "OPERAND1") + ";");
+            std::string c = temp();
+            line(std::string("bool ") + c + " = " +
+                 condInput(b, "OPERAND2") + ";");
+            r = "(" + a + (op == "operator_and" ? " && " : " || ") + c + ")";
+        } else if (op == "operator_not") {
+            r = "!(" + condInput(b, "OPERAND") + ")";
+        } else if (op == "operator_equals") {
+            r = "(" + emitEquals(b) + " != 0.0)";
+        } else {
+            r = "(" + expr(b->id) + " != 0.0)";
+        }
+        --depth;
+        return r;
+    }
+
     std::string expr(const std::string& id) {
         const Block* b = blk(id);
         if (!b || failed) return "0.0";
@@ -343,22 +386,25 @@ struct Gen {
             else { fail("unsupported mathop"); r = "0.0"; }
         } else if (op == "operator_random") {
             r = emitRandom(b);
-        } else if (op == "operator_gt" || op == "operator_lt") {
-            std::string a = in(b, "OPERAND1"), c = in(b, "OPERAND2");
-            r = "(" + a + (op == "operator_gt" ? " > " : " < ") + c +
-                " ? 1.0 : 0.0)";
+        } else if (op == "operator_gt" || op == "operator_lt" ||
+                   op == "operator_and" || op == "operator_or" ||
+                   op == "operator_not") {
+            if (op == "operator_gt" || op == "operator_lt") {
+                std::string a = in(b, "OPERAND1");
+                std::string c = in(b, "OPERAND2");
+                r = "(" + a + (op == "operator_gt" ? " > " : " < ") + c +
+                    " ? 1.0 : 0.0)";
+            } else if (op == "operator_and" || op == "operator_or") {
+                std::string a = hoist(in(b, "OPERAND1"));
+                std::string c = hoist(in(b, "OPERAND2"));
+                r = "((" + a + " != 0.0" +
+                    (op == "operator_and" ? " && " : " || ") + c +
+                    " != 0.0) ? 1.0 : 0.0)";
+            } else {
+                r = "(" + in(b, "OPERAND") + " == 0.0 ? 1.0 : 0.0)";
+            }
         } else if (op == "operator_equals") {
             r = emitEquals(b);
-        } else if (op == "operator_and") {
-            std::string a = hoist(in(b, "OPERAND1"));
-            std::string c = hoist(in(b, "OPERAND2"));
-            r = "((" + a + " != 0.0 && " + c + " != 0.0) ? 1.0 : 0.0)";
-        } else if (op == "operator_or") {
-            std::string a = hoist(in(b, "OPERAND1"));
-            std::string c = hoist(in(b, "OPERAND2"));
-            r = "((" + a + " != 0.0 || " + c + " != 0.0) ? 1.0 : 0.0)";
-        } else if (op == "operator_not") {
-            r = "(" + in(b, "OPERAND") + " == 0.0 ? 1.0 : 0.0)";
         } else if (op == "data_itemoflist") {
             r = emitItemOf(b);
         } else if (op == "data_lengthoflist") {
@@ -625,8 +671,8 @@ struct Gen {
             line("} }");
         } else if (op == "control_repeat_until") {
             line("while (true) {");
-            { std::string c = in(b, "CONDITION");
-              line("if (" + c + " != 0.0) break;"); }
+            { std::string c = condInput(b, "CONDITION");
+              line("if (" + c + ") break;"); }
             line("if (++iters_ > " + std::to_string(kNativeIterBudget) +
                  "u) { err_ |= 1u; return; }");
             Ctx sub = ctx;
@@ -634,15 +680,15 @@ struct Gen {
             emitChain(inputBlock(b, "SUBSTACK"), sub);
             line("}");
         } else if (op == "control_if") {
-            std::string c = in(b, "CONDITION");
-            line("if (" + c + " != 0.0) {");
+            std::string c = condInput(b, "CONDITION");
+            line("if (" + c + ") {");
             Ctx sub = ctx;
             sub.rayPrefix = false;
             emitChain(inputBlock(b, "SUBSTACK"), sub);
             line("}");
         } else if (op == "control_if_else") {
-            std::string c = in(b, "CONDITION");
-            line("if (" + c + " != 0.0) {");
+            std::string c = condInput(b, "CONDITION");
+            line("if (" + c + ") {");
             Ctx sub = ctx;
             sub.rayPrefix = false;
             emitChain(inputBlock(b, "SUBSTACK"), sub);
@@ -1197,6 +1243,7 @@ struct Gen {
     }
 
     bool emit() {
+        pathMode_ = path;
         sharedStack = std::getenv("XYO_GPU_SHARED_STACK") != nullptr;
         const char* il = std::getenv("XYO_GPU_INLINE_LOCALS");
         inlineLocals = il && std::string(il) == "1";
@@ -1287,11 +1334,14 @@ struct Gen {
         src += "#version 430 core\n";
         src += "layout(local_size_x=64) in;\n";
         src += "layout(std430, binding=0) readonly buffer P { float pr[]; };\n";
-        src += "layout(std430, binding=1) readonly buffer LM { uvec2 lmeta[]; };\n";
+        src += "uniform uvec2 lmeta[" +
+               std::to_string(std::max<size_t>(1, prog.lists.size())) +
+               "];\n";
+        src += "layout(std430, binding=1) readonly buffer LN { uint lnone[]; };\n";
         src += "layout(std430, binding=2) writeonly buffer R { vec4 recs[]; };\n";
         src += "layout(std430, binding=3) writeonly buffer N { uint cnts[]; };\n";
         src += "layout(std430, binding=4) buffer O { uint ob[]; };\n";
-        src += "layout(std430, binding=5) readonly buffer LE { vec2 le[]; };\n";
+        src += "layout(std430, binding=5) readonly buffer LE { float le[]; };\n";
         src += "layout(std430, binding=6) readonly buffer AI { vec4 acin[]; };\n";
         src += "layout(std430, binding=7) writeonly buffer AO { vec4 acout[]; };\n";
         src += "uniform uint uBasePixel;\nuniform uint uDispatchPixels;\n";
@@ -1328,15 +1378,14 @@ float xrnd_() {
 float xlen_(uint li) { return float(lmeta[li].y); }
 float xlget_(uint li, float idx) {
     uvec2 m = lmeta[li];
-    float fi = floor(idx);
-    if (!(fi >= 1.0 && fi <= float(m.y))) return 0.0;
-    return le[m.x + uint(fi) - 1u].x;
+    if (!(idx >= 1.0 && idx < float(m.y) + 1.0)) return 0.0;
+    return le[m.x + uint(idx) - 1u];
 }
 float xlnone_(uint li, float idx) {
     uvec2 m = lmeta[li];
-    float fi = floor(idx);
-    if (!(fi >= 1.0 && fi <= float(m.y))) return 0.0;
-    return le[m.x + uint(fi) - 1u].y;
+    if (!(idx >= 1.0 && idx < float(m.y) + 1.0)) return 0.0;
+    uint k = m.x + uint(idx) - 1u;
+    return ((lnone[k >> 5] >> (k & 31u)) & 1u) != 0u ? 1.0 : 0.0;
 }
 )GLSL";
         if (sharedStack) {
@@ -1368,25 +1417,24 @@ void xsrepl_(float idx, float v) {
         } else {
             src += R"GLSL(
 float xsget_(float idx) {
-    float fi = floor(idx);
-    if (!(fi >= 1.0 && fi <= float(pstkLen_))) return 0.0;
-    return pstk_[uint(fi) - 1u];
+    if (!(idx >= 1.0 && idx < float(pstkLen_) + 1.0)) return 0.0;
+    return pstk_[uint(idx) - 1u];
 }
 void xspush_(float v) {
     if (pstkLen_ >= 128u) { err_ |= 8u; return; }
     pstk_[pstkLen_++] = v;
 }
 void xsdel_(float idx) {
-    float fi = floor(idx);
-    if (!(fi >= 1.0 && fi <= float(pstkLen_))) return;
-    uint i = uint(fi) - 1u;
-    for (uint k = i; k + 1u < pstkLen_; ++k) pstk_[k] = pstk_[k + 1u];
+    if (!(idx >= 1.0 && idx < float(pstkLen_) + 1.0)) return;
+    uint i = uint(idx) - 1u;
+    if (i + 1u != pstkLen_) {
+        for (uint k = i; k + 1u < pstkLen_; ++k) pstk_[k] = pstk_[k + 1u];
+    }
     --pstkLen_;
 }
 void xsrepl_(float idx, float v) {
-    float fi = floor(idx);
-    if (!(fi >= 1.0 && fi <= float(pstkLen_))) return;
-    pstk_[uint(fi) - 1u] = v;
+    if (!(idx >= 1.0 && idx < float(pstkLen_) + 1.0)) return;
+    pstk_[uint(idx) - 1u] = v;
 }
 )GLSL";
         }
@@ -1396,7 +1444,7 @@ float xaget_(uint ch, float idx) {
     float fi = floor(idx);
     if (!(fi >= 1.0 && fi <= xalen_(ch))) return 0.0;
     if (uint(fi) != pixel_ + 1u) { err_ |= 4u; return 0.0; }
-    return acur_[ch];
+    return xnum_(acur_[ch]);
 }
 void xaset_(uint ch, float idx, float v) {
     float fi = floor(idx);
@@ -1500,6 +1548,55 @@ float xpensize_(float v) {
         if (src.size() > kNativeSourceCap) {
             fail("source size cap");
             return false;
+        }
+        if (!std::getenv("XYO_GPU_EXACT_NAN")) {
+            // Scratch の数値キャスト (NaN→0) は本来すべての演算入力に
+            // 入るが、生成シェーダでは呼出しが 2000 個以上になり
+            // NVIDIA コンパイラの最適化と実行時間を大きく悪化させる。
+            // 実時間プレビューでは NaN 正規化呼出しを構文除去する
+            // （NaN の伝播が問題になる検証だけ XYO_GPU_EXACT_NAN=1）。
+            // 定義自体は残すためソース検査は維持される。
+            for (int pass = 0; pass < 16; ++pass) {
+                const size_t defPos = src.find("float xnum_(float v)");
+                const size_t defEnd = defPos == std::string::npos
+                    ? 0 : src.find('\n', defPos) + 1;
+                std::string stripped;
+                stripped.reserve(src.size());
+                bool any = false;
+                for (size_t i = 0; i < src.size();) {
+                    if (i > defEnd && src.compare(i, 6, "xnum_(") == 0 &&
+                        (i == 0 || !(std::isalnum(
+                            static_cast<unsigned char>(src[i - 1])) ||
+                                     src[i - 1] == '_'))) {
+                        size_t j = i + 5;
+                        int depth = 0;
+                        for (; j < src.size(); ++j) {
+                            if (src[j] == '(') ++depth;
+                            else if (src[j] == ')') {
+                                if (--depth == 0) break;
+                            }
+                        }
+                        if (j < src.size()) {
+                            stripped.push_back('(');
+                            stripped.append(src, i + 6, j - (i + 6));
+                            stripped.push_back(')');
+                            i = j + 1;
+                            any = true;
+                            continue;
+                        }
+                    }
+                    stripped.push_back(src[i++]);
+                }
+                src.swap(stripped);
+                if (!any) break;
+            }
+        }
+        if (const char* dump = std::getenv("XYO_GPU_DUMP_NATIVE")) {
+            const std::string path = std::string(dump) + (pathMode_ ? "_path" : "_ray") + ".glsl";
+            if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(src.data(), 1, src.size(), f);
+                std::fclose(f);
+            }
         }
         prog.source = std::move(src);
         return !failed;

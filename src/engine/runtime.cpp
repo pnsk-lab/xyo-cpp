@@ -22,6 +22,7 @@ extern "C" void xyo_wasm_set_host_runtime(void*);
 #include "sequencer.hpp"
 #include "interpreter_osr_snapshot.hpp"
 #include "../jit/jit.hpp"
+#include "../wasm/full_aot.hpp"
 #include "../jit/nested_warp_callframe_projection.hpp"
 #include "../ir/commit_once_effects.hpp"
 #include "../ir/source_effect_dispatch.hpp"
@@ -610,6 +611,15 @@ Thread* Runtime::pushThread(const std::string& id, Target* target,
 void Runtime::stopThread(Thread* thread) {
     if (translationService) translationService->cancelThread(thread);
     thread->isKilled = true;
+    // LAYQ: the warp-loop stop-epoch poll must know THIS thread was the
+    // target. The epoch bump is global; without a per-victim flag every
+    // unrelated warp loop would also yield at its next poll (a scheduler
+    // step boundary — timer/currentMSecs advance — which violates warp
+    // run-without-refresh atomicity; the parity date/timer test tripped
+    // on it).
+    if (thread->jitCtx)
+        std::atomic_ref<int32_t>(thread->jitCtx->stopped)
+            .store(1, std::memory_order_relaxed);
     // LAYQ: wake warp-loop polls. stopAll routes through here, so one bump
     // covers every stop path. Relaxed: readers only need eventual
     // visibility (a stale read delays that thread's handoff by one poll).
@@ -862,7 +872,11 @@ std::vector<Thread*> Runtime::startHats(
     // Scratch 2 互換: 新スレッドのハット即時評価
     for (Thread* t : newThreads) {
         if (t->isCompiled) {
-            // JIT 側の処理（後で）
+            // Edge predicates are part of the AOT module. Evaluate ONLY the
+            // predicate now, at Scratch's original startHats boundary; its
+            // body remains queued for the normal scheduler slice.
+            if (hatMeta.edgeActivated && wasm::fullAotActive())
+                wasm::prepareFullAotHat(*t, *this);
         } else {
             execute(*sequencer, *t);
             t->goToNextBlock();
@@ -2491,6 +2505,14 @@ void markFrame(Gc& g, StackFrame& f) {
 
 void markThread(Gc& g, Thread& t) {
     g.markValue(t.justReported);
+    // Full Web AOT keeps tagged locals in wasmSlotBits and suspended
+    // caller registers in wasmSlotStack. Unlike transactional HotSpot
+    // slots these survive GC.
+    if (t.fullAotState) {
+        for (uint64_t bits : t.wasmSlotBits) g.markValue(Value{bits});
+        for (uint64_t bits : t.wasmSlotStack) g.markValue(Value{bits});
+        for (uint64_t bits : t.fullAotLiterals) g.markValue(Value{bits});
+    }
     // ファイバ上に残るローカル（JIT の spill スロット・退避レジスタの
     // Value 等）は構造体ルートに無いため、ファイバスタック自体を走査する。
     if (t.fiber && !t.fiber->finished()) {

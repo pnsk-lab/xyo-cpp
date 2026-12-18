@@ -33,6 +33,7 @@
 #include "../model/blocks.hpp"
 #include "../model/target.hpp"
 #include "../blocks/pen_api.hpp"
+#include "../wasm/full_aot.hpp"
 namespace xyo {
 
 namespace {
@@ -287,6 +288,98 @@ uint8_t JitEngine::scanScriptLoop(Blocks& blocks, const Block* top,
     }
     if (nodes) *nodes = uint32_t(guard);
     return 1;
+}
+
+/// スクリプトから到達可能な制御フローに潜在的無限ループ
+/// （control_forever / control_while / control_repeat_until）があるか。
+/// これらは 1 スレッドを長時間〜終了まで占有し得るため、async コンパイルの
+/// 結果を実行中スレッドが採用する機会が無い（spawn 境界のみ昇格・OSR は
+/// これらを対象外）。この形のスクリプトだけ同期コンパイルする価値がある。
+/// 呼び出し先の手続きも辿る — トップレベルが手続き呼び出しだけでも、
+/// 内部の制御ループがスレッドを占有し続ける（例: Linux RISC-V の
+/// `0.Run Loop` は control_while、`0.Run Frame` は warp の while）。
+bool JitEngine::scanScriptForever(Blocks& blocks, const Block* top) {
+    if (!top) return false;
+    static const std::unordered_set<std::string> kInf = {
+        "control_forever", "control_while", "control_repeat_until",
+    };
+    // 1) 従来どおりトップレベルの制御フロー（手続き定義へは降りない）。
+    {
+        std::unordered_set<const Block*> seen;
+        std::vector<const Block*> work;
+        auto push = [&](const Block* b) {
+            if (b && seen.insert(b).second) work.push_back(b);
+        };
+        push(top);
+        size_t guard = 0;
+        while (!work.empty()) {
+            if (++guard > 200000) return true;  // 走査不能は安全側
+            const Block* b = work.back();
+            work.pop_back();
+            if (kInf.count(b->opcode)) return true;
+            if (!b->next.empty()) push(blocks.getBlock(b->next));
+            for (auto& kv : b->inputs.items) {
+                const BlockInput& in = kv.second;
+                if (!in.block.empty()) push(blocks.getBlock(in.block));
+                if (!in.shadow.empty()) push(blocks.getBlock(in.shadow));
+            }
+        }
+    }
+    // 2) 呼び出し先手続きも含めて到達可能な無限ループを探す。
+    // control_forever/control_while は明示的に継続するループなので、
+    // 手続き側でも 4096 ブロックまでのスクリプトを同期コンパイルする
+    // （Linux RISC-V の 0.Run Loop は control_while で ~1900 ブロック）。
+    // control_repeat_until は Unicode 変換やリスト走査など有限の helper
+    // にもよく現れるため、小さいスクリプト（<=384 ブロック）だけを対象に
+    // する。巨大な Tick スクリプト（Glue3D、1 万ブロック超）や 1000 ブロック
+    // 級のゲームロジックを同期コンパイルして UI を秒単位で止めるのを避ける。
+    constexpr size_t kSyncStrongLoopGraphLimit = 8192;
+    constexpr size_t kSyncWeakLoopGraphLimit = 512;
+    std::unordered_set<const Block*> seen;
+    std::vector<const Block*> work;
+    bool foundStrong = false;
+    bool foundWeak = false;
+    auto push = [&](const Block* b) {
+        if (b && seen.insert(b).second) work.push_back(b);
+    };
+    push(top);
+    while (!work.empty()) {
+        if (seen.size() > kSyncStrongLoopGraphLimit) {
+            if (std::getenv("XYO_JIT_SCAN_TRACE"))
+                std::fprintf(stderr,
+                             "[scan] top=%s limit=%zu seen=%zu strong=%d weak=%d\n",
+                             top->id.c_str(), kSyncStrongLoopGraphLimit,
+                             seen.size(), int(foundStrong), int(foundWeak));
+            return false;
+        }
+        const Block* b = work.back();
+        work.pop_back();
+        if (b->opcode == "control_forever" ||
+            b->opcode == "control_while")
+            foundStrong = true;
+        else if (b->opcode == "control_repeat_until")
+            foundWeak = true;
+        if (!b->next.empty()) push(blocks.getBlock(b->next));
+        for (auto& kv : b->inputs.items) {
+            const BlockInput& in = kv.second;
+            if (!in.block.empty()) push(blocks.getBlock(in.block));
+            if (!in.shadow.empty()) push(blocks.getBlock(in.shadow));
+        }
+        if (b->opcode == "procedures_call" && b->mutation) {
+            const std::string& pc = b->mutation->attr("proccode");
+            if (!pc.empty()) {
+                const std::string def = blocks.getProcedureDefinition(pc);
+                if (!def.empty()) push(blocks.getBlock(def));
+            }
+        }
+    }
+    if (std::getenv("XYO_JIT_SCAN_TRACE"))
+        std::fprintf(stderr,
+                     "[scan] top=%s seen=%zu strong=%d weak=%d\n",
+                     top->id.c_str(), seen.size(), int(foundStrong),
+                     int(foundWeak));
+    return foundStrong ||
+           (foundWeak && seen.size() <= kSyncWeakLoopGraphLimit);
 }
 
 bool JitEngine::decideCompile(Thread& thread, const Block* top) {
@@ -1222,7 +1315,7 @@ const CompiledScript* JitEngine::compile(Thread& thread, Runtime& runtime,
     const Block* top = topHint ? topHint : blocks->getBlock(thread.topBlock);
     if (!top) return nullptr;
     pollAsync();
-    if (runtime.getIsEdgeActivatedHat(top->opcode)) {
+    if (runtime.getIsEdgeActivatedHat(top->opcode) && !wasm::fullAotActive()) {
         if (JitCompileTelemetry::enabled())
             impl_->telemetry.noteRefusal(JitRefusalReason::EdgeActivatedHat);
         failed_.insert(top);
@@ -1256,9 +1349,33 @@ const CompiledScript* JitEngine::compile(Thread& thread, Runtime& runtime,
     // XYO_JIT_ASYNC=0/1 overrides and retain synchronous behavior for CLI
     // benchmark/test runs without a renderer. OSR remains separately opt-in.
     const char* asyncSetting = std::getenv("XYO_JIT_ASYNC");
+    const bool asyncForced = asyncSetting && asyncSetting[0] == '1';
     const bool wantAsync = asyncSetting
         ? asyncSetting[0] == '1' : runtime.renderer != nullptr;
-    const bool asyncEnabled = jitMode() == JitMode::HotSpot &&
+    // control_forever / control_while / control_repeat_until をトップレベル
+    // に含むスクリプトは 1 スレッドを長時間〜終了まで占有する。async で
+    // コンパイルしても、実行中のインタプリタスレッドは公開済みコードを
+    // 採用しない（昇格は spawn 境界のみ・OSR はこれらを対象外）ため、
+    // コンパイル結果が永久に使われずインタプリタのままになる。spawn 前に
+    // 同期コンパイルして native で開始させる方が総コストで必ず得。
+    // コンパイルはスクリプト毎に 1 回だけなので起動ブロッキングは償却される。
+    // 既定 ON。XYO_JIT_SYNC_LOOP=0 または明示的 XYO_JIT_ASYNC=1 で async へ
+    // 戻せる（明示指定は尊重する）。
+    static const bool syncLoop = [] {
+        const char* e = std::getenv("XYO_JIT_SYNC_LOOP");
+        return !(e && e[0] == '0');
+    }();
+    bool loopScript = false;
+    if (syncLoop && !asyncForced) {
+        const auto it = foreverScanCache_.find(top);
+        if (it != foreverScanCache_.end()) {
+            loopScript = it->second;
+        } else {
+            loopScript = scanScriptForever(*blocks, top);
+            foreverScanCache_.emplace(top, loopScript);
+        }
+    }
+    const bool asyncEnabled = !loopScript && jitMode() == JitMode::HotSpot &&
         jitLazyMode() != JitLazyMode::On && wantAsync;
     if (asyncEnabled) {
         if (compiling_.count(top)) return nullptr;
@@ -1660,6 +1777,7 @@ void JitEngine::invalidate() {
     numericCache_.clear();
     numericRejected_.clear();
     profiles_.clear();
+    foreverScanCache_.clear();
     failed_.clear();
     accessCache_.clear();
     ++accessGen_;   // Thread 側のキャッシュを無効化する

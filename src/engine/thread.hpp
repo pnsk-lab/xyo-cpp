@@ -499,6 +499,18 @@ public:
         2 + MegaReturnCapacity;
     std::array<Variable*, MegaScalarBindingCapacity> megaScalarBindings{};
     bool megaScalarBindingsReady = false;
+    // Full Web AOT activation/return-PC state. Tagged registers live in
+    // wasmSlotBits, whose base address is handed to the guest module and
+    // must never move while a compiled activation is live. Saved caller
+    // frames therefore go to wasmSlotStack, not into wasmSlotBits itself;
+    // both are traced by Runtime GC.
+    std::vector<uint64_t> wasmSlotStack;
+    // Full Web AOT literal table, interned once per activation. Entries hold
+    // tagged Value bits; string literals keep their SStr alive across GC
+    // because markThread scans this vector.
+    std::vector<uint64_t> fullAotLiterals;
+    std::shared_ptr<void> fullAotState;
+    bool fullAotExecuting = false;
     static std::string getIdFromTargetAndBlock(const Target* target,
                                              const std::string& topBlock);
     /// target.id&topBlock — target セット後は不変なので遅延キャッシュ
