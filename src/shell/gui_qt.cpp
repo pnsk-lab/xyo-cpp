@@ -44,6 +44,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPointF>
 #include <QQuickAsyncImageProvider>
@@ -81,6 +82,7 @@
 #undef slots
 #endif
 #include "launcher_core.hpp"
+#include "build_info.hpp"
 #include "engine/runtime.hpp"
 #include "load/sb3.hpp"
 #ifdef XYO_JIT
@@ -478,6 +480,10 @@ class LauncherController : public QObject {
     Q_PROPERTY(bool jitAvailable READ jitAvailable CONSTANT)
     Q_PROPERTY(bool playAvailable READ playAvailable CONSTANT)
     Q_PROPERTY(QString currentDirLabel READ currentDirLabel NOTIFY dirChanged)
+    // ビルド情報 / 実行時ケイパビリティ（設定ダイアログの「ビルド情報」欄）
+    Q_PROPERTY(QVariantList buildInfo READ buildInfo NOTIFY buildInfoChanged)
+    Q_PROPERTY(QString buildInfoSummary READ buildInfoSummary NOTIFY buildInfoChanged)
+    Q_PROPERTY(bool gpuProbeRunning READ gpuProbeRunning NOTIFY buildInfoChanged)
 
 public:
     enum Result {
@@ -496,6 +502,12 @@ public:
         recentStd_ = loadRecentProjects();
         homeDir_ = userHome();
         examplesDir_ = sampleDirectory();
+        refreshBuildInfo();
+    }
+    ~LauncherController() {
+        // joinable な std::thread を残したまま破棄すると terminate になる。
+        // プローブ中に終了した場合は完了を待つ（Vulkan 初期化は短い）。
+        if (probeThread_.joinable()) probeThread_.join();
     }
 
     QAbstractItemModel* proxyModel() { return &proxy_; }
@@ -679,6 +691,9 @@ public:
 #endif
     }
     QString currentDirLabel() const { return dirName(); }
+    QVariantList buildInfo() const { return buildInfoCache_; }
+    QString buildInfoSummary() const { return buildInfoSummary_; }
+    bool gpuProbeRunning() const { return gpuProbing_; }
 
     // ---- invokables
     Q_INVOKABLE void openDir(const QString& d) { navigate(d.toStdString()); }
@@ -784,6 +799,12 @@ public:
     Q_INVOKABLE void resizeView(int w, int h) {
         if (view_) view_->resize(w, h);
     }
+    /// GPU ケイパビリティの実行時プローブを開始する（設定ダイアログの
+    /// 「ビルド情報」欄から呼ぶ）。reprobeCapabilities() は強制再検出。
+    /// Vulkan はワーカースレッド、GL はプラットフォーム依存
+    /// （macOS は Cocoa の都合で GUI スレッド）。
+    Q_INVOKABLE void probeCapabilities() { startGpuProbe(false); }
+    Q_INVOKABLE void reprobeCapabilities() { startGpuProbe(true); }
     Q_INVOKABLE void exportAot() {
 #ifdef XYO_JIT
         const LauncherEntry* e = entryForPath(selPath_);
@@ -1064,6 +1085,7 @@ signals:
     void revealSelection();
     void scrollBy(qreal delta);
     void toggleSettingsRequested();
+    void buildInfoChanged();
 
 private:
     void setBusy(bool on) {
@@ -1073,6 +1095,138 @@ private:
     void persistOptions() {
         writeRunOptions(options_);
         Q_EMIT optionsChanged();
+    }
+    void startGpuProbe(bool force) {
+        const bool glRelevant =
+#if defined(XYO_PEN_GL) && defined(XYO_HAVE_SDL2)
+            true;
+#else
+            false;
+#endif
+        const bool done = gpuInfo_.vkProbed && (!glRelevant || gpuInfo_.glProbed);
+        if (gpuProbing_ || (done && !force)) return;
+        gpuProbing_ = true;
+        if (force) gpuInfo_ = GpuRuntimeInfo{};
+        refreshBuildInfo();  // 「検出中…」表示 + buildInfoChanged 通知
+        if (probeThread_.joinable()) probeThread_.join();
+        probeThread_ = std::thread([this, glRelevant] {
+            GpuRuntimeInfo local;
+            probeVulkanGpu(local);
+#if !defined(__APPLE__)
+            // macOS 以外は SDL の非表示ウィンドウをワーカーで作れる。
+            if (glRelevant) probeGlGpu(local);
+#endif
+            QMetaObject::invokeMethod(
+                this,
+                [this, local = std::move(local), glRelevant] {
+                    gpuInfo_.vkProbed = local.vkProbed;
+                    gpuInfo_.vulkanCompiled = local.vulkanCompiled;
+                    gpuInfo_.vulkanOk = local.vulkanOk;
+#if !defined(__APPLE__)
+                    if (glRelevant) {
+                        gpuInfo_.glProbed = local.glProbed;
+                        gpuInfo_.glContextOk = local.glContextOk;
+                        gpuInfo_.glRendererGpu = local.glRendererGpu;
+                        gpuInfo_.glMajor = local.glMajor;
+                        gpuInfo_.glMinor = local.glMinor;
+                        gpuInfo_.glRenderer = local.glRenderer;
+                        gpuInfo_.sdlRenderer = local.sdlRenderer;
+                        gpuInfo_.glNote = local.glNote;
+                    }
+#endif
+                    refreshBuildInfo();
+#if defined(__APPLE__)
+                    if (glRelevant && !gpuInfo_.glProbed) {
+                        // Cocoa はメインスレッド必須 — GUI スレッドで実行。
+                        QTimer::singleShot(0, this, [this] {
+                            probeGlGpu(gpuInfo_);
+                            gpuProbing_ = false;
+                            refreshBuildInfo();
+                        });
+                    } else {
+                        gpuProbing_ = false;
+                    }
+#else
+                    gpuProbing_ = false;
+#endif
+                    Q_EMIT buildInfoChanged();
+                },
+                Qt::QueuedConnection);
+        });
+    }
+    // ビルド情報キャッシュを再構築して QML へ通知する。
+    void refreshBuildInfo() {
+        const bool anyProbe = gpuInfo_.vkProbed || gpuInfo_.glProbed;
+        const auto items = collectBuildInfo(anyProbe ? &gpuInfo_ : nullptr);
+        buildInfoCache_.clear();
+        buildInfoCache_.reserve(items.size());
+        for (const BuildInfoItem& it : items) {
+            QVariantMap m;
+            m["group"] = QString::fromStdString(it.group);
+            m["label"] = QString::fromStdString(it.label);
+            m["value"] = QString::fromStdString(it.value);
+            m["state"] = int(it.state);
+            // プローブ中の GPU 行は「検出中」と分かるようにする。
+            if (gpuProbing_ && it.group == "GPU" &&
+                it.state == BuildInfoState::Info &&
+                it.value.rfind("未検出", 0) == 0)
+                m["value"] = QStringLiteral("検出中…");
+            buildInfoCache_.push_back(m);
+        }
+        buildInfoSummary_ = computeBuildInfoSummary(items);
+        if (std::getenv("XYO_GUI_DEBUG")) {
+            std::fprintf(stderr, "gui: buildInfo (%zu items): %s\n",
+                         buildInfoCache_.size(),
+                         buildInfoSummary_.toUtf8().constData());
+            for (const BuildInfoItem& it : items)
+                std::fprintf(stderr, "  [%s] %s = %s\n", it.group.c_str(),
+                             it.label.c_str(), it.value.c_str());
+        }
+        Q_EMIT buildInfoChanged();
+    }
+    // インスペクタ用の 1 行要約（例: "JIT native · GPU GL+Vulkan · ペンGL"）。
+    QString computeBuildInfoSummary(
+        const std::vector<BuildInfoItem>& items) const {
+        auto stateOf = [&](const char* label) -> int {
+            for (const BuildInfoItem& it : items)
+                if (it.label == label) return int(it.state);
+            return int(BuildInfoState::Info);
+        };
+#ifdef XYO_JIT
+        QString jit = QString::fromLatin1(
+#ifdef XYO_JIT_BACKEND_NAME
+            XYO_JIT_BACKEND_NAME
+#else
+            "jit"
+#endif
+        );
+        if (stateOf("JIT") == int(BuildInfoState::Warn))
+            jit += QStringLiteral(" (無効化中)");
+#else
+        const QString jit = QStringLiteral("なし");
+#endif
+        QStringList gpuParts;
+        int gpuWarn = 0;
+        const struct { const char* label; const char* tag; } rows[] = {
+            {"GPU 並列ループ（GL）", "GL"},
+            {"GPU 並列ループ（Vulkan）", "Vulkan"},
+            {"GPU リアルタイム（ray/path）", "RT"},
+            {"GPU ペン層（OpenGL）", "ペンGL"},
+        };
+        for (const auto& r : rows) {
+            const int st = stateOf(r.label);
+            if (st == int(BuildInfoState::Ok)) gpuParts << QString::fromLatin1(r.tag);
+            else if (st == int(BuildInfoState::Warn)) ++gpuWarn;
+        }
+        if (stateOf("FSR ペン高画質化") == int(BuildInfoState::Ok))
+            gpuParts << QStringLiteral("FSR");
+        QString gpu = gpuParts.isEmpty()
+                          ? (gpuWarn ? QStringLiteral("一部のみ")
+                                     : (gpuProbing_
+                                            ? QStringLiteral("検出中…")
+                                            : QStringLiteral("なし")))
+                          : gpuParts.join(QLatin1Char('+'));
+        return QStringLiteral("JIT ") + jit + QStringLiteral(" · GPU ") + gpu;
     }
     static std::vector<uint8_t> readFileBytes(const std::string& path) {
         std::vector<uint8_t> data;
@@ -1423,6 +1577,12 @@ private:
     size_t actIdx_ = 0;
     bool oneShot_ = false;
     std::string shotPath_;
+    // ビルド情報 / GPU ケイパビリティ
+    GpuRuntimeInfo gpuInfo_;
+    bool gpuProbing_ = false;
+    std::thread probeThread_;
+    QVariantList buildInfoCache_;
+    QString buildInfoSummary_;
 };
 
 } // namespace

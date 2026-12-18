@@ -41,6 +41,7 @@ Item {
         readonly property color folderShine:  "#F4CE7C"
         readonly property color ok:           dark ? "#41B36C" : "#2E9E5B"
         readonly property color danger:       dark ? "#E06969" : "#D64545"
+        readonly property color warn:         dark ? "#E8B857" : "#C98A1B"
     }
 
     readonly property bool listMode: launcher.listView
@@ -1096,6 +1097,14 @@ Item {
                                 font.pixelSize: 11
                                 elide: Text.ElideRight
                             }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: launcher.buildInfoSummary !== ""
+                                text: launcher.buildInfoSummary
+                                color: pal.textMuted
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
                         }
                     }
                 }
@@ -1170,6 +1179,32 @@ Item {
         property bool open: false
         visible: open || backdrop.opacity > 0.01
         anchors.fill: parent
+
+        // ビルド情報 — launcher.buildInfo（QVariantList）を
+        // グループ見出し付きの行データへ展開する。
+        readonly property var infoRows: buildInfoRows()
+        function buildInfoRows() {
+            var rows = []
+            var items = launcher.buildInfo
+            var lastGroup = ""
+            for (var i = 0; i < items.length; ++i) {
+                var it = items[i]
+                if (it.group !== lastGroup) {
+                    rows.push({ isHeader: true, text: it.group })
+                    lastGroup = it.group
+                }
+                rows.push({ isHeader: false, label: it.label,
+                            value: it.value, state: it.state })
+            }
+            return rows
+        }
+        function infoStateColor(s) {
+            if (s === 0) return pal.ok
+            if (s === 1) return pal.warn
+            if (s === 2) return pal.danger
+            return pal.textMuted
+        }
+        onOpenChanged: if (open) launcher.probeCapabilities()
 
         Rectangle {
             id: backdrop
@@ -1323,6 +1358,114 @@ Item {
                           : "設定は自動的に保存されます（危険モードのみ安全のため毎回無効に戻ります）。"
                     color: launcher.optDanger ? pal.danger : pal.textMuted
                     font.pixelSize: 11; wrapMode: Text.Wrap
+                }
+
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: pal.borderLight }
+
+                // ---- ビルド情報 / GPU ケイパビリティ ----
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: "ビルド情報"
+                            color: pal.textSecond; font.pixelSize: 12; font.weight: Font.Medium
+                        }
+                        Text {
+                            visible: launcher.gpuProbeRunning
+                            text: "検出中…"
+                            color: pal.textMuted; font.pixelSize: 10
+                        }
+                        Text {
+                            text: "再検出"
+                            color: pal.accent; font.pixelSize: 11; font.weight: Font.DemiBold
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: launcher.reprobeCapabilities()
+                            }
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: launcher.buildInfoSummary !== ""
+                        text: launcher.buildInfoSummary
+                        color: pal.textMuted; font.pixelSize: 10
+                        elide: Text.ElideRight
+                    }
+                    Flickable {
+                        id: infoFlick
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(infoCol.implicitHeight + 6, 210)
+                        contentWidth: width
+                        contentHeight: infoCol.implicitHeight
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        flickableDirection: Flickable.VerticalFlick
+
+                        Column {
+                            id: infoCol
+                            width: infoFlick.width
+                            spacing: 2
+
+                            Repeater {
+                                model: settingsDialog.infoRows
+                                delegate: Item {
+                                    required property var modelData
+                                    required property int index
+                                    width: infoCol.width
+                                    height: modelData.isHeader ? 20
+                                                                 : itemRow.implicitHeight + 4
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        visible: modelData.isHeader
+                                        text: modelData.text
+                                        color: pal.textMuted
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    RowLayout {
+                                        id: itemRow
+                                        visible: !modelData.isHeader
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        spacing: 6
+
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 5
+                                            width: 7; height: 7; radius: 4
+                                            color: settingsDialog.infoStateColor(modelData.state)
+                                        }
+                                        Text {
+                                            Layout.preferredWidth: 158
+                                            Layout.alignment: Qt.AlignTop
+                                            width: 158
+                                            text: modelData.label
+                                            color: pal.textSecond
+                                            font.pixelSize: 11
+                                            wrapMode: Text.Wrap
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignTop
+                                            text: modelData.value
+                                            color: pal.textPrimary
+                                            font.pixelSize: 11
+                                            wrapMode: Text.Wrap
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -285,10 +285,15 @@ void shutdown() {
 bool initImpl();
 
 bool init() {
-    if (g.inited) return g.ok;
-    g.inited = true;
-    g.ok = initImpl();
-    if (!g.ok) shutdown();
+    // 一度だけ初期化（失敗時も再試行しない）。ランチャーの
+    // ビルド情報プローブがワーカースレッドから呼ぶため call_once で
+    // 競合を防ぐ — g.inited の check-then-set は元々非スレッドセーフ。
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        g.inited = true;
+        g.ok = initImpl();
+        if (!g.ok) shutdown();
+    });
     return g.ok;
 }
 

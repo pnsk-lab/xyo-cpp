@@ -274,6 +274,10 @@ if(XYO_WASM_EXT)
   list(APPEND XYO_CORE_SOURCES ${XYO_WASM3_SOURCES})
 endif()
 add_library(xyo STATIC ${XYO_CORE_SOURCES})
+target_compile_definitions(xyo PUBLIC
+  XYO_APP_VERSION="${PROJECT_VERSION}"
+  XYO_BUILD_TYPE="$<CONFIG>")
+
 if(XYO_WASM_EXT)
   target_compile_definitions(xyo PUBLIC XYO_WASM_EXT=1)
   target_include_directories(xyo PRIVATE third_party/wasm3/source)
@@ -400,7 +404,8 @@ if(APPLE AND XYO_JIT)
   target_link_options(xyo INTERFACE -Wl,-export_dynamic)
 endif()
 if(XYO_JIT)
-  target_compile_definitions(xyo PUBLIC XYO_JIT=1)
+  target_compile_definitions(xyo PUBLIC XYO_JIT=1
+    XYO_JIT_BACKEND_NAME="${XYO_JIT_BACKEND}")
   if(XYO_RT001_ORC_FDE_PLUGIN)
     target_compile_definitions(xyo PRIVATE
       XYO_RT001_ORC_FDE_PLUGIN=1)
@@ -491,7 +496,7 @@ if(XYO_GLSLC AND XYO_VULKAN_INCLUDE AND NOT EMSCRIPTEN)
     VERBATIM)
   target_sources(xyo PRIVATE ${XYO_GPU_SPV_DIR}/gpu_vm_spv.inc
                              ${XYO_GPU_SPV_DIR}/gpu_vm_headless_spv.inc)
-  target_compile_definitions(xyo PRIVATE XYO_GPU_VULKAN=1)
+  target_compile_definitions(xyo PUBLIC XYO_GPU_VULKAN=1)
   target_include_directories(xyo PRIVATE
     ${XYO_GPU_SPV_DIR} ${XYO_VULKAN_INCLUDE})
   target_link_libraries(xyo PRIVATE ${CMAKE_DL_LIBS})
@@ -600,7 +605,7 @@ if(XYO_TRANSLATE_CURL AND NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING)
     pkg_check_modules(XYO_TRANSLATE_LIBCURL QUIET IMPORTED_TARGET libcurl)
     if(XYO_TRANSLATE_LIBCURL_FOUND)
       target_link_libraries(xyo PUBLIC PkgConfig::XYO_TRANSLATE_LIBCURL)
-      target_compile_definitions(xyo PRIVATE XYO_HAVE_TRANSLATE_CURL=1)
+      target_compile_definitions(xyo PUBLIC XYO_HAVE_TRANSLATE_CURL=1)
       message(STATUS "PLaMo Translate: libcurl loopback client enabled")
     endif()
   endif()
@@ -613,7 +618,7 @@ endif()
     pkg_check_modules(FLUIDSYNTH QUIET IMPORTED_TARGET fluidsynth)
     if(FLUIDSYNTH_FOUND)
       target_link_libraries(xyo PUBLIC PkgConfig::FLUIDSYNTH)
-      target_compile_definitions(xyo PRIVATE XYO_HAVE_FLUIDSYNTH=1)
+      target_compile_definitions(xyo PUBLIC XYO_HAVE_FLUIDSYNTH=1)
       message(STATUS "Music: system FluidSynth enabled")
     endif()
   endif()
@@ -726,7 +731,7 @@ if(XYO_BUILD_SHELL)
     message(STATUS "XYO_STATIC: Qt Quick launcher disabled (LGPL requires dynamic linking)")
   endif()
   add_executable(xyo-cli src/shell/main.cpp src/shell/gui_qt.cpp
-                 src/shell/launcher_core.cpp
+                 src/shell/launcher_core.cpp src/shell/build_info.cpp
                  src/shell/launcher.qrc
                  src/shell/wasm_command.cpp)
   target_link_libraries(xyo-cli PRIVATE xyo)
