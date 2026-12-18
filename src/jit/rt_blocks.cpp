@@ -20,6 +20,7 @@
 
 
 #include "../blocks/core.hpp"
+#include "../blocks/music_shared.hpp"
 #include "../blocks/pen_api.hpp"
 #include "../core/cast.hpp"
 #include "../core/v8math.hpp"
@@ -169,6 +170,29 @@ extern "C" {
 
 uint64_t xyo_join(uint64_t a, uint64_t b) {
     XYO_RT_PROF(kStr);
+    // Hot rope cons path: both operands are non-empty strings and the
+    // default storage mode is rope. Avoid the generic host-effect/rt::join
+    // dispatch layers and allocate the immutable cons node directly.
+    if ((a >> 48) == (val::kTagStr >> 48) &&
+        (b >> 48) == (val::kTagStr >> 48) &&
+        stringStorageMode() == StringStorageMode::Rope) {
+        SStr* s1 = reinterpret_cast<SStr*>(a & val::kPtrMask);
+        SStr* s2 = reinterpret_cast<SStr*>(b & val::kPtrMask);
+        if (s1 && s2 && s1->len && s2->len) {
+            const size_t totalLen = size_t(s1->len) + s2->len;
+            if (totalLen >= 16 && totalLen <= UINT32_MAX) {
+                auto* s = static_cast<SStr*>(
+                    Gc::get().alloc(GcType::Str, sizeof(SStr)));
+                s->len = static_cast<uint32_t>(totalLen);
+                s->hash = 0;
+                s->initCaches();
+                s->flags = SStr::kConsFlag;
+                s->left = s1;
+                s->right = s2;
+                return toB(Value::string(s));
+            }
+        }
+    }
     uint64_t result = 0;
     if (!ir::invokeHostEffect(ir::HostEffectOp::Join, a, b, 0, result))
         return val::kUndefined;
@@ -518,7 +542,7 @@ void xyo_mot_pointtowards(JitCtx* c, uint64_t towards) {
 static void glideImpl(JitCtx* c, double secs, double endX, double endY) {
     Target* t = c->target;
     if (secs <= 0) { t->setXY(endX, endY); return; }
-    Timer timer;
+    Timer timer([rt = c->runtime] { return rt->currentMSecs; });
     timer.start();
     const double sx = t->x, sy = t->y;
     const double durMs = secs * 1000.0;
@@ -882,7 +906,7 @@ static bool rtLocaltimePortable(const std::time_t* t, std::tm* out) {
 uint64_t xyo_sns_current(JitCtx* c, uint64_t menu) {
     XYO_RT_PROF(kBlocks);
     std::u16string option = u16lower(toV(menu));
-    std::time_t now = std::time(nullptr);
+    std::time_t now = rt::wallTimeForCurrent(c->runtime->clockOverrideEnabled);
     std::tm tm{};
     (void)rtLocaltimePortable(&now, &tm);
     if (option == u"year") return toB(V(tm.tm_year + 1900.0));
@@ -1211,6 +1235,66 @@ void xyo_snd_changevolume(JitCtx* c, uint64_t vol) {
 uint64_t xyo_snd_getvolume(JitCtx* c) {
     XYO_RT_PROF(kBlocks);
     return toB(V(c->target->volume));
+}
+
+// ============================================================== music ====
+
+int32_t xyo_music_playnote_begin(JitCtx* c, uint64_t note, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayNoteBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(note)),
+                              cast::toNumber(toV(beats))) ? 1 : 0;
+}
+int32_t xyo_music_playdrum_begin(JitCtx* c, uint64_t drum, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayDrumBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(drum)),
+                              cast::toNumber(toV(beats)), false) ? 1 : 0;
+}
+int32_t xyo_music_mididrum_begin(JitCtx* c, uint64_t drum, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicPlayDrumBegin(*c->runtime, *c->target, c->thread,
+                              cast::toNumber(toV(drum)),
+                              cast::toNumber(toV(beats)), true) ? 1 : 0;
+}
+int32_t xyo_music_rest_begin(JitCtx* c, uint64_t beats) {
+    XYO_RT_PROF(kBlocks);
+    return musicRestBegin(*c->runtime, c->thread,
+                          cast::toNumber(toV(beats))) ? 1 : 0;
+}
+
+void xyo_music_playnote(JitCtx* c, uint64_t note, uint64_t beats) {
+    if (xyo_music_playnote_begin(c, note, beats)) xyo_yield(c);
+}
+void xyo_music_playdrum(JitCtx* c, uint64_t drum, uint64_t beats) {
+    if (xyo_music_playdrum_begin(c, drum, beats)) xyo_yield(c);
+}
+void xyo_music_mididrum(JitCtx* c, uint64_t drum, uint64_t beats) {
+    if (xyo_music_mididrum_begin(c, drum, beats)) xyo_yield(c);
+}
+void xyo_music_rest(JitCtx* c, uint64_t beats) {
+    if (xyo_music_rest_begin(c, beats)) xyo_yield(c);
+}
+
+void xyo_music_setinstrument(JitCtx* c, uint64_t instrument) {
+    XYO_RT_PROF(kBlocks);
+    musicSetInstrument(*c->target, cast::toNumber(toV(instrument)));
+}
+void xyo_music_midiinstrument(JitCtx* c, uint64_t instrument) {
+    XYO_RT_PROF(kBlocks);
+    musicMidiSetInstrument(*c->target, cast::toNumber(toV(instrument)));
+}
+void xyo_music_settempo(JitCtx* c, uint64_t tempo) {
+    XYO_RT_PROF(kBlocks);
+    musicSetTempo(*c->runtime, cast::toNumber(toV(tempo)));
+}
+void xyo_music_changetempo(JitCtx* c, uint64_t tempo) {
+    XYO_RT_PROF(kBlocks);
+    musicChangeTempo(*c->runtime, cast::toNumber(toV(tempo)));
+}
+uint64_t xyo_music_gettempo(JitCtx* c) {
+    XYO_RT_PROF(kBlocks);
+    return toB(V(musicGetTempo(*c->runtime)));
 }
 
 } // extern "C"

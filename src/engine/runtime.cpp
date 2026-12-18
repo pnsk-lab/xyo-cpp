@@ -2042,6 +2042,10 @@ int Runtime::runUntilDone(int maxSteps) {
 }
 
 void Runtime::updateCurrentMSecs() {
+    if (clockOverrideEnabled) {
+        currentMSecs = clockOverrideMSecs;
+        return;
+    }
     // Scratch's Date.now uses the real clock with integer-millisecond
     // precision. An interactive SDL runtime must not advance it by one
     // synthetic millisecond per fast frame: audio progresses in real time
@@ -2535,6 +2539,7 @@ void markThread(Gc& g, Thread& t) {
         }
     }
     for (auto& f : t.stackFrames) markFrame(g, *f);
+    for (auto& f : t.coroParkedFrames) markFrame(g, *f);
     // trash は execute 中の参照生存期間のために残っている — 中身も生かす
     for (auto& f : t.trashFrames) markFrame(g, *f);
     if (t.hasCompatStackFrame) {

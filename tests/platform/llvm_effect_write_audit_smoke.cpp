@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "../../src/ir/llvm_effect_write_audit.hpp"
+#include "../../src/jit/llvm_compat.hpp"
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Verifier.h>
@@ -207,7 +208,7 @@ int main() {
     auto* mathInput = &*mathArgs;
     b.SetInsertPoint(BasicBlock::Create(c, "entry", mathCaller));
     call(source, mathContext);
-    auto* sqrtIntrinsic = Intrinsic::getOrInsertDeclaration(
+    auto* sqrtIntrinsic = xyo::llvmc::intrinsicDeclaration(
         &m, Intrinsic::sqrt, {b.getDoubleTy()});
     auto* mathOutput = b.CreateCall(sqrtIntrinsic, {mathInput});
     auto* mathCheckpoint = call(checkpoint, mathContext);

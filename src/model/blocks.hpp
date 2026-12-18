@@ -336,6 +336,12 @@ struct BlockCached {
     // Reset with BlockCached on source edits; avoid a map lookup for every
     // repeated invocation of a structurally unsupported Scratch loop.
     mutable std::atomic<bool> nestedWasmRejected{false};
+    // Type-erased gpu::ParallelLoop cache for the interpreter's WebGPU
+    // delegation. The cached Block is invalidated with source edits, which
+    // provides the required structural revision semantics without a global
+    // Blocks* keyed leak.
+    mutable bool gpuParallelChecked = false;
+    mutable std::shared_ptr<void> gpuParallelLoop;
     // True only for a side-effect-free wait-until CONDITION. False for
     // timers, sensors, random, procedure calls and unknown extension blocks.
     bool eventWaitPure = false;

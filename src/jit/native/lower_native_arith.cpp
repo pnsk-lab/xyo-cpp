@@ -164,10 +164,38 @@ bool Lowerer::emitArithOp(mlir::Op& op) {
             boxResultToRax(op.result(0));
             e().jmp(done);
             e().bind(helperBB);
-            e().movRR(Reg::rdi, Reg::r8);
-            e().movRR(Reg::rsi, Reg::r9);
-            callSym(sym);
-            normalizeSlowRax(op.result(0));
+            {
+                // Convert boxed operands inline (cached numeric strings hit
+                // their numCache), then use the integer mod fast path before
+                // falling back to fmod-based xyo_mod with converted bits.
+                const int32_t tmpSlot = allocSlot();
+                ldI(op.operands[0], Reg::rax);
+                {
+                    Emitter::Label cvDone = e().newLabel();
+                    emitToNumFromBits(cvDone);
+                    e().bind(cvDone);
+                }
+                healXmm(Xmm::xmm0);
+                e().movsdStore(Reg::rbp, tmpSlot, Xmm::xmm0);
+                ldI(op.operands[1], Reg::rax);
+                {
+                    Emitter::Label cvDone = e().newLabel();
+                    emitToNumFromBits(cvDone);
+                    e().bind(cvDone);
+                }
+                healXmm(Xmm::xmm0);
+                e().movsdRR(Xmm::xmm1, Xmm::xmm0);
+                e().movsdLoad(Xmm::xmm0, Reg::rbp, tmpSlot);
+                Emitter::Label fmodSlow = e().newLabel();
+                emitModIntRuntime(fmodSlow);
+                boxResultToRax(op.result(0));
+                e().jmp(done);
+                e().bind(fmodSlow);
+                e().movqFromXmm(Reg::rdi, Xmm::xmm0);
+                e().movqFromXmm(Reg::rsi, Xmm::xmm1);
+                callSym((void*)&xyo_mod);
+                normalizeSlowRax(op.result(0));
+            }
             e().bind(done);
             storeResult(op.result(0));
             if (fused) e().bind(fusedDone);

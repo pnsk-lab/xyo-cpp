@@ -9,6 +9,8 @@
 #include "../core/sstr.hpp"
 #include "../core/value.hpp"
 
+#include <ctime>
+
 namespace xyo::rt {
 
 // --- 比較（jsexecute の fast/slow 2 段構成）---
@@ -52,5 +54,6 @@ Rgb colorToList(Value v);
 
 // --- その他 jsexecute 補助 ---
 double daysSince2000();
+std::time_t wallTimeForCurrent(bool deterministic);
 
 } // namespace xyo::rt

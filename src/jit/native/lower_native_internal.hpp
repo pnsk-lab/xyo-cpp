@@ -2677,6 +2677,11 @@ struct Lowerer {
                               Emitter::Label target);
     void emitIf(mlir::Op& op);
     void emitAllAtOnce(mlir::Op& op);
+    /// If both boxed values are plain numbers or cached numeric strings
+    /// (numState 1/4), load their numbers into xmm0/xmm1 and jump done;
+    /// otherwise jump slow. Used for comparison fast paths.
+    void emitNumericComparablePair(const mlir::Value& a, const mlir::Value& b,
+                                   Emitter::Label slow, Emitter::Label done);
     void emitWhile(mlir::Op& op);
     void emitRepeat(mlir::Op& op);
     void emitChunkedRepeat(mlir::Op& op);

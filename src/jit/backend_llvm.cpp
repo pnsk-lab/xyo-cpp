@@ -231,6 +231,7 @@ void xyo_empty_repeat_warp(JitCtx*, double);
 uint64_t xyo_gc_epoch();
 double xyo_to_num(uint64_t);
 double xyo_to_num_uncached(SStr*);
+int32_t xyo_int_exact_ok(uint64_t, int32_t);
 int32_t xyo_truthy(uint64_t);
 uint64_t xyo_num(double);
 uint64_t xyo_undefined();
@@ -252,6 +253,8 @@ int32_t xyo_not(uint64_t);
 int32_t xyo_and(uint64_t, uint64_t);
 int32_t xyo_or(uint64_t, uint64_t);
 uint64_t xyo_random(JitCtx*, uint64_t, uint64_t);
+uint64_t xyo_arg_missing_string(JitCtx*, const char16_t*, uint32_t);
+uint64_t xyo_arg_missing_boolean(JitCtx*, const char16_t*, uint32_t);
 double xyo_mathop(JitCtx*, int32_t, double);
 double xyo_math_abs(JitCtx*, double);
 double xyo_math_floor(JitCtx*, double);
@@ -466,6 +469,19 @@ void xyo_ctl_deleteclone(JitCtx*);
 int32_t xyo_ctl_deleteclone_begin(JitCtx*);
 void xyo_snd_play(JitCtx*, uint64_t);
 void xyo_snd_playwait(JitCtx*, uint64_t);
+int32_t xyo_music_playnote_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_playdrum_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_mididrum_begin(JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_rest_begin(JitCtx*, uint64_t);
+void xyo_music_playnote(JitCtx*, uint64_t, uint64_t);
+void xyo_music_playdrum(JitCtx*, uint64_t, uint64_t);
+void xyo_music_mididrum(JitCtx*, uint64_t, uint64_t);
+void xyo_music_rest(JitCtx*, uint64_t);
+void xyo_music_setinstrument(JitCtx*, uint64_t);
+void xyo_music_midiinstrument(JitCtx*, uint64_t);
+void xyo_music_settempo(JitCtx*, uint64_t);
+void xyo_music_changetempo(JitCtx*, uint64_t);
+uint64_t xyo_music_gettempo(JitCtx*);
 void xyo_snd_stopall(JitCtx*);
 void xyo_snd_seteffect(JitCtx*, uint64_t, uint64_t);
 int32_t xyo_snd_seteffect_begin(JitCtx*, uint64_t, uint64_t);
@@ -703,12 +719,6 @@ extern "C" void xyo_ir001_effect_checkpoint(
         int(checkpoint.foreignVmWrite),
         int(checkpoint.interpreterVmWrite));
 }
-
-namespace {
-
-
-} // namespace
-
 
 // xyoRtSymbolLookup と kRtSymbols 表は src/jit/rt_symbols.cpp へ移動
 // （LLVM 非依存ビルドと共有するため）。

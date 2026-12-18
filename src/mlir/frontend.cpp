@@ -7,7 +7,7 @@
 // 返し、既存 codegen がそのまま走る（フォールバックは常に安全側）。
 #include "frontend.hpp"
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <atomic>
 #include <cstdarg>
@@ -81,7 +81,8 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
                    const std::string& entryName, CompiledScript& out,
                    JitPinned& pinned,
                    std::vector<std::string>& pendingFnNames,
-                   std::map<std::string, std::string>& procNameMap) {
+                   std::map<std::string, std::string>& procNameMap,
+                   AotEmit* aot) {
     if (!isEnabled()) return false;
     if (!blocks || !target) return false;
     // ブロック数カウント実行（xyo test の assert 等）は既存 codegen が
@@ -113,6 +114,7 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
     // 同一スクリプト関数の多重実行が無い。入口ガード版の解析が同一関数
     // 内の外書きを許す条件に使う（broadcast/clone 等は多重起動し得る）。
     m.singleSpawn = top && top->opcode == "event_whenflagclicked";
+    m.scriptRootId = topBlockId;
     computeIntEligibility(runtime, target, blocks, m);
     const StringPinner pin = [&](const xyo::Value& lit) -> uint64_t {
         // 既存の SStr を pin してポインタ同一性を保つ。非文字列 Value が
@@ -197,7 +199,7 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
     }
 
     const LoweredFunction lowered =
-        lowerToLLVM(m, mod, lc, entryName, coroCandidate);
+        lowerToLLVM(m, mod, lc, entryName, coroCandidate, aot);
     if (!lowered.ok || !lowered.fn || !lowered.error.empty()) {
         g_fallback.fetch_add(1, std::memory_order_relaxed);
         trace("fallback %s: lowering failed (%s)", topBlockId.c_str(),
@@ -333,4 +335,4 @@ bool tryEmitScript(llvm::Module& mod, llvm::LLVMContext& lc,
 
 } // namespace xyo::mlir
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

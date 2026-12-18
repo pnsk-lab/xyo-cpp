@@ -46,6 +46,47 @@ int32_t intExactOk(uint64_t bits, int32_t nonNeg) {
 
 namespace xyo::native {
 
+void Lowerer::emitNumericComparablePair(const mlir::Value& a,
+                                                const mlir::Value& b,
+                                                Emitter::Label slow,
+                                                Emitter::Label done) {
+    auto emitSide = [&](const mlir::Value& v, Xmm dst,
+                        Emitter::Label next) {
+        Emitter::Label strCheck = e().newLabel();
+        Emitter::Label hit = e().newLabel();
+        ldI(v, Reg::r8);
+        e().movImm64(Reg::rcx, static_cast<int64_t>(kNumBitsLimit));
+        e().cmpRR(Reg::r8, Reg::rcx);
+        e().jcc(Cond::ge, strCheck); // signed: negative doubles are numeric
+        e().movqToXmm(dst, Reg::r8);
+        e().jmp(next);
+        e().bind(strCheck);
+        e().movRR(Reg::rax, Reg::r8);
+        e().shrImm(Reg::rax, 48);
+        e().cmpImm(Reg::rax, static_cast<int32_t>(val::kTagStr >> 48));
+        e().jcc(Cond::ne, slow);
+        e().movRR(Reg::rax, Reg::r8);
+        e().shlImm(Reg::rax, 16);
+        e().shrImm(Reg::rax, 16);
+        e().testRR(Reg::rax, Reg::rax);
+        e().jcc(Cond::e, slow);
+        e().movMR32(Reg::rdx, Reg::rax,
+                    static_cast<int32_t>(offsetof(SStr, numState)));
+        e().cmpImm(Reg::rdx, 1);
+        e().jcc(Cond::e, hit);
+        e().cmpImm(Reg::rdx, 4);
+        e().jcc(Cond::ne, slow);
+        e().bind(hit);
+        e().movsdLoad(dst, Reg::rax,
+                      static_cast<int32_t>(offsetof(SStr, numCache)));
+        e().jmp(next);
+    };
+    Emitter::Label second = e().newLabel();
+    emitSide(a, Xmm::xmm0, second);
+    e().bind(second);
+    emitSide(b, Xmm::xmm1, done);
+}
+
 bool Lowerer::emitCmpOp(mlir::Op& op) {
     const std::string& n = op.name;
     if (n == "xyo.lt" || n == "xyo.gt" || n == "xyo.eq") {
@@ -54,26 +95,32 @@ bool Lowerer::emitCmpOp(mlir::Op& op) {
                                   : (void*)&xyo_eq;
         Emitter::Label slow = e().newLabel();
         Emitter::Label done = e().newLabel();
+        Emitter::Label checkNum = e().newLabel();
+        Emitter::Label numericDone = e().newLabel();
         ldBitsConstNumeric(op.operands[0], Reg::r8);
         ldBitsConstNumeric(op.operands[1], Reg::r9);
         e().movImm64(Reg::rcx, kNumBitsLimit);
         e().cmpRR(Reg::r8, Reg::rcx);
-        e().jcc(Cond::ae, slow);
+        e().jcc(Cond::ae, checkNum);
         e().cmpRR(Reg::r9, Reg::rcx);
-        e().jcc(Cond::ae, slow);
+        e().jcc(Cond::ae, checkNum);
         // fast: ucomisd。素の double は生 NaN になり得ないので
         // unordered は起きず、フラグは ordered のみ。
         e().movqToXmm(Xmm::xmm0, Reg::r8);
         e().movqToXmm(Xmm::xmm1, Reg::r9);
+        e().bind(numericDone);
         e().ucomisd(Xmm::xmm0, Xmm::xmm1);
         if (n == "xyo.lt") e().setcc(Cond::b, Reg::rax);
         else if (n == "xyo.gt") e().setcc(Cond::a, Reg::rax);
         else e().setcc(Cond::e, Reg::rax);
         e().movzx8to64(Reg::rax, Reg::rax);
         e().jmp(done);
+        e().bind(checkNum);
+        emitNumericComparablePair(op.operands[0], op.operands[1], slow,
+                                  numericDone);
         e().bind(slow);
-        e().movRR(Reg::rdi, Reg::r8);
-        e().movRR(Reg::rsi, Reg::r9);
+        ldI(op.operands[0], Reg::rdi);
+        ldI(op.operands[1], Reg::rsi);
         callSym(sym);
         e().movsxd(Reg::rax, Reg::rax);
         e().testRR(Reg::rax, Reg::rax);
@@ -254,6 +301,8 @@ bool Lowerer::emitCmpOp(mlir::Op& op) {
         const bool g0 = boxedNumericBitsGuaranteed(op.operands[0]);
         const bool g1 = boxedNumericBitsGuaranteed(op.operands[1]);
         const bool fused = fusedShadowCmp.count(&op) != 0;
+        Emitter::Label checkNum = e().newLabel();
+        Emitter::Label numericDone = e().newLabel();
         if (fused) {
             // 影 to_num は比較専用なので elide 済み。plain bits を直接
             // bitcast して比較する（素の double は非 NaN 前提）。
@@ -263,11 +312,11 @@ bool Lowerer::emitCmpOp(mlir::Op& op) {
                 e().movImm64(Reg::rcx, kNumBitsLimit);
                 if (!g0) {
                     e().cmpRR(Reg::r8, Reg::rcx);
-                    e().jcc(Cond::ge, slow);
+                    e().jcc(Cond::ge, checkNum);
                 }
                 if (!g1) {
                     e().cmpRR(Reg::r9, Reg::rcx);
-                    e().jcc(Cond::ge, slow);
+                    e().jcc(Cond::ge, checkNum);
                 }
             }
             e().movqToXmm(Xmm::xmm0, Reg::r8);
@@ -278,18 +327,19 @@ bool Lowerer::emitCmpOp(mlir::Op& op) {
                 if (!g0) {
                     ldBitsConstNumeric(op.operands[0], Reg::rax);
                     e().cmpRR(Reg::rax, Reg::rcx);
-                    e().jcc(Cond::ge, slow);
+                    e().jcc(Cond::ge, checkNum);
                 }
                 if (!g1) {
                     ldBitsConstNumeric(op.operands[1], Reg::rax);
                     e().cmpRR(Reg::rax, Reg::rcx);
-                    e().jcc(Cond::ge, slow);
+                    e().jcc(Cond::ge, checkNum);
                 }
             }
             // fast: 影 f64 を直接比較。入力は toNumber 意味で非 NaN。
             loadF64Healed(op.operands[2], Xmm::xmm0);
             loadF64Healed(op.operands[3], Xmm::xmm1);
         }
+        e().bind(numericDone);
         e().ucomisd(Xmm::xmm0, Xmm::xmm1);
         {
             Cond cc;
@@ -305,6 +355,11 @@ bool Lowerer::emitCmpOp(mlir::Op& op) {
         }
         e().movzx8to64(Reg::rax, Reg::rax);
         e().jmp(done);
+        // numeric strings / mixed plain numbers: use the cached numeric
+        // value; non-numeric strings still fall through to the helper.
+        e().bind(checkNum);
+        emitNumericComparablePair(op.operands[0], op.operands[1], slow,
+                                  numericDone);
         // slow: bits どうしを helper へ（Scratch 比較の全意味論）。
         e().bind(slow);
         void* sym = pred == 0 ? (void*)&xyo_lt

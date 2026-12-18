@@ -225,6 +225,14 @@ public:
     /// clean fixpoint で残った変数 id 集合も保持する（数え方と解析の
     /// 証明を一致させるために promoter が参照する）。
     std::unordered_map<std::string, int> intNonLiteralWrites;
+    /// 変数 id → 非整数になり得る書き込みを含むスクリプトルート
+    /// （topLevel ブロック id）の集合（frontend が設定）。box-repeat は
+    /// ループを含むスクリプト以外からの書き込みを持つ変数を整数化しない
+    /// （yield 中に他スレッドが小数や文字列を書き込めるため）。
+    std::unordered_map<std::string, std::unordered_set<std::string>>
+        intNonLiteralWriteRoots;
+    /// このモジュールがコンパイルするスクリプトのルートブロック id。
+    std::string scriptRootId;
     std::unordered_set<std::string> intCleanVars;
     /// 要素が全て整数と証明できたリスト id → 値の区間（frontend が設定）。
     /// 要素読み（xyo.list.item）の整数証明に使う。範囲外読みは ""→0

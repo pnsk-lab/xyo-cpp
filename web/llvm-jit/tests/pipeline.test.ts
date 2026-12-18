@@ -18,6 +18,11 @@ class FakeClient implements PipelineToolClient {
   stop() { this.stopped = true; }
 }
 const opts = { ir: '; 日本語', exports: ['add', 'main'] };
+function linkerArgs(request: RunRequest): string[] {
+  const rsp = request.inputs.find(file => file.path === 'link.rsp');
+  if (!rsp) throw Error('missing linker response file');
+  return new TextDecoder().decode(rsp.data).split('\n');
+}
 describe('fake IR-to-module pipeline (not real LLVM)', () => {
   test('transfers UTF-8 and object, supplies exports and preserves both diagnostics', async () => {
     const fake = new FakeClient();
@@ -27,17 +32,18 @@ describe('fake IR-to-module pipeline (not real LLVM)', () => {
     expect(fake.calls[0]!.args).toContain('-filetype=obj');
     expect(fake.calls[1]!.inputs[0]!.data).toEqual(new Uint8Array([1, 2]));
     expect(fake.calls[1]!.args.slice(0, 2)).toEqual(['-flavor', 'wasm']);
-    expect(fake.calls[1]!.args).toContain('--export=add');
-    expect(fake.calls[1]!.args).toContain('--export=main');
+    expect(fake.calls[1]!.args).toContain('@link.rsp');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--export=add');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--export=main');
     expect(output.diagnostics.llc?.stderr).toBe('output.o stderr');
     expect(output.diagnostics.linker?.stdout).toBe('output.wasm stdout');
   });
   test('standalone browser modules export memory and reserve stack', async () => {
     const fake = new FakeClient();
     await new LLVMPipeline(fake).compile({ ir: '', exports: ['xyo_script'], exportMemory: true });
-    expect(fake.calls[1]!.args).toContain('--export-memory');
-    expect(fake.calls[1]!.args).toContain('--stack-first');
-    expect(fake.calls[1]!.args).toContain('--initial-memory=131072');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--export-memory');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--stack-first');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--initial-memory=131072');
   });
   test('side modules use PIC/shared flags', async () => {
     const fake = new FakeClient();
@@ -45,8 +51,8 @@ describe('fake IR-to-module pipeline (not real LLVM)', () => {
     await expect(new LLVMPipeline(fake).compile({ ir: '', exports: [], sideModule: true })).resolves.toHaveProperty('binary');
     expect(fake.calls[0]!.args).toContain('-relocation-model=pic');
     expect(fake.calls[0]!.args).toContain('-mtriple=wasm32-unknown-emscripten');
-    expect(fake.calls[1]!.args).toContain('--shared');
-    expect(fake.calls[1]!.args).toContain('--allow-undefined');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--shared');
+    expect(linkerArgs(fake.calls[1]!)).toContain('--allow-undefined');
   });
   test('rejects sparse exports and a non-true side-module flag before invoking tools', async () => {
     const fake = new FakeClient();

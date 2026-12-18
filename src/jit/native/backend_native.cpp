@@ -129,9 +129,6 @@ public:
                 std::fprintf(stderr, "[native] verify2-fail %s: %s\n",
                              topId.c_str(),
                              errors.empty() ? "?" : errors.front().message.c_str());
-            if (const char* dbg = std::getenv("XYO_NATIVE_DUMP_FAIL");
-                dbg && dbg[0] == '1')
-                std::fprintf(stderr, "%s\n", m.print().c_str());
             return {};
         }
         if (const char* dump = std::getenv("XYO_NATIVE_DUMP");

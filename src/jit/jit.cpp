@@ -1350,8 +1350,12 @@ const CompiledScript* JitEngine::compile(Thread& thread, Runtime& runtime,
     // benchmark/test runs without a renderer. OSR remains separately opt-in.
     const char* asyncSetting = std::getenv("XYO_JIT_ASYNC");
     const bool asyncForced = asyncSetting && asyncSetting[0] == '1';
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    const bool wantAsync = false;
+#else
     const bool wantAsync = asyncSetting
         ? asyncSetting[0] == '1' : runtime.renderer != nullptr;
+#endif
     // control_forever / control_while / control_repeat_until をトップレベル
     // に含むスクリプトは 1 スレッドを長時間〜終了まで占有する。async で
     // コンパイルしても、実行中のインタプリタスレッドは公開済みコードを

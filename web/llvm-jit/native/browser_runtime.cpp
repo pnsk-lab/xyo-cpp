@@ -1,6 +1,9 @@
 // Browser runtime bridge for the current xyo-cpp tree.
 // Adapted to the xyo-editor unified host contract (MIT).
 #include "engine/runtime.hpp"
+#include "engine/sequencer.hpp"
+#include "engine/thread.hpp"
+#include "core/rng.hpp"
 #include "jit/jit.hpp"
 #include "load/sb3.hpp"
 #include "model/target.hpp"
@@ -9,6 +12,10 @@
 #include "model/variable.hpp"
 #include "browser_scene.hpp"
 #include "browser_audio.hpp"
+#ifdef XYO_HAVE_SDL2
+#include "render/sdl_renderer.hpp"
+#include <SDL.h>
+#endif
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -16,17 +23,29 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
+#include <emscripten.h>
 
 extern "C" void xyo_llvm_release(uint32_t handle);
+extern "C" void xyo_webgpu_warmup();
 
 namespace {
 struct Instance {
     std::unique_ptr<xyo::Runtime> runtime = std::make_unique<xyo::Runtime>();
     std::unique_ptr<xyo::browser::SceneRenderer> scene;
+#ifdef XYO_HAVE_SDL2
+    std::unique_ptr<xyo::SdlRenderer> exactScene;
+#endif
     std::unique_ptr<xyo::browser::AudioBank> audio;
+    bool exactRenderer = false;
     bool loaded = false;
     std::string error;
     std::string snapshot;
+    std::vector<uint8_t> framePixels;
+    int frameWidth = 0;
+    int frameHeight = 0;
+    uint32_t frameSerial = 0;
+    bool frameCaptureEnabled = false;
 };
 std::map<uint32_t, std::unique_ptr<Instance>> instances;
 uint32_t nextHandle = 1;
@@ -54,6 +73,14 @@ std::string quote(std::string_view str) {
     return out + "\"";
 }
 } // namespace
+
+#ifdef XYO_HAVE_SDL2
+EM_JS(int, xyo_browser_has_sdl_canvas, (), {
+    const doc = globalThis.document;
+    return doc && typeof doc.querySelector === 'function' &&
+        doc.querySelector('#canvas') ? 1 : 0;
+});
+#endif
 
 extern "C" {
 
@@ -88,6 +115,14 @@ const char* xyo_browser_abi_descriptor() {
         add("ctx_thread", offsetof(xyo::JitCtx, thread));
         add("ctx_target", offsetof(xyo::JitCtx, target));
         add("ctx_runtime", offsetof(xyo::JitCtx, runtime));
+        add("ctx_coro_handle", offsetof(xyo::JitCtx, coroHandle));
+        add("ctx_coro_frame", offsetof(xyo::JitCtx, coroFrame));
+        add("ctx_coro_frame_size", offsetof(xyo::JitCtx, coroFrameSize));
+        add("ctx_wait_start", offsetof(xyo::JitCtx, waitStartMs));
+        add("ctx_wait_duration", offsetof(xyo::JitCtx, waitDurationMs));
+        add("ctx_wait_immediate", offsetof(xyo::JitCtx, waitImmediate));
+        add("ctx_glide_start", offsetof(xyo::JitCtx, glideStartMs));
+        add("ctx_glide_active", offsetof(xyo::JitCtx, glideActive));
         add("ctx_var_slots", offsetof(xyo::JitCtx, varSlotData));
         add("variable_size", sizeof(xyo::Variable));
         add("variable_align", alignof(xyo::Variable));
@@ -122,8 +157,11 @@ const char* xyo_browser_abi_descriptor() {
 uint32_t xyo_browser_create() {
     Enter lock;
     if (!lock.acquired || !nextHandle) return 0;
-    // This module has no native fibers or ORC; never start the warp clock thread.
-    xyo::setJitMode(xyo::JitMode::Off);
+    // Native ORC/fibers are unavailable in browser wasm, but the WASM HotSpot
+    // backend is explicitly designed for this host. Keep it enabled; LLVM
+    // side-module execution is layered separately by llvm_host_abi.cpp.
+    xyo::setJitMode(xyo::JitMode::HotSpot);
+    xyo_webgpu_warmup();
     uint32_t handle = nextHandle++;
     instances[handle] = std::make_unique<Instance>();
     return handle;
@@ -145,14 +183,52 @@ int xyo_browser_load_sb3(uint32_t handle, const uint8_t* data, size_t length) {
     auto fresh = std::make_unique<xyo::Runtime>();
     auto result = xyo::loadSb3File(*fresh, data, length);
     if (!result.ok) { instance->error = result.error; return 0; }
+    // The new SDL renderer must not coexist with the previous one on the
+    // same canvas. Project parsing has already succeeded, so release the old
+    // runtime-owned renderers before initializing the replacement renderer.
+    instance->audio.reset();
+    instance->scene.reset();
+#ifdef XYO_HAVE_SDL2
+    instance->exactScene.reset();
+#endif
+    instance->runtime.reset();
     auto scene = std::make_unique<xyo::browser::SceneRenderer>(*fresh);
     auto audio = std::make_unique<xyo::browser::AudioBank>(*fresh);
     fresh->renderer = scene.get();
-    scene->sync();
-    instance->audio.reset();
-    instance->scene.reset();
+    bool exact = false;
+#ifdef XYO_HAVE_SDL2
+    // In the browser player the host transfers the visible stage canvas to
+    // this worker and installs Emscripten's small document/canvas shim before
+    // loading the module. When that canvas is present, use xyo's real SDL
+    // renderer rather than approximating Scratch rendering in JavaScript.
+    // Node/headless tests have no canvas and intentionally keep the minimal
+    // SceneRenderer fallback.
+    std::unique_ptr<xyo::SdlRenderer> exactScene;
+    if (xyo_browser_has_sdl_canvas()) {
+        exactScene = std::make_unique<xyo::SdlRenderer>();
+        if (exactScene->init(*fresh, 1)) {
+            fresh->renderer = exactScene.get();
+            exact = true;
+            auto* renderer = exactScene.get();
+            exactScene->setFrameCapture([instance, renderer] {
+                if (!instance->frameCaptureEnabled) return;
+                if (renderer->captureRGBA(instance->framePixels,
+                                          instance->frameWidth,
+                                          instance->frameHeight))
+                    ++instance->frameSerial;
+            });
+        } else {
+            exactScene.reset();
+        }
+    }
+#endif
+    if (!exact) scene->sync();
     instance->runtime = std::move(fresh);
     instance->scene = std::move(scene);
+#ifdef XYO_HAVE_SDL2
+    instance->exactScene = std::move(exactScene);
+#endif
+    instance->exactRenderer = exact;
     instance->audio = std::move(audio);
     instance->loaded = true;
     instance->error.clear();
@@ -165,29 +241,115 @@ int xyo_browser_green_flag(uint32_t handle) {
     instance->runtime->greenFlag();
     return 1;
 }
+int xyo_browser_clock(uint32_t handle, double ms) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance || !instance->loaded) return 0;
+    instance->runtime->setClockOverride(ms);
+    return 1;
+}
+int xyo_browser_work_passes(uint32_t handle, uint32_t passes) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance || !instance->runtime || !instance->runtime->sequencer)
+        return 0;
+    instance->runtime->sequencer->deterministicWorkPassLimit = passes;
+    if (passes) instance->runtime->sequencer->deterministicWorkNowMs = 0.0;
+    return 1;
+}
+int xyo_browser_seed(uint32_t handle, double seed) {
+    Enter lock;
+    auto* instance = find(handle);
+    if (!lock.acquired || !instance) return 0;
+    xyo::Rng::global().seed(static_cast<uint64_t>(seed));
+    return 1;
+}
 int xyo_browser_step(uint32_t handle) {
     Enter lock;
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded) return 0;
-    instance->scene->sync();
+    if (!instance->exactRenderer) instance->scene->sync();
+#ifdef XYO_HAVE_SDL2
+    // Native xyo play processes renderer/input events once per frame. Browser
+    // input APIs queue equivalent SDL events; consume them at the same point
+    // so draggable sprites, monitor sliders, chrome hit-testing and click
+    // timing keep the exact renderer path instead of being approximated here.
+    if (instance->exactRenderer && instance->exactScene)
+        instance->exactScene->pollEvents();
+#endif
     instance->runtime->step();
-    instance->scene->sync();
+    if (!instance->exactRenderer) instance->scene->sync();
+#ifdef XYO_HAVE_SDL2
+    if (instance->exactRenderer && instance->exactScene)
+        instance->exactScene->draw();
+#endif
     return 1;
+}
+int xyo_browser_frame_capture(uint32_t handle, int enabled) {
+    auto* instance = find(handle);
+    if (!instance) return 0;
+    instance->frameCaptureEnabled = enabled != 0;
+    if (!instance->frameCaptureEnabled) {
+        instance->framePixels.clear();
+        instance->frameWidth = 0;
+        instance->frameHeight = 0;
+        instance->frameSerial = 0;
+    }
+    return 1;
+}
+
+const uint8_t* xyo_browser_frame_pixels(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && !instance->framePixels.empty()
+        ? instance->framePixels.data() : nullptr;
+}
+int xyo_browser_frame_width(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? instance->frameWidth : 0;
+}
+int xyo_browser_frame_height(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? instance->frameHeight : 0;
+}
+int xyo_browser_frame_serial(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance ? static_cast<int>(instance->frameSerial) : 0;
+}
+
+int xyo_browser_exact_renderer(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && instance->exactRenderer ? 1 : 0;
+}
+int xyo_browser_stage_width(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && instance->loaded ? instance->runtime->stageWidth : 0;
+}
+int xyo_browser_stage_height(uint32_t handle) {
+    auto* instance = find(handle);
+    return instance && instance->loaded ? instance->runtime->stageHeight : 0;
 }
 int xyo_browser_stop(uint32_t handle) {
     Enter lock;
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded) return 0;
     instance->runtime->stopAll();
+#ifdef XYO_HAVE_SDL2
+    // The browser only draws inside explicit step calls. A clone removed by
+    // stopAll must disappear in the same stop response even though no next
+    // animation-frame step will run.
+    if (instance->exactRenderer && instance->exactScene)
+        instance->exactScene->draw();
+#endif
     return 1;
 }
-int xyo_browser_key(uint32_t handle, const char* key, int down) {
+int xyo_browser_key(uint32_t handle, const char* key, int down, int keyCode) {
     Enter lock;
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded || !key) return 0;
     const size_t length = ::strnlen(key, 128);
     if (length == 128) return 0;
-    instance->runtime->ioDevices.keyboard.postData(xyo::utf8ToU16(std::string_view(key, length)), down != 0);
+    instance->runtime->ioDevices.keyboard.postData(
+        xyo::utf8ToU16(std::string_view(key, length)), down != 0, keyCode);
     return 1;
 }
 int xyo_browser_mouse(uint32_t handle, double x, double y, int down, int button, int hasDown) {
@@ -195,7 +357,36 @@ int xyo_browser_mouse(uint32_t handle, double x, double y, int down, int button,
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded ||
         !std::isfinite(x) || !std::isfinite(y)) return 0;
-    instance->scene->sync();
+    if (!instance->exactRenderer) instance->scene->sync();
+#ifdef XYO_HAVE_SDL2
+    if (instance->exactRenderer) {
+        auto sdlButton = [](int browserButton) {
+            if (browserButton == 0) return int(SDL_BUTTON_LEFT);
+            if (browserButton == 1) return int(SDL_BUTTON_MIDDLE);
+            if (browserButton == 2) return int(SDL_BUTTON_RIGHT);
+            return std::clamp(browserButton + 1, 1, 255);
+        };
+        SDL_Event event{};
+        if (hasDown) {
+            event.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            event.button.button = Uint8(sdlButton(button));
+            event.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+            event.button.clicks = 1;
+            event.button.x = Sint32(x);
+            event.button.y = Sint32(y);
+        } else {
+            event.type = SDL_MOUSEMOTION;
+            event.motion.state = down ? SDL_BUTTON_LMASK : 0;
+            event.motion.x = Sint32(x);
+            event.motion.y = Sint32(y);
+        }
+        // Browser input already arrives on the same serialized worker queue
+        // as frame steps. Emscripten's SDL event queue is not reliable for
+        // synthetic mouse events in a worker, so feed the exact renderer
+        // directly while preserving its native hit-testing/dragging logic.
+        return instance->exactScene->handleEvent(event) ? 1 : 0;
+    }
+#endif
     xyo::Mouse::PostData data;
     data.x = x; data.y = y; data.canvasWidth = instance->runtime->stageWidth;
     data.canvasHeight = instance->runtime->stageHeight;
@@ -279,11 +470,12 @@ const char* xyo_browser_error(uint32_t handle) {
     auto* instance = find(handle);
     return instance ? instance->error.c_str() : "invalid handle";
 }
+
 const char* xyo_browser_snapshot(uint32_t handle) {
     Enter lock;
     auto* instance = find(handle);
     if (!lock.acquired || !instance || !instance->loaded) return nullptr;
-    instance->scene->sync();
+    if (!instance->exactRenderer) instance->scene->sync();
     std::string json = "{\"targets\":[";
     bool firstTarget = true;
     for (auto* target : instance->runtime->targets) {
@@ -313,6 +505,19 @@ const char* xyo_browser_snapshot(uint32_t handle) {
             firstVar = false;
             json += quote(id) + ":" + quote(xyo::SStr::toUtf8(xyo::cast::toString(variable.value)));
         }
+        json += "},\"lists\":{";
+        bool firstList = true;
+        for (const auto& [id, variable] : target->variables) {
+            if (variable.type != xyo::Variable::kListType || !variable.list) continue;
+            if (!firstList) json += ",";
+            firstList = false;
+            json += quote(id) + ":[";
+            for (uint32_t i = 0; i < variable.list->len; ++i) {
+                if (i) json += ",";
+                json += quote(xyo::SStr::toUtf8(xyo::cast::toString(variable.list->get0(i))));
+            }
+            json += "]";
+        }
         json += "}}";
     }
     json += "],\"pen\":" + instance->scene->consumePenJson();
@@ -322,4 +527,5 @@ const char* xyo_browser_snapshot(uint32_t handle) {
     instance->snapshot = std::move(json);
     return instance->snapshot.c_str();
 }
+
 } // extern "C"

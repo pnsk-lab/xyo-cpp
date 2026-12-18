@@ -90,33 +90,31 @@ void emitWarpDueCheckNative(Lowerer& l, Emitter::Label handBB,
 
 void Lowerer::emitLoopYield(mlir::Op& op) {
     mayYield = true;
-    if (op.attrInt("warp") == 0) {
-        voluntaryYield = true;
-        e().movRR(Reg::rdi, Reg::rbx);
-        callSym((void*)&xyo_yield);
-        if (!funcListHdr.empty()) reloadFuncListHdr();
-        return;
-    }
+    // warp 属性は「静的に warp 手続き内で生成された」ことだけを表す。
+    // 非 warp 手続きも warp 文脈から呼ばれれば実行時 isWarp=1 で走る
+    // （warpMode は継承。LLVM lowering / legacy codegen も実行時 isWarp で
+    //  分岐する）。静的な attr だけで毎反復 yield に固定してはいけない。
+    if (op.attrInt("warp") == 0) voluntaryYield = true;
     // チャンク展開の 63 コピーでは検査もカウンタ更新もしない
     // （最終コピーが +64 で一度だけ検査する。位相不変）。
     if (warpChunkSuppress) return;
-    // warp: 64 反復ごとにだけ検査する。検査自体は isWarp!=0 なら
-    // xyo_loop_yield と同じ「譲る」動作、warp 中は due 判定のみ
-    // （譲るときだけ xyo_yield）。warpChunkStep はチャンク最終コピーで
-    // 64 になり、64 反復分の増分を一度に進める。
+    // warp: 64 反復ごとにだけ検査する。非 warp ループも実行時 isWarp が
+    // 0 なら毎反復 yield（xyo_loop_yield / legacy と同じ）、isWarp!=0 なら
+    // warp 文脈なので 64 反復に 1 回の due 検査だけにする。
     e().addImm(Reg::r15, warpChunkStep);
-    e().testImm(Reg::r15, 63);
-    Emitter::Label dueBB = e().newLabel();
     Emitter::Label handBB = e().newLabel();
     Emitter::Label done = e().newLabel();
+    // warp 手続き定義（warpFn）のループは prologue で isWarp=1 にするため
+    // 実行時も必ず 1。それ以外の関数（entry / 非 warp 手続き）は実行時
+    // isWarp で非 warp 毎反復 yield と warp due 検査を分ける。
+    if (!warpFn || op.attrInt("warp") == 0) {
+        e().movMR32(Reg::rax, Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, isWarp)));
+        e().testRR(Reg::rax, Reg::rax);
+        e().jcc(Cond::e, handBB);
+    }
+    e().testImm(Reg::r15, 63);
     e().jcc(Cond::ne, done);
-    e().jmp(dueBB);
-    e().bind(dueBB);
-    // isWarp==0 なら必ず譲る（xyo_loop_yield の意味論を保持）。
-    e().movMR32(Reg::rax, Reg::rbx,
-                static_cast<int32_t>(offsetof(JitCtx, isWarp)));
-    e().testRR(Reg::rax, Reg::rax);
-    e().jcc(Cond::e, handBB);
     emitWarpDueCheckNative(*this, handBB, done);
     e().bind(handBB);
     e().movRR(Reg::rdi, Reg::rbx);

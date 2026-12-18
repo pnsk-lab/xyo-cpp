@@ -7,6 +7,10 @@ on:
       - 'site/**'
       - 'docs/**'
       - 'RUNNING.md'
+      - 'web/llvm-jit/src/**'
+      - 'web/llvm-jit/*.ts'
+      - 'web/llvm-jit/*.html'
+      - 'web/llvm-jit/package.json'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -30,6 +34,22 @@ jobs:
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
+
+      # ブラウザ内 LLVM ツールチェーン（wasm 約60MB）は git に入れず、
+      # リリースアセットとして配布する。CI ではビルドせずダウンロードする。
+      - name: Download browser LLVM assets
+        run: |
+          gh release download web-assets-v1 --pattern llvm-assets.tar.gz --dir /tmp --clobber
+          tar xzf /tmp/llvm-assets.tar.gz -C web/llvm-jit/public/
+          ls web/llvm-jit/public/llvm-assets/xyo_browser_ir.wasm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pack browser player library (vp pack)
+        working-directory: web/llvm-jit
+        run: |
+          bun install --frozen-lockfile
+          bun run pack
 
       - name: Install site dependencies
         working-directory: site

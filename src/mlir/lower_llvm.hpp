@@ -1,7 +1,7 @@
 // xyo-cpp: MLIR 風 IR → LLVM IR の lowering。
 #pragma once
 
-#if defined(XYO_JIT) && !defined(__EMSCRIPTEN__)
+#if defined(XYO_JIT)
 
 #include <string>
 
@@ -11,7 +11,9 @@
 
 #include "ir.hpp"
 
-namespace xyo::mlir {
+namespace xyo {
+struct AotEmit;
+namespace mlir {
 
 struct LoweredFunction {
     bool ok = false;
@@ -34,8 +36,9 @@ struct LoweredFunction {
 LoweredFunction lowerToLLVM(Module& source, llvm::Module& dest,
                             llvm::LLVMContext& lc,
                             const std::string& entryName,
-                            bool coroMode = false);
+                            bool coroMode = false, AotEmit* aot = nullptr);
 
-} // namespace xyo::mlir
+} // namespace mlir
+} // namespace xyo
 
-#endif // XYO_JIT && !__EMSCRIPTEN__
+#endif // XYO_JIT

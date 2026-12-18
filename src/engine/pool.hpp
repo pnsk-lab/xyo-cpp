@@ -22,8 +22,12 @@ public:
     };
 
     WorkerPool() {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+        int n = 0;
+#else
         unsigned hw = std::thread::hardware_concurrency();
         int n = hw > 1 ? int(hw) - 1 : 0;
+#endif
         if (n > 7) n = 7;   // 十分な上限（Scratch スレッド数の粒度を考慮）
         workers_.reserve(n);
         for (int i = 0; i < n; ++i)

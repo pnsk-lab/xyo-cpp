@@ -334,9 +334,24 @@ def coro_layer(binary: Path, out: Path) -> list[str]:
     return failures
 
 
+def paired_cpu() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            allowed = sorted(os.sched_getaffinity(0))
+        except OSError:
+            allowed = []
+        if allowed:
+            return allowed[0]
+    return 0
+
+
 def paired_layer(binary: Path, out: Path, runs: int) -> list[str]:
     failures: list[str] = []
     harness_out = out / "paired"
+    # The historical defaults pin several harnesses to CPU 16. Containerized
+    # CI runners frequently expose only a small cpuset not containing that
+    # CPU, so select a CPU that is actually schedulable here.
+    cpu = str(paired_cpu())
     for script, fixture, extra in PAIRED:
         cmd = [
             sys.executable,
@@ -347,6 +362,8 @@ def paired_layer(binary: Path, out: Path, runs: int) -> list[str]:
             str(harness_out / Path(script).stem),
             "--runs",
             str(runs),
+            "--cpu",
+            cpu,
         ]
         if fixture:
             cmd += ["--project", str(out / "fixtures" / f"{fixture}.sb3")]

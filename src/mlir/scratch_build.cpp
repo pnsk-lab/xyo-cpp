@@ -671,6 +671,7 @@ bool ScriptBuilder::emitCompatStatement(Builder& b, const xyo::Block& blk) {
              {{"bc", Attr::integer(static_cast<int64_t>(
                   reinterpret_cast<uintptr_t>(bc)))},
               {"bid", Attr::str(blk.id)},
+              {"block", Attr::str(blk.id)},
               {"args", Attr::str(names)}});
     return true;
 }
@@ -707,6 +708,7 @@ Value ScriptBuilder::emitCompatValue(Builder& b, const xyo::Block& blk) {
                     {{"bc", Attr::integer(static_cast<int64_t>(
                           reinterpret_cast<uintptr_t>(bc)))},
                      {"bid", Attr::str(blk.id)},
+                     {"block", Attr::str(blk.id)},
                      {"args", Attr::str(names)}})
         ->result(0);
 }
@@ -882,6 +884,14 @@ const std::unordered_map<std::string_view, DirectMap>& directStackMap() {
         {"sound_seteffectto",   {"xyo_snd_seteffect",{"VALUE"},{"EFFECT"},true}},
         {"sound_changeeffectby",{"xyo_snd_changeeffect",{"VALUE"},{"EFFECT"},true}},
         {"sound_cleareffects",  {"xyo_snd_cleareffects",{},{},false}},
+        {"music_playNoteForBeats",{"xyo_music_playnote",{"NOTE","BEATS"},{},true}},
+        {"music_playDrumForBeats",{"xyo_music_playdrum",{"DRUM","BEATS"},{},true}},
+        {"music_midiPlayDrumForBeats",{"xyo_music_mididrum",{"DRUM","BEATS"},{},true}},
+        {"music_restForBeats",  {"xyo_music_rest",{"BEATS"},{},true}},
+        {"music_setInstrument", {"xyo_music_setinstrument",{"INSTRUMENT"},{},false}},
+        {"music_midiSetInstrument",{"xyo_music_midiinstrument",{"INSTRUMENT"},{},false}},
+        {"music_setTempo",      {"xyo_music_settempo",{"TEMPO"},{},false}},
+        {"music_changeTempo",   {"xyo_music_changetempo",{"TEMPO"},{},false}},
         {"pen_penDown",         {"xyo_pen_down",{},{},false}},
         {"pen_penUp",           {"xyo_pen_up",{},{},false}},
         {"pen_clear",           {"xyo_pen_clear",{},{},false}},
@@ -929,6 +939,7 @@ const std::unordered_map<std::string_view, DirectMap>& directGetMap() {
         {"sensing_dayssince2000",{"xyo_sns_dayssince2000",{},{},false}},
         {"sensing_of",          {"xyo_sns_of",{"OBJECT"},{"PROPERTY"},false}},
         {"sound_volume",        {"xyo_snd_getvolume",{},{},false}},
+        {"music_getTempo",      {"xyo_music_gettempo",{},{},false}},
         {"operator_random",     {"xyo_random",{"FROM","TO"},{},false}},
     };
     return m;
@@ -1125,10 +1136,18 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
             auto mpOpt = (matPowOn && mpSub && !mpSub->block.empty())
                 ? jit::analyzeMatPow(blocks_, &blk, &mpWhy)
                 : std::optional<jit::MatPowPlan>{};
-            if (std::getenv("XYO_MATPOW_DEBUG"))
+            if (std::getenv("XYO_MATPOW_DEBUG")) {
                 std::fprintf(stderr, "[mlir] matpow %s: plan=%d %s\n",
                              blk.id.c_str(), int(mpOpt.has_value()),
                              mpWhy.c_str());
+                if (mpOpt) {
+                    std::fprintf(stderr, "[mlir] matpow post/writ:");
+                    for (size_t pi = 0; pi < mpOpt->postSrc.size(); ++pi)
+                        std::fprintf(stderr, " %d/%d", mpOpt->postSrc[pi],
+                                     int(mpOpt->written[pi]));
+                    std::fprintf(stderr, "\n");
+                }
+            }
             if (mpOpt && mpOpt->condKind == 0) {
                 jit::MatPowPlan& plan = *mpOpt;
                 std::string varsAttr;
