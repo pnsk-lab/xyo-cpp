@@ -1,0 +1,17 @@
+{
+  "name": "xyo-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.6.0",
+  "scripts": {
+    "dev:web": "pnpm --filter xyo-cpp-docs dev",
+    "build:web": "pnpm --filter xyo-cpp-docs build",
+    "check": "vp check",
+    "lint": "vp lint",
+    "fmt": "vp fmt"
+  },
+  "devDependencies": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+    "vite-plus": "1.10.0"
+  }
+}

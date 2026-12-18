@@ -7,12 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
-const root = fileURLToPath(new URL('../../', import.meta.url));
-const binary = resolve(root, 'build/xyo');
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const cppRoot = resolve(root, 'packages/xyo-cpp');
+const binary = resolve(cppRoot, 'build/xyo');
 const project = 'tests/bench/algos/out/micro_loop_1000000.sb3';
 const hash = data => createHash('sha256').update(data).digest('hex');
 const binaryHash = hash(await readFile(binary));
-const projectHash = hash(await readFile(resolve(root, project)));
+const projectHash = hash(await readFile(resolve(cppRoot, project)));
 const args = ['run', project, '--jit=eager', '--no-mega', '--frames', '3000'];
 // Do not inherit unrelated debug/optimization experiments from the caller's shell.
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('XYO_')));

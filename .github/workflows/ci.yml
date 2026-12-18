@@ -25,6 +25,9 @@ jobs:
     name: macOS / ${{ matrix.arch }} / LLVM JIT + SDL2
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: packages/xyo-cpp
     strategy:
       fail-fast: false
       matrix:
@@ -77,13 +80,16 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: xyo-macos-${{ matrix.arch }}
-          path: build-macos/xyo
+          path: packages/xyo-cpp/build-macos/xyo
           if-no-files-found: error
 
   linux:
     name: Linux / JIT + SDL2 + Vulkan + librsvg
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/xyo-cpp
     steps:
       - uses: actions/checkout@v5
 
@@ -132,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: xyo-linux-full
-          path: build/xyo
+          path: packages/xyo-cpp/build/xyo
           if-no-files-found: error
           retention-days: 7
 
@@ -141,7 +147,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: linux-test-log
-          path: build/Testing/Temporary/LastTest.log
+          path: packages/xyo-cpp/build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
   # The regular Linux CTest already takes ~31 minutes at 112 tests.
@@ -151,6 +157,9 @@ jobs:
     name: Linux / LLVM native continuation + nested warp regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: packages/xyo-cpp
     steps:
       - uses: actions/checkout@v5
 
@@ -246,7 +255,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: linux-native-continuation-test-log
-          path: build-osr/Testing/Temporary/LastTest.log
+          path: packages/xyo-cpp/build-osr/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
   # 動的依存ゼロのバイナリ（LLVM 18 の静的アーカイブ + 静的 libstdc++）。
@@ -254,6 +263,9 @@ jobs:
     name: Linux / 完全静的（headless・依存ゼロ）
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/xyo-cpp
     steps:
       - uses: actions/checkout@v5
 
@@ -289,6 +301,9 @@ jobs:
     name: Linux / nanosvg フォールバック（SDL2）
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/xyo-cpp
     steps:
       - uses: actions/checkout@v5
 
@@ -321,6 +336,7 @@ jobs:
     defaults:
       run:
         shell: msys2 {0}
+        working-directory: packages/xyo-cpp
     steps:
       - uses: actions/checkout@v5
 
@@ -398,7 +414,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: xyo-windows-full
-          path: build-win-static/xyo.exe
+          path: packages/xyo-cpp/build-win-static/xyo.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -462,13 +478,13 @@ jobs:
           bun install --frozen-lockfile
 
       - name: Verify ScratchBench parity gate tests
-        run: bun test tools/ci/scratch-bench-parity-gate.test.ts
+        run: bun test packages/xyo-cpp/tools/ci/scratch-bench-parity-gate.test.ts
 
       - name: Verify content-addressed AOT startup cache
-        run: bun test tools/xyo-aot-cache.test.ts
+        run: bun test packages/xyo-cpp/tools/xyo-aot-cache.test.ts
 
       - name: Verify native AOT startup A/B measurement harness
-        run: bun test tools/bench-startup-aot-ab.test.ts
+        run: bun test packages/xyo-cpp/tools/bench-startup-aot-ab.test.ts
 
 
       - name: Performance (xyo-cpp, all variants)
@@ -507,7 +523,7 @@ jobs:
       # compiler selects the cold-procedure tier for giant Eager scripts.
       - name: Verify giant Eager startup tier
         run: |
-          python3 tests/differential/gui_eager_startup_tier.py \
+          python3 packages/xyo-cpp/tests/differential/gui_eager_startup_tier.py \
             --native "$XYO_BIN" --project scratch-bench/.cache/build/parity.sb3
 
       # ScratchBench silently falls back to JIT if the parity AOT compilation
@@ -531,7 +547,7 @@ jobs:
         run: |
           sb3=scratch-bench/.cache/build/parity.sb3
           aot="scratch-bench/.cache/runtimes/xyo-aot/parity.sb3.$(stat -c %s "$sb3").o"
-          python3 tests/differential/gui_scratch_parity_regression.py \
+          python3 packages/xyo-cpp/tests/differential/gui_scratch_parity_regression.py \
             --native "$XYO_BIN" --project "$sb3" \
             --aot-object "$aot" --minimum 2656 --modes aot
 
@@ -555,7 +571,7 @@ jobs:
 
       - name: Verify legacy native AOT parity (v1; no JIT fallback)
         run: |
-          python3 tests/differential/gui_scratch_parity_regression.py \
+          python3 packages/xyo-cpp/tests/differential/gui_scratch_parity_regression.py \
             --native "$XYO_BIN" \
             --project scratch-bench/.cache/build/parity.sb3 \
             --aot-object .bench/parity-legacy-v1.o \
@@ -580,7 +596,7 @@ jobs:
       - name: Verify experimental lazy native AOT parity (v3)
         run: |
           XYO_AOT_LAZY_DIAGNOSTIC=1 XYO_AOT_LAZY_EXPECT=1 \
-          python3 tests/differential/gui_scratch_parity_regression.py \
+          python3 packages/xyo-cpp/tests/differential/gui_scratch_parity_regression.py \
             --native "$XYO_BIN" \
             --project scratch-bench/.cache/build/parity.sb3 \
             --aot-object .bench/parity-lazy-v3.o \
@@ -588,7 +604,7 @@ jobs:
 
       - name: Validate results and publish summary
         if: always()
-        run: bun tools/ci/scratch-bench-summary.ts
+        run: bun packages/xyo-cpp/tools/ci/scratch-bench-summary.ts
 
       - name: Upload ScratchBench results and logs
         if: always()

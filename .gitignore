@@ -1,4 +1,5 @@
 # --- ビルド生成物 ---
+node_modules/
 build/
 build-*/
 .emcache/

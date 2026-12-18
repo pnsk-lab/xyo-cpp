@@ -5,10 +5,10 @@ import { cpSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const source = root + '/../web/llvm-jit/public/llvm-assets';
+const source = root + '/../../packages/xyo-cpp/web/llvm-jit/public/llvm-assets';
 const target = root + '/dist/llvm-assets';
 if (!existsSync(source + '/xyo_browser_ir.wasm')) {
-  console.error('llvm-assets missing: download the web-assets-v1 release tarball into web/llvm-jit/public/ first');
+  console.error('llvm-assets missing: download the web-assets-v1 release tarball into packages/xyo-cpp/web/llvm-jit/public/ first');
   process.exit(1);
 }
 cpSync(source, target, { recursive: true });

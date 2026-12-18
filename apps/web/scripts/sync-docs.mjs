@@ -1,8 +1,8 @@
 import { readdir, readFile, writeFile, mkdir, copyFile, rm } from 'node:fs/promises';
 import { extname } from 'node:path';
 
-const root = new URL('../../', import.meta.url);
-const src = new URL('../../docs/', import.meta.url);
+const root = new URL('../../../', import.meta.url);
+const src = new URL('../../../docs/', import.meta.url);
 const content = new URL('../src/content/docs/', import.meta.url);
 const reference = new URL('../src/content/docs/reference/', import.meta.url);
 const research = new URL('../src/content/docs/research/', import.meta.url);
@@ -47,6 +47,6 @@ for (const { name: file, path } of files) {
   const header = '---\ntitle: ' + JSON.stringify(title) + '\n---\n\n';
   await writeFile(new URL(file, selected.has(name) ? reference : research), header + body);
 }
-const running = fixLinks(await readFile(new URL('RUNNING.md', root), 'utf8'));
+const running = fixLinks(await readFile(new URL('packages/xyo-cpp/RUNNING.md', root), 'utf8'));
 await writeFile(new URL('running.md', reference), '---\ntitle: プラットフォーム別の実行\n---\n\n' + running);
 console.log('Synced', files.filter(x => x.name.endsWith('.md')).length, 'source documents');

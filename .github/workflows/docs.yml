@@ -4,13 +4,15 @@ on:
   push:
     branches: [main]
     paths:
-      - 'site/**'
+      - 'apps/web/**'
       - 'docs/**'
-      - 'RUNNING.md'
-      - 'web/llvm-jit/src/**'
-      - 'web/llvm-jit/*.ts'
-      - 'web/llvm-jit/*.html'
-      - 'web/llvm-jit/package.json'
+      - 'packages/xyo-cpp/RUNNING.md'
+      - 'packages/xyo-cpp/web/llvm-jit/src/**'
+      - 'packages/xyo-cpp/web/llvm-jit/*.ts'
+      - 'packages/xyo-cpp/web/llvm-jit/*.html'
+      - 'packages/xyo-cpp/web/llvm-jit/package.json'
+      - 'package.json'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -32,32 +34,33 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
 
       # ブラウザ内 LLVM ツールチェーン（wasm 約60MB）は git に入れず、
       # リリースアセットとして配布する。CI ではビルドせずダウンロードする。
       - name: Download browser LLVM assets
         run: |
           gh release download web-assets-v1 --pattern llvm-assets.tar.gz --dir /tmp --clobber
-          tar xzf /tmp/llvm-assets.tar.gz -C web/llvm-jit/public/
-          ls web/llvm-jit/public/llvm-assets/xyo_browser_ir.wasm
+          tar xzf /tmp/llvm-assets.tar.gz -C packages/xyo-cpp/web/llvm-jit/public/
+          ls packages/xyo-cpp/web/llvm-jit/public/llvm-assets/xyo_browser_ir.wasm
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pack browser player library (vp pack)
-        working-directory: web/llvm-jit
-        run: |
-          bun install --frozen-lockfile
-          bun run pack
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Install site dependencies
-        working-directory: site
-        run: bun install --frozen-lockfile
+      - name: Pack browser player library (vp pack)
+        run: pnpm --filter @xyo-cpp/browser-llvm-jit pack
 
       - name: Build site
-        working-directory: site
-        run: bun run build
+        run: pnpm --filter xyo-cpp-docs build
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -65,7 +68,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site/dist
+          path: apps/web/dist
 
       - name: Deploy to GitHub Pages
         id: deploy

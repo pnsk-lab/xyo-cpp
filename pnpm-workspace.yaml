@@ -1,0 +1,11 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+  - 'packages/xyo-cpp/web/llvm-jit'
+
+overrides:
+  vite: 'npm:@voidzero-dev/vite-plus-core@8.4.2000'
+
+allowBuilds:
+  esbuild: true
+  sharp: true
