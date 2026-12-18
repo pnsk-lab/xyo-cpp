@@ -1,0 +1,25 @@
+{
+  "name": "scratch2wasm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "fmt": "vp fmt",
+    "lint": "vp lint",
+    "test": "bun test",
+    "test:sb3": "bun run src/bench/run-testsb3.ts",
+    "test:minecraft": "bun run src/bench/run-paper-minecraft.ts",
+    "dev": "vp dev",
+    "build:playground": "vp build"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "fflate": "^0.8.2",
+    "upng-js": "2.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/upng-js": "2.1.5",
+    "vite-plus": "latest"
+  }
+}

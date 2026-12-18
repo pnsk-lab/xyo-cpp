@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>scratch2wasm Playground</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">100% AOT Scratch → WebAssembly</p>
+          <h1>scratch2wasm playground</h1>
+        </div>
+        <p class="hero-copy">
+          Drop a .sb3 or project.json, compile it in the browser, and run it live.
+        </p>
+      </header>
+
+      <section class="workspace" aria-label="Playground workspace">
+        <section class="stage-column">
+          <div
+            id="drop-zone"
+            class="drop-zone"
+            tabindex="0"
+            role="button"
+            aria-label="Load a Scratch project file"
+          >
+            <input
+              id="file-input"
+              type="file"
+              accept=".sb3,.json,application/zip,application/json"
+              hidden
+            />
+            <div>
+              <strong>Drop .sb3 or project.json here</strong>
+              <span>or click to choose a file</span>
+            </div>
+            <label class="sample-picker">
+              Sample
+              <select id="sample-select"></select>
+            </label>
+          </div>
+
+          <div class="canvas-frame">
+            <canvas
+              id="stage-canvas"
+              width="480"
+              height="360"
+              tabindex="0"
+              aria-label="Scratch stage"
+            ></canvas>
+            <div id="stage-fps-overlay" class="stage-fps-overlay" aria-live="off">— FPS</div>
+          </div>
+
+          <div class="controls" aria-label="Runtime controls">
+            <button id="green-flag" type="button" class="primary">⚑ Green Flag</button>
+            <button id="stop" type="button">■ Stop</button>
+            <button id="pause" type="button">Pause</button>
+            <button id="step-once" type="button">+1 Step</button>
+            <label class="fps-control">
+              FPS
+              <input
+                id="target-fps"
+                type="number"
+                min="1"
+                max="240"
+                step="1"
+                value="30"
+                list="fps-presets"
+                aria-label="Target FPS"
+              />
+              <datalist id="fps-presets">
+                <option value="15"></option>
+                <option value="30"></option>
+                <option value="60"></option>
+                <option value="120"></option>
+                <option value="240"></option>
+              </datalist>
+            </label>
+            <label class="turbo-toggle">
+              <input id="turbo" type="checkbox" />
+              Turbo Mode
+            </label>
+          </div>
+        </section>
+
+        <aside class="inspector" aria-label="Compiler and runtime inspector">
+          <div id="error-banner" class="error-banner" hidden></div>
+          <div class="status-card">
+            <span class="label">Project</span>
+            <strong id="project-status">No project loaded</strong>
+          </div>
+
+          <section>
+            <h2>Metrics</h2>
+            <dl class="metrics-grid">
+              <div>
+                <dt>Compile time</dt>
+                <dd id="compile-ms">—</dd>
+              </div>
+              <div>
+                <dt>WASM size</dt>
+                <dd id="wasm-size">—</dd>
+              </div>
+              <div>
+                <dt>Exported functions</dt>
+                <dd id="export-count">—</dd>
+              </div>
+              <div>
+                <dt>FPS</dt>
+                <dd id="fps">—</dd>
+              </div>
+              <div>
+                <dt>step avg</dt>
+                <dd id="step-ms">—</dd>
+              </div>
+              <div>
+                <dt>Targets / clones</dt>
+                <dd id="target-count">—</dd>
+              </div>
+              <div>
+                <dt>Threads</dt>
+                <dd id="thread-count">—</dd>
+              </div>
+              <div>
+                <dt>Clock</dt>
+                <dd id="clock-ms">—</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section>
+            <h2>Stage variables</h2>
+            <div id="variables-table" class="variables-table empty">No variables</div>
+          </section>
+        </aside>
+      </section>
+    </main>
+    <script type="module" src="/src/playground/main.ts"></script>
+  </body>
+</html>

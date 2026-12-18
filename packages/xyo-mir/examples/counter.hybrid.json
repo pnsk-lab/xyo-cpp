@@ -1,0 +1,441 @@
+{
+  "targets": [
+    {
+      "isStage": true,
+      "name": "Stage",
+      "variables": {},
+      "lists": {},
+      "broadcasts": {},
+      "blocks": {},
+      "comments": {},
+      "currentCostume": 0,
+      "costumes": [
+        {
+          "assetId": "b6229967372e473079438136d6e7f144",
+          "bitmapResolution": 1,
+          "dataFormat": "svg",
+          "md5ext": "b6229967372e473079438136d6e7f144.svg",
+          "name": "backdrop1",
+          "rotationCenterX": 0,
+          "rotationCenterY": 0
+        }
+      ],
+      "sounds": [],
+      "layerOrder": 0,
+      "tempo": 60,
+      "textToSpeechLanguage": null,
+      "videoState": "on",
+      "videoTransparency": 50,
+      "volume": 100
+    },
+    {
+      "isStage": false,
+      "name": "Sprite1",
+      "variables": {
+        "ts_var_score": [
+          "score",
+          ""
+        ]
+      },
+      "lists": {},
+      "broadcasts": {
+        "t0_broadcast_counter_done": "counter done"
+      },
+      "blocks": {
+        "event_0_0": {
+          "opcode": "event_whenflagclicked",
+          "next": "b0_stmt_0",
+          "parent": null,
+          "inputs": {},
+          "fields": {},
+          "shadow": false,
+          "topLevel": true,
+          "x": 40.0,
+          "y": 40.0
+        },
+        "b0_stmt_0": {
+          "opcode": "data_setvariableto",
+          "next": "b0_stmt_1",
+          "parent": "event_0_0",
+          "inputs": {
+            "VALUE": [
+              1,
+              [
+                4,
+                "0"
+              ]
+            ]
+          },
+          "fields": {
+            "VARIABLE": [
+              "score",
+              "ts_var_score"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_1": {
+          "opcode": "looks_say",
+          "next": "b0_stmt_2",
+          "parent": "b0_stmt_0",
+          "inputs": {
+            "MESSAGE": [
+              1,
+              [
+                10,
+                "xyo-mir counter"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_6": {
+          "opcode": "data_variable",
+          "next": null,
+          "parent": "b0_expr_5",
+          "inputs": {},
+          "fields": {
+            "VARIABLE": [
+              "score",
+              "ts_var_score"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_5": {
+          "opcode": "operator_lt",
+          "next": null,
+          "parent": "b0_expr_4",
+          "inputs": {
+            "OPERAND1": [
+              3,
+              "b0_expr_6",
+              [
+                10,
+                ""
+              ]
+            ],
+            "OPERAND2": [
+              1,
+              [
+                4,
+                "5"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_4": {
+          "opcode": "operator_not",
+          "next": null,
+          "parent": "b0_stmt_2",
+          "inputs": {
+            "OPERAND": [
+              3,
+              "b0_expr_5",
+              [
+                10,
+                ""
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_11": {
+          "opcode": "operator_add",
+          "next": null,
+          "parent": "b0_stmt_7",
+          "inputs": {
+            "NUM1": [
+              1,
+              [
+                4,
+                "6"
+              ]
+            ],
+            "NUM2": [
+              1,
+              [
+                4,
+                "4"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_7": {
+          "opcode": "motion_movesteps",
+          "next": "b0_stmt_8",
+          "parent": "b0_stmt_2",
+          "inputs": {
+            "STEPS": [
+              3,
+              "b0_expr_11",
+              [
+                10,
+                ""
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_8": {
+          "opcode": "motion_turnright",
+          "next": "b0_stmt_9",
+          "parent": "b0_stmt_7",
+          "inputs": {
+            "DEGREES": [
+              1,
+              [
+                4,
+                "15"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_13": {
+          "opcode": "data_variable",
+          "next": null,
+          "parent": "b0_expr_12",
+          "inputs": {},
+          "fields": {
+            "VARIABLE": [
+              "score",
+              "ts_var_score"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_12": {
+          "opcode": "operator_add",
+          "next": null,
+          "parent": "b0_stmt_9",
+          "inputs": {
+            "NUM1": [
+              3,
+              "b0_expr_13",
+              [
+                10,
+                ""
+              ]
+            ],
+            "NUM2": [
+              1,
+              [
+                4,
+                "1"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_9": {
+          "opcode": "data_setvariableto",
+          "next": "b0_stmt_10",
+          "parent": "b0_stmt_8",
+          "inputs": {
+            "VALUE": [
+              3,
+              "b0_expr_12",
+              [
+                10,
+                ""
+              ]
+            ]
+          },
+          "fields": {
+            "VARIABLE": [
+              "score",
+              "ts_var_score"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_10": {
+          "opcode": "control_wait",
+          "next": null,
+          "parent": "b0_stmt_9",
+          "inputs": {
+            "DURATION": [
+              1,
+              [
+                4,
+                "0.1"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_2": {
+          "opcode": "control_repeat_until",
+          "next": "b0_stmt_3",
+          "parent": "b0_stmt_1",
+          "inputs": {
+            "CONDITION": [
+              3,
+              "b0_expr_4",
+              [
+                10,
+                ""
+              ]
+            ],
+            "SUBSTACK": [
+              2,
+              "b0_stmt_7"
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_15": {
+          "opcode": "data_variable",
+          "next": null,
+          "parent": "b0_expr_14",
+          "inputs": {},
+          "fields": {
+            "VARIABLE": [
+              "score",
+              "ts_var_score"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_expr_14": {
+          "opcode": "operator_equals",
+          "next": null,
+          "parent": "b0_stmt_3",
+          "inputs": {
+            "OPERAND1": [
+              3,
+              "b0_expr_15",
+              [
+                10,
+                ""
+              ]
+            ],
+            "OPERAND2": [
+              1,
+              [
+                4,
+                "5"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_16": {
+          "opcode": "looks_say",
+          "next": "b0_stmt_17",
+          "parent": "b0_stmt_3",
+          "inputs": {
+            "MESSAGE": [
+              1,
+              [
+                10,
+                "done"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_17": {
+          "opcode": "event_broadcast",
+          "next": null,
+          "parent": "b0_stmt_16",
+          "inputs": {
+            "BROADCAST_INPUT": [
+              1,
+              [
+                11,
+                "counter done",
+                "t0_broadcast_counter_done"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "b0_stmt_3": {
+          "opcode": "control_if",
+          "next": null,
+          "parent": "b0_stmt_2",
+          "inputs": {
+            "CONDITION": [
+              3,
+              "b0_expr_14",
+              [
+                10,
+                ""
+              ]
+            ],
+            "SUBSTACK": [
+              2,
+              "b0_stmt_16"
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        }
+      },
+      "comments": {},
+      "currentCostume": 0,
+      "costumes": [
+        {
+          "assetId": "b6229967372e473079438136d6e7f144",
+          "bitmapResolution": 1,
+          "dataFormat": "svg",
+          "md5ext": "b6229967372e473079438136d6e7f144.svg",
+          "name": "costume1",
+          "rotationCenterX": 0,
+          "rotationCenterY": 0
+        }
+      ],
+      "sounds": [],
+      "direction": 90,
+      "draggable": false,
+      "layerOrder": 1,
+      "rotationStyle": "all around",
+      "size": 100,
+      "visible": true,
+      "volume": 100,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "monitors": [],
+  "extensions": [],
+  "meta": {
+    "agent": "xyo-mir",
+    "semver": "3.0.0",
+    "vm": "0.2.0"
+  }
+}

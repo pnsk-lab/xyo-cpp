@@ -1,0 +1,372 @@
+{
+  "targets": [
+    {
+      "isStage": true,
+      "name": "Stage",
+      "variables": {},
+      "lists": {},
+      "broadcasts": {},
+      "blocks": {},
+      "comments": {},
+      "currentCostume": 0,
+      "costumes": [
+        {
+          "assetId": "b6229967372e473079438136d6e7f144",
+          "bitmapResolution": 1,
+          "dataFormat": "svg",
+          "md5ext": "b6229967372e473079438136d6e7f144.svg",
+          "name": "backdrop1",
+          "rotationCenterX": 0,
+          "rotationCenterY": 0
+        }
+      ],
+      "sounds": [],
+      "layerOrder": 0,
+      "tempo": 60,
+      "textToSpeechLanguage": null,
+      "videoState": "on",
+      "videoTransparency": 50,
+      "volume": 100
+    },
+    {
+      "isStage": false,
+      "name": "counter VM",
+      "variables": {
+        "__vm_pc": [
+          "__vm_pc",
+          1
+        ],
+        "__vm_sp": [
+          "__vm_sp",
+          0
+        ],
+        "__vm_fp": [
+          "__vm_fp",
+          0
+        ],
+        "__vm_thread": [
+          "__vm_thread",
+          0
+        ],
+        "__vm_status": [
+          "__vm_status",
+          "idle"
+        ],
+        "__vm_ret": [
+          "__vm_ret",
+          ""
+        ],
+        "__vm_steps": [
+          "__vm_steps",
+          0
+        ],
+        "__vm_max_steps_per_frame": [
+          "__vm_max_steps_per_frame",
+          200
+        ],
+        "__vm_max_stack_size": [
+          "__vm_max_stack_size",
+          10000
+        ],
+        "__vm_max_call_depth": [
+          "__vm_max_call_depth",
+          256
+        ],
+        "__vm_max_threads": [
+          "__vm_max_threads",
+          32
+        ],
+        "__vm_max_list_size": [
+          "__vm_max_list_size",
+          100000
+        ]
+      },
+      "lists": {
+        "__vm_code": [
+          "__vm_code",
+          [
+            1,
+            0,
+            3,
+            0,
+            1,
+            1,
+            1,
+            2,
+            14,
+            1,
+            2,
+            2,
+            0,
+            3,
+            2,
+            2,
+            2,
+            1,
+            3,
+            9,
+            3,
+            3,
+            2,
+            3,
+            11,
+            3,
+            4,
+            2,
+            4,
+            13,
+            33,
+            12,
+            72,
+            1,
+            4,
+            1,
+            5,
+            4,
+            3,
+            5,
+            2,
+            5,
+            14,
+            6,
+            1,
+            1,
+            6,
+            14,
+            7,
+            1,
+            2,
+            0,
+            3,
+            8,
+            2,
+            8,
+            1,
+            2,
+            4,
+            3,
+            9,
+            2,
+            9,
+            3,
+            0,
+            1,
+            7,
+            14,
+            10,
+            1,
+            12,
+            27,
+            2,
+            0,
+            3,
+            11,
+            2,
+            11,
+            1,
+            3,
+            8,
+            3,
+            12,
+            2,
+            12,
+            13,
+            99,
+            1,
+            8,
+            1,
+            9,
+            14,
+            1,
+            2,
+            1,
+            10,
+            14,
+            13,
+            1,
+            15,
+            15
+          ]
+        ],
+        "__vm_const": [
+          "__vm_const",
+          [
+            0.0,
+            "xyo-mir counter",
+            1.0,
+            5.0,
+            6.0,
+            4.0,
+            15.0,
+            0.1,
+            "done",
+            2.0,
+            "counter done"
+          ]
+        ],
+        "__vm_symbols": [
+          "__vm_symbols",
+          [
+            "score",
+            "looks.say",
+            "__tmp_%0",
+            "__tmp_%1",
+            "__tmp_%2",
+            "__tmp_%3",
+            "motion.move_steps",
+            "motion.turn_right",
+            "__tmp_%4",
+            "__tmp_%5",
+            "control.wait",
+            "__tmp_%6",
+            "__tmp_%7",
+            "events.broadcast"
+          ]
+        ],
+        "__vm_stack": [
+          "__vm_stack",
+          []
+        ],
+        "__vm_call_stack": [
+          "__vm_call_stack",
+          []
+        ],
+        "__vm_locals": [
+          "__vm_locals",
+          []
+        ],
+        "__vm_threads": [
+          "__vm_threads",
+          []
+        ],
+        "__vm_entry_points": [
+          "__vm_entry_points",
+          [
+            "Sprite1",
+            "green_flag",
+            0
+          ]
+        ]
+      },
+      "broadcasts": {},
+      "blocks": {
+        "vm_event_green_flag": {
+          "opcode": "event_whenflagclicked",
+          "next": "vm_set_status",
+          "parent": null,
+          "inputs": {},
+          "fields": {},
+          "shadow": false,
+          "topLevel": true,
+          "x": 40.0,
+          "y": 40.0
+        },
+        "vm_set_status": {
+          "opcode": "data_setvariableto",
+          "next": "vm_set_pc",
+          "parent": "vm_event_green_flag",
+          "inputs": {
+            "VALUE": [
+              1,
+              [
+                10,
+                "running"
+              ]
+            ]
+          },
+          "fields": {
+            "VARIABLE": [
+              "__vm_status",
+              "__vm_status"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "vm_set_pc": {
+          "opcode": "data_setvariableto",
+          "next": "vm_forever",
+          "parent": "vm_set_status",
+          "inputs": {
+            "VALUE": [
+              1,
+              [
+                10,
+                "1"
+              ]
+            ]
+          },
+          "fields": {
+            "VARIABLE": [
+              "__vm_pc",
+              "__vm_pc"
+            ]
+          },
+          "shadow": false,
+          "topLevel": false
+        },
+        "vm_forever": {
+          "opcode": "control_forever",
+          "next": null,
+          "parent": "vm_set_pc",
+          "inputs": {
+            "SUBSTACK": [
+              2,
+              "vm_step_comment"
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        },
+        "vm_step_comment": {
+          "opcode": "looks_say",
+          "next": null,
+          "parent": "vm_forever",
+          "inputs": {
+            "MESSAGE": [
+              1,
+              [
+                10,
+                "xyo-mir VM loaded: 101 bytecode cells"
+              ]
+            ]
+          },
+          "fields": {},
+          "shadow": false,
+          "topLevel": false
+        }
+      },
+      "comments": {},
+      "currentCostume": 0,
+      "costumes": [
+        {
+          "assetId": "b6229967372e473079438136d6e7f144",
+          "bitmapResolution": 1,
+          "dataFormat": "svg",
+          "md5ext": "b6229967372e473079438136d6e7f144.svg",
+          "name": "costume1",
+          "rotationCenterX": 0,
+          "rotationCenterY": 0
+        }
+      ],
+      "sounds": [],
+      "direction": 90,
+      "draggable": false,
+      "layerOrder": 1,
+      "rotationStyle": "all around",
+      "size": 100,
+      "visible": true,
+      "volume": 100,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "monitors": [],
+  "extensions": [],
+  "meta": {
+    "agent": "xyo-mir",
+    "semver": "3.0.0",
+    "vm": "0.2.0"
+  }
+}
