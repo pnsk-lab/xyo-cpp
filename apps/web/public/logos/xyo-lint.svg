@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <style>
+    @media (max-width: 48px) { .rails { stroke-width: 22; } }
+    @media (max-width: 24px) { .rails { stroke-width: 30; } }
+  </style>
+  <g class="rails" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M60 118H134q6 0 10 4l20 20q4 4 10 4h44q6 0 10-4l20-20q4-4 10-4H452"/>
+    <path d="M60 118H134q6 0 10 4l20 20q4 4 10 4h44q6 0 10-4l20-20q4-4 10-4H452" transform="rotate(180 256 256)"/>
+  </g>
+  <g fill="#69acff">
+    <path d="M149 262q-6-6 0-12l19-19q6-6 12 0l36 36 78-78q6-6 12 0l19 19q6 6 0 12l-103 103q-6 6-12 0Z"/>
+  </g>
+  <circle fill="#fff" cx="340" cy="304" r="20"/>
+</svg>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <style>
+    @media (max-width: 48px) { .rails { stroke-width: 22; } }
+    @media (max-width: 24px) { .rails { stroke-width: 30; } }
+  </style>
+  <g class="rails" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M60 118H134q6 0 10 4l20 20q4 4 10 4h44q6 0 10-4l20-20q4-4 10-4H452"/>
+    <path d="M60 118H134q6 0 10 4l20 20q4 4 10 4h44q6 0 10-4l20-20q4-4 10-4H452" transform="rotate(180 256 256)"/>
+  </g>
+  <g fill="#eb86fc">
+    <path d="M154 217Q228 211 240 180Q254 258 191 318Q177 331 154 325Q203 276 202 249L154 258Z M252 217Q326 211 338 180Q352 258 289 318Q275 331 252 325Q301 276 300 249L252 258Z"/>
+  </g>
+</svg>

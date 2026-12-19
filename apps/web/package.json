@@ -1,15 +1,31 @@
 {
-  "name": "xyo-cpp-docs",
+  "name": "xyo-web",
   "private": true,
+  "version": "0.0.1",
   "type": "module",
   "scripts": {
-    "dev": "node scripts/sync-docs.mjs && astro dev",
-    "build": "node scripts/sync-docs.mjs && astro build && node scripts/copy-playground-assets.mjs",
-    "preview": "astro preview"
+    "dev": "astro dev",
+    "build": "astro build && node scripts/mount-xyo-cpp.mjs",
+    "preview": "astro preview",
+    "astro": "astro"
   },
   "dependencies": {
-    "astro": "^5.15.0",
-    "@astrojs/starlight": "^0.36.0",
-    "@xyo-cpp/browser-llvm-jit": "workspace:*"
+    "@tailwindcss/vite": "^4.3.3",
+    "astro": "^7.3.5",
+    "tailwindcss": "^4.3.3",
+    "vite-plus": "^1.0.0"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.6.0",
+      "onFail": "download"
+    }
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "allowScripts": {
+    "esbuild": true
   }
 }

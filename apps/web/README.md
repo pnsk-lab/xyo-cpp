@@ -1,14 +1,43 @@
-# xyo-cpp documentation
-
-Astro + Starlight で作成した日本語ドキュメントサイトです。
+# Astro Starter Kit: Minimal
 
 ```sh
-cd site
-bun install
-bun run dev
-bun run build
+pnpm create astro@latest -- --template minimal
 ```
 
-`src/content/docs/` のガイドを編集し、詳細な研究記録はリポジトリ直下の `docs/*.md` を編集します。ビルド時に `scripts/sync-docs.mjs` が既存資料を自動的に取り込みます。生成された `reference/` および `research/` は Git 管理対象外です。
+> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
 
-サイトは GitHub Pages の `/xyo-cpp/` に配置する想定です。別のドメインで配信する場合は `astro.config.mjs` の `site`、`base` と内部リンクを調整してください。
+## 🚀 Project Structure
+
+Inside of your Astro project, you'll see the following folders and files:
+
+```text
+/
+├── public/
+├── src/
+│   └── pages/
+│       └── index.astro
+└── package.json
+```
+
+Astro looks for `.astro` or `.md` files in the `src/pages/` directory. Each page is exposed as a route based on its file name.
+
+There's nothing special about `src/components/`, but that's where we like to put any Astro/React/Vue/Svelte/Preact components.
+
+Any static assets, like images, can be placed in the `public/` directory.
+
+## 🧞 Commands
+
+All commands are run from the root of the project, from a terminal:
+
+| Command                | Action                                           |
+| :--------------------- | :----------------------------------------------- |
+| `pnpm install`         | Installs dependencies                            |
+| `pnpm dev`             | Starts local dev server at `localhost:4321`      |
+| `pnpm build`           | Build your production site to `./dist/`          |
+| `pnpm preview`         | Preview your build locally, before deploying     |
+| `pnpm astro ...`       | Run CLI commands like `astro add`, `astro check` |
+| `pnpm astro -- --help` | Get help using the Astro CLI                     |
+
+## 👀 Want to learn more?
+
+Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
