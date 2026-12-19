@@ -136,6 +136,23 @@ extern "C" int xyo_wasm_h(int id, int a, int b) {
         std::memcpy(scratch, &bits, sizeof(bits));
         return 0;
     }
+    case 43: {
+        // scratch[0]=trip f64 input; output scratch[0]=speculative items
+        // pointer bits and scratch[1]=base index. Resizing happens inside the
+        // transaction, so generated direct stores remain rollback-safe.
+        auto* scratch = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(static_cast<uint32_t>(a)));
+        auto* txn = xyo::wasm::activeListBindings.transaction;
+        if (!scratch || !txn) return -1;
+        double trip = 0;
+        std::memcpy(&trip, scratch, sizeof(trip));
+        uint64_t items = 0, base = 0;
+        if (!txn->prepareParFor(static_cast<uint32_t>(b), trip, items, base))
+            return -1;
+        std::memcpy(scratch, &items, sizeof(items));
+        std::memcpy(scratch + sizeof(items), &base, sizeof(base));
+        return 0;
+    }
     case 41: {
         // Exact integer-loop entry predicate. Input is one tagged Value;
         // output is f64 0/1 because generated WASM consumes numeric helper

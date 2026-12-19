@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm> <parfor.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 23) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>');
+if (process.argv.length !== 24) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm> <parfor.wasm>');
   process.exit(2);
 }
 
@@ -147,6 +147,18 @@ function host(id, address, mode) {
       writeBitsAbsolute(LIST_BASE + (index - 1) * 8, bits);
       return 0;
     }
+    if (id === 13) {
+      mockListLength = 0;
+      return 0;
+    }
+    if (id === 43) {
+      const trip = Math.floor(view.getFloat64(a, true));
+      const base = mockListLength;
+      mockListLength = base + trip;
+      view.setBigUint64(a, BigInt(LIST_BASE), true);
+      view.setBigUint64(a + 8, BigInt(base), true);
+      return 0;
+    }
     if (id === 15 || id === 27) {
       view.setFloat64(a, id === 27 ? 42 : 123, true);
       return 0;
@@ -270,7 +282,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, mathopPath, intPath, stringPath, letterPath, containsPath, timerPath, daysPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath, listSearchPath, listSearchDynamicPath, listReplacePath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, mathopPath, intPath, stringPath, letterPath, containsPath, timerPath, daysPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath, listSearchPath, listSearchDynamicPath, listReplacePath, parforPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -282,6 +294,8 @@ expectRun('if then arm', branch.instance, 3, 0, 10);
 
 const mod = await instantiate(modPath);
 expectRun('scratch modulo', mod.instance, -7, 0, 3);
+expectRun('scratch modulo negative zero', mod.instance, -10, 0, -0);
+expectRun('scratch modulo positive zero', mod.instance, 10, 0, 0);
 
 const round = await instantiate(roundPath);
 expectRun('round positive half', round.instance, 2.5, 0, 3);
@@ -308,6 +322,22 @@ expectRun('timer host read', timer.instance, 0, 0, 42);
 
 const days = await instantiate(daysPath);
 expectRun('days2000 direct host import', days.instance, 0, 0, 123);
+
+const parfor = await instantiate(parforPath);
+writeMockList([], 3);
+writeF64(0, 0);
+{
+  const result = invoke(parfor.instance, f64Bits(0));
+  check('parfor indexed append status', result.status === 0,
+        `got ${result.status}`);
+  let ok = mockListLength === 1000;
+  for (let i = 0; ok && i < 1000; ++i)
+    ok = readBitsAbsolute(LIST_BASE + i * 8) === f64Bits(i);
+  check('parfor indexed append contents', ok,
+        `len=${mockListLength} first=${bitsToF64(readBitsAbsolute(LIST_BASE))}`);
+  check('parfor final counter', readF64(0) === 1000,
+        `got ${readF64(0)}`);
+}
 
 const optimizedRepeat = await instantiate(optimizedRepeatPath);
 expectRun('optimized integer repeat', optimizedRepeat.instance, 0, 0, 15);

@@ -344,6 +344,31 @@ void buildListReplaceModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+void buildParForModule(mlir::Module& m) {
+    auto* fn = m.createFunction("parfor_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    b.create("xyo.list.deleteall", {list}, {});
+    b.setVar("vx", "x", b.cstNum(0.0));
+    std::string encodedLists = std::string("lt") + '\x1e' + "l_t";
+    mlir::Op* par = b.create("xyo.parfor.try", {b.cstNum(1000.0)},
+        {mlir::Type::boolean()},
+        {{"counter", mlir::Attr::str("vx")},
+         {"cname", mlir::Attr::str("x")},
+         {"delta", mlir::Attr::real(1.0)},
+         {"lists", mlir::Attr::str(encodedLists)}});
+    mlir::Region* region = par->addRegion();
+    mlir::Block* body = region->addBlock();
+    mlir::Builder nb(m);
+    nb.setBlock(body);
+    mlir::Op* ctr = nb.create("xyo.pfctr", {}, {mlir::Type::value()});
+    nb.create("xyo.pfwrite", {ctr->result(0)}, {},
+        {{"slot", mlir::Attr::integer(0)}});
+    nb.createTerminator("xyo.yield", {});
+    b.createTerminator("func.return", {});
+}
+
 void buildNonWarpRepeatModule(mlir::Module& m) {
     auto* fn = m.createFunction("nonwarp_repeat_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -447,6 +472,7 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "list_search_fn", buildListSearchModule) && ok;
     ok = emitOne(dir, "list_search_dynamic_fn", buildListSearchDynamicModule) && ok;
     ok = emitOne(dir, "list_replace_fn", buildListReplaceModule) && ok;
+    ok = emitOne(dir, "parfor_fn", buildParForModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;
     {

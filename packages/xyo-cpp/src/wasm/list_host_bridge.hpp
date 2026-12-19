@@ -393,6 +393,30 @@ struct NumericListTransaction {
         publishDirect(binding);
         return true;
     }
+    // Prepare a par-for append destination in the speculative vector.
+    // The generated module overwrites [base, base+trip) synchronously; if it
+    // bails out, the whole resized vector is discarded with the transaction.
+    bool prepareParFor(uint32_t binding, double tripValue,
+                       uint64_t& itemsPtr, uint64_t& baseIndex) {
+        if (!validList(binding) || !std::isfinite(tripValue) ||
+            tripValue < 0 || tripValue > double(kMaxItems)) return false;
+        const uint64_t trip = static_cast<uint64_t>(tripValue);
+        Stage& s = stages[binding];
+        const uint64_t base = s.length();
+        if (base + trip > kMaxItems || base + trip > 0xFFFFFFF0ull)
+            return false;
+        if (xyo_list_limit && base + trip > uint64_t(xyo_list_limit))
+            return false;
+        if (!materialize(binding)) return false;
+        s.items.resize(static_cast<size_t>(base + trip));
+        s.modified = true;
+        publishDirect(binding);
+        itemsPtr = static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(s.items.data()));
+        baseIndex = base;
+        return true;
+    }
+
     void commit() {
         // Reserve capacity for ALL touched lists before publishing writes.
         // A deferred-GC scope covers this commit; the journal may contain

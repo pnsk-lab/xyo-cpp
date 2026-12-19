@@ -49,6 +49,7 @@ def main() -> int:
         str(out / "list_search_fn.wasm"),
         str(out / "list_search_dynamic_fn.wasm"),
         str(out / "list_replace_fn.wasm"),
+        str(out / "parfor_fn.wasm"),
     ])
 
 
