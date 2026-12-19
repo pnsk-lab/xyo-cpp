@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 17) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm>');
+if (process.argv.length !== 18) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm>');
   process.exit(2);
 }
 
@@ -190,7 +190,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -255,6 +255,9 @@ const procedureDefault = await instantiate(procedureDefaultPath);
 
 const divzero = await instantiate(divzeroPath);
 expectRun('zero division preserves NaN', divzero.instance, 0, 0, NaN);
+
+const foreach = await instantiate(foreachPath);
+expectRun('for-each induction variable commits', foreach.instance, 0, 0, 3);
 
 console.log(`native_lower_check: ${failures} failures`);
 process.exit(failures ? 1 : 0);

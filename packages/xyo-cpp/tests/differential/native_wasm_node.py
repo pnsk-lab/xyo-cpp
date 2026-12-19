@@ -43,6 +43,7 @@ def main() -> int:
         str(out / "procedure_fn.wasm"),
         str(out / "procedure_default_fn.wasm"),
         str(out / "divzero_fn.wasm"),
+        str(out / "foreach_fn.wasm"),
     ])
 
 

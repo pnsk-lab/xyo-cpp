@@ -265,6 +265,23 @@ void buildRepeatBailModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+
+void buildForEachModule(mlir::Module& m) {
+    auto* fn = m.createFunction("foreach_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* loop = b.create("xyo.for_each", {b.cstNum(3.0)}, {},
+        {{"id", mlir::Attr::str("vx")}, {"name", mlir::Attr::str("x")}});
+    mlir::Region* region = loop->addRegion();
+    mlir::Block* body = region->addBlock();
+    mlir::Builder nb(m);
+    nb.setBlock(body);
+    nb.createTerminator("xyo.loop_yield", {},
+        {{"warp", mlir::Attr::integer(1)}});
+    nb.createTerminator("xyo.yield", {});
+    b.createTerminator("func.return", {});
+}
+
 void buildNonWarpRepeatModule(mlir::Module& m) {
     auto* fn = m.createFunction("nonwarp_repeat_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -362,6 +379,7 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "procedure_fn", buildProcedureModule, false) && ok;
     ok = emitOne(dir, "procedure_default_fn", buildProcedureDefaultModule, false) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
+    ok = emitOne(dir, "foreach_fn", buildForEachModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;
     {

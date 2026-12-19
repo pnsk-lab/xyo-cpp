@@ -87,6 +87,9 @@ struct Scan {
         for (Op* op : b->ops) {
             if (op->name == "xyo.getvar") variable(*op, false);
             else if (op->name == "xyo.setvar") variable(*op, true);
+            // for_each writes its induction variable directly, without a
+            // xyo.setvar op in the loop body.
+            else if (op->name == "xyo.for_each") variable(*op, true);
             else if (op->name == "xyo.list.ptr") list(*op);
             else if (op->name == "xyo.hostarg") {
                 procedureArgCount = std::max(procedureArgCount,
