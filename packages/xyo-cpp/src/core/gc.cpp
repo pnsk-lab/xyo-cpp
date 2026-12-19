@@ -6,6 +6,7 @@
 #include <bit>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <new>
 #include <csetjmp>
 #include <cstdlib>
@@ -67,6 +68,71 @@ thread_local PoolTls g_poolTls{nullptr, 0, {}, 0};
 std::atomic<uint64_t> g_poolGenCounter{0};
 } // namespace
 
+GcMemBalancer::GcMemBalancer()
+    : allocationStart_(Clock::now()) {}
+
+GcMemBalancer::GcMemBalancer(Clock::time_point allocationStart)
+    : allocationStart_(allocationStart) {}
+
+size_t GcMemBalancer::finishCollection(
+    size_t liveBytes, size_t bytesAtCollectionStart,
+    Clock::time_point gcStart, Clock::time_point gcEnd,
+    size_t minBytes, size_t maxBytes) {
+    const double allocatedBytes = bytesAtCollectionStart > lastLiveBytes_
+        ? double(bytesAtCollectionStart - lastLiveBytes_) : 0.0;
+    const double allocationSeconds =
+        std::chrono::duration<double>(gcStart - allocationStart_).count();
+    const double scannedBytes = double(bytesAtCollectionStart);
+    const double collectionSeconds =
+        std::chrono::duration<double>(gcEnd - gcStart).count();
+
+    const double allocBytes = smooth(
+        allocationBytesSmoothed_, allocatedBytes, kAllocationSmoothFactor);
+    const double allocSeconds = smooth(
+        allocationSecondsSmoothed_, allocationSeconds, kAllocationSmoothFactor);
+    const double gcBytes = smooth(
+        collectionBytesSmoothed_, scannedBytes, kCollectionSmoothFactor);
+    const double gcSeconds = smooth(
+        collectionSecondsSmoothed_, collectionSeconds, kCollectionSmoothFactor);
+
+    allocationBytesSmoothed_ = allocBytes;
+    allocationSecondsSmoothed_ = allocSeconds;
+    collectionBytesSmoothed_ = gcBytes;
+    collectionSecondsSmoothed_ = gcSeconds;
+    allocationStart_ = gcEnd;
+    lastLiveBytes_ = liveBytes;
+
+    double extraBytes = 0.0;
+    if (allocBytes > 0.0 && allocSeconds > 0.0 &&
+        gcBytes > 0.0 && gcSeconds > 0.0 &&
+        std::isfinite(allocBytes) && std::isfinite(allocSeconds) &&
+        std::isfinite(gcBytes) && std::isfinite(gcSeconds)) {
+        // Equation (2) of the paper: L + sqrt(L * g / (c * s)).
+        // g and s use the same time unit, so their ratio is unit-independent;
+        // c is calibrated for byte-sized heaps (V8 default: 3e-10).
+        double e = double(liveBytes);
+        e *= allocBytes / allocSeconds;
+        e /= tuningFactor_;
+        e /= gcBytes / gcSeconds;
+        extraBytes = std::sqrt(e);
+    }
+    if (!std::isfinite(extraBytes) || extraBytes < double(kMinExtraBytes))
+        extraBytes = double(kMinExtraBytes);
+
+    const double optimal = double(liveBytes) + extraBytes;
+    size_t next;
+    if (optimal >= double(maxBytes)) {
+        next = maxBytes;
+    } else if (optimal <= double(minBytes)) {
+        next = minBytes;
+    } else {
+        next = size_t(optimal + 0.5);
+        if (next < minBytes) next = minBytes;
+        if (next > maxBytes) next = maxBytes;
+    }
+    return next;
+}
+
 Gc::Gc() {
     const char* enabled = std::getenv("XYO_GC_POOL");
     poolEnabled_ = !enabled || enabled[0] != '0';
@@ -78,6 +144,17 @@ Gc::Gc() {
         const long v = std::atol(mb);
         if (v > 0) minThreshold_ = size_t(v) << 20;
     }
+    if (const char* mb = std::getenv("XYO_GC_MAX_HEAP")) {
+        const long v = std::atol(mb);
+        if (v > 0) maxThreshold_ = size_t(v) << 20;
+    }
+    if (const char* mc = std::getenv("XYO_GC_MEMBALANCER_C")) {
+        const double v = std::strtod(mc, nullptr);
+        if (v > 0.0) memBalancer_.setTuningFactor(v);
+    }
+    if (maxThreshold_ < minThreshold_) maxThreshold_ = minThreshold_;
+    if (threshold_ < minThreshold_) threshold_ = minThreshold_;
+    if (threshold_ > maxThreshold_) threshold_ = maxThreshold_;
     // A collector can be constructed at an address a previous one used (local
     // collectors in tests). The unique generation keeps stale thread caches
     // from matching a new instance.
@@ -625,10 +702,10 @@ void Gc::collect() {
     // collecting; the mutex only serializes allocator bookkeeping.
     collecting_.store(true, std::memory_order_relaxed);
     // 診断（既定 off）: collect 回数・live・累計時間を stderr へ。
-    // off のときは時計も読まない。
+    // MemBalancer は回収ごとに2回だけ時計を読み、割当/回収速度を推定する。
     static const bool gcDebug = std::getenv("XYO_GC_DEBUG") != nullptr;
-    const auto tStart = gcDebug ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
+    const auto tStart = std::chrono::steady_clock::now();
+    const size_t bytesAtStart = bytesAllocated_.load(std::memory_order_relaxed);
     XYO_RT_PROF(kGc);
     ++collectCount_;
 
@@ -797,32 +874,28 @@ void Gc::collect() {
         if (p1 != lastPage_) { pageSet_.insert(p1); lastPage_ = p1; }
         if (p2 != lastPage_) { pageSet_.insert(p2); lastPage_ = p2; }
     }
-    bytesAllocated_.store(live + listBytes, std::memory_order_relaxed);
+    const size_t liveTotal = live + listBytes;
+    bytesAllocated_.store(liveTotal, std::memory_order_relaxed);
+    const auto tEnd = std::chrono::steady_clock::now();
+    threshold_ = memBalancer_.finishCollection(
+        liveTotal, bytesAtStart, tStart, tEnd, minThreshold_, maxThreshold_);
     if (gcDebug) {
         static uint64_t ncoll = 0;
         static double tsum = 0;
         ++ncoll;
-        tsum += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - tStart).count();
+        tsum += std::chrono::duration<double, std::milli>(tEnd - tStart).count();
         const size_t generalSlabs = smallPoolSlabCount(PoolKind::General);
         const size_t consSlabs = smallPoolSlabCount(PoolKind::Cons);
         std::fprintf(stderr,
                      "[gc] collect #%llu live=%.1fMB objs=%zu "
-                     "total=%.1fms pool=%.1fMB "
+                     "total=%.1fms pool=%.1fMB threshold=%.1fMB "
                      "general=%zu/%zuB cons=%zu/%zuB\n",
                      (unsigned long long)ncoll, live / 1048576.0,
                      objectCount(), tsum, smallPoolReservedBytes() / 1048576.0,
+                     threshold_ / 1048576.0,
                      smallPoolObjectCount(PoolKind::General), generalSlabs * kSlabBytes,
                      smallPoolObjectCount(PoolKind::Cons), consSlabs * kSlabBytes);
     }
-    // ヒープ倍増方針: (GC オブジェクト + リストバッファ) の 2 倍 or
-    // 2MiB の大きい方。リストが育つほど GC 間隔を広げ、走査コストに
-    // 見合う量のゴミを溜めてから回収する。
-    // 下限は 8MiB: 文字列連結のような「小さな live + 大量のゴミ」では
-    // 下限がそのまま collect 間隔になり、2MiB だと 100ms 予算の半分を
-    // 走査に使ってしまう（str_join の実測で 400 回/round）。
-    size_t next = (live + listBytes) * 2;
-    threshold_ = next > minThreshold_ ? next : minThreshold_;
     collecting_.store(false, std::memory_order_relaxed);
 }
 

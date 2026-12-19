@@ -276,6 +276,61 @@ void workerAllocationAndReclamation() {
     if (gc.smallPoolEnabled()) check(gc.smallPoolReservedBytes() <= afterSweep + 3 * slabBytes, "reallocation uses bounded slab storage");
     gc.removeRootProvider(&roots);
 }
+void memBalancerThresholds() {
+    using Clock = GcMemBalancer::Clock;
+    using namespace std::chrono;
+    const auto base = Clock::time_point{};
+    constexpr size_t live = 20u << 20;
+    constexpr size_t atStart = 40u << 20;
+    constexpr size_t minHeap = 8u << 20;
+    constexpr size_t noMax = ~size_t(0);
+    const auto gcStart = base + seconds(1);
+
+    // 40MiB allocated in 1s; that 40MiB heap is scanned in 20ms. With the
+    // V8 default c=3e-10, sqrt(20MiB * 0.02 / c) is about 35.659MiB of slack.
+    GcMemBalancer fastGc(base);
+    const size_t fast = fastGc.finishCollection(
+        live, atStart, gcStart, gcStart + milliseconds(20), minHeap, noMax);
+    check(fast >= 58362700 && fast <= 58362800,
+          "MemBalancer computes byte-scaled rate-derived heap slack");
+
+    // The second sample is smoothed into the first one (allocation alpha=.95,
+    // collection alpha=.5), rather than replacing the rate estimate outright.
+    const auto secondStart = gcStart + milliseconds(20) + seconds(1);
+    const size_t second = fastGc.finishCollection(
+        live, live + (10u << 20), secondStart, secondStart + milliseconds(20),
+        minHeap, noMax);
+    check(second >= 60187700 && second <= 60187800,
+          "MemBalancer retains exponentially smoothed rate history");
+
+    // A 10x slower collection of the same live bytes must leave more headroom.
+    GcMemBalancer slowGc(base);
+    const size_t slow = slowGc.finishCollection(
+        live, atStart, gcStart, gcStart + milliseconds(200), minHeap, noMax);
+    check(slow > fast, "MemBalancer grows heap when collection is expensive");
+
+    // Very little allocation per collection makes the square-root estimate
+    // smaller than the paper/V8 E_min floor of 2MiB.
+    GcMemBalancer cold(base);
+    const auto coldGcStart = base + seconds(1000);
+    const size_t idle = cold.finishCollection(
+        live, live, coldGcStart, coldGcStart + milliseconds(20), minHeap, noMax);
+    check(idle == live + (2u << 20),
+          "MemBalancer keeps the minimum extra heap at low allocation rates");
+
+    GcMemBalancer capped(base);
+    const size_t cappedNext = capped.finishCollection(
+        live, atStart, gcStart, gcStart + milliseconds(20), minHeap,
+        live + 64 * 1024);
+    check(cappedNext == live + 64 * 1024,
+          "MemBalancer respects maximum heap clamp");
+    GcMemBalancer floored(base);
+    const size_t flooredNext = floored.finishCollection(
+        live, atStart, gcStart, gcStart + milliseconds(20), 128u << 20, noMax);
+    check(flooredNext == 128u << 20,
+          "MemBalancer respects minimum heap clamp");
+}
+
 void registryHighWaterReclamation() {
     PtrSet set;
     for (uintptr_t i = 1; i <= 100000; ++i) set.insert(i * 16);
@@ -301,6 +356,7 @@ void registryHighWaterReclamation() {
 
 int test_gc_pool_main() {
     failures = checks = 0;
+    memBalancerThresholds();
     registryHighWaterReclamation();
     boundariesAndCandidates();
     rootedGraphAndReentrantAllocation();
