@@ -19,6 +19,7 @@
 // lower_native_{yield,control,call,list,arith,cmp,conv,vars,string,parfor}.cpp、
 // ループ単位の regalloc 解析は lower_native_regalloc.cpp へ分割済み。
 // 新しい最適化の追加手順は docs/notes/jit/native-plugin-arch-2026-12-16.md。
+#include <cstdlib>
 #include "lower_native_internal.hpp"
 
 namespace xyo::native {

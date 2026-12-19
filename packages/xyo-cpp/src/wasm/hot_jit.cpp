@@ -53,7 +53,9 @@ constexpr double kMaxWasmRepeat = 1000000.0;
 
 bool invokeSegment(const HotCode& code, int handle, Thread& thread,
                    double* captured = nullptr, bool roundedCount = true,
-                   int overrideSlot = -1, double overrideValue = 0) {
+                   int overrideSlot = -1, double overrideValue = 0,
+                   const std::vector<Value>* procedureArgs = nullptr,
+                   Value* procedureResult = nullptr) {
     if (!thread.target || handle < 0 || code.slotIds.size() > 4096)
         return false;
 
@@ -70,8 +72,15 @@ bool invokeSegment(const HotCode& code, int handle, Thread& thread,
     auto& slots = thread.wasmSlotBits;
     // [0,n): Scratch values; [n]: repeat/condition result;
     // [n+1,n+2]: exact fmod host-helper operands/results.
-    slots.resize(code.slotIds.size() + 3 + code.recursionFrameWords);
+    slots.resize(code.slotIds.size() + 3 + code.procedureArgCount +
+                 code.recursionFrameWords);
     slots[code.slotIds.size()] = Value::num(0).bits;
+    if (procedureArgs) {
+        if (procedureArgs->size() != code.procedureArgCount)
+            return false;
+        for (size_t i = 0; i < procedureArgs->size(); ++i)
+            slots[code.slotIds.size() + 3 + i] = (*procedureArgs)[i].bits;
+    }
     for (size_t i = 0; i < code.slotIds.size(); ++i) {
         Variable* var = thread.target->lookupVariableById(code.slotIds[i]);
         // Heap strings may be converted by the host ToNumber helper while
@@ -182,6 +191,11 @@ bool invokeSegment(const HotCode& code, int handle, Thread& thread,
                 return abortSpeculation(ir::GuardReason::LoopCount);
         }
         *captured = n;
+    }
+
+    if (procedureResult) {
+        *procedureResult = code.procedureReporter
+            ? Value{slots[code.slotIds.size()]} : Value::undefined();
     }
 
     listTxn.commit();
@@ -345,6 +359,23 @@ HotResult executeHybridRegion(const HotCode& region, Thread& thread) {
         !region.loops.empty() || thread.osrActive)
         return HotResult::Fallback;
     return invokeSegment(region, region.handle, thread)
+        ? HotResult::Completed : HotResult::Fallback;
+#endif
+}
+
+HotResult executeWarpProcedure(const HotCode& code, Thread& thread,
+                               const std::vector<Value>& args,
+                               Value* result) {
+#if !defined(__EMSCRIPTEN__)
+    (void)code; (void)thread; (void)args; (void)result;
+    return HotResult::Fallback;
+#else
+    if (code.handle < 0 || !thread.target || thread.osrActive ||
+        !code.loops.empty() || !code.hybridRegions.empty() ||
+        args.size() != code.procedureArgCount)
+        return HotResult::Fallback;
+    return invokeSegment(code, code.handle, thread,
+                         nullptr, true, -1, 0, &args, result)
         ? HotResult::Completed : HotResult::Fallback;
 #endif
 }

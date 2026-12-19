@@ -12,6 +12,7 @@
 #include "closedform.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <unordered_map>

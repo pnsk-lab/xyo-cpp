@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -2053,7 +2054,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-#if defined(__EMSCRIPTEN__) && defined(XYO_JIT)
+#if defined(__EMSCRIPTEN__) && defined(XYO_JIT) && !defined(XYO_JIT_BACKEND_NATIVE)
     if (argc == 4 && std::strcmp(argv[1], "web-aot-export") == 0)
         return wasm::exportWebAot(argv[2], argv[3]);
 #endif

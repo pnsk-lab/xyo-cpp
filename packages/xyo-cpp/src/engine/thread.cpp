@@ -1,4 +1,5 @@
 // xyo-cpp: engine/thread.js 移植。
+#include <cstdlib>
 #include "thread.hpp"
 
 #include "../core/gc.hpp"

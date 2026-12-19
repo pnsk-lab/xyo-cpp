@@ -14,6 +14,7 @@
 #include "../engine/runtime.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -67,6 +68,7 @@ public:
           allowCompat_(allowCompat) {}
 
     bool build(const std::string& topId);
+    bool buildProcedure(const std::string& proccode);
     bool hasLoop() const { return hasLoop_; }
     /// スタックレス・コルーチン化を前提とした IR を作る。
     void setCoroMode(bool on) { coroMode_ = on; }
@@ -1579,6 +1581,7 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
             return false;
         }
         inWarp_ = savedWarp;
+        nb.createTerminator("xyo.yield", {});
         return true;
     }
     //--- for each ---
@@ -1694,6 +1697,32 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
     }
     if (emitDirect(b, blk)) return !failed();
     return emitCompatStatement(b, blk);
+}
+
+bool ScriptBuilder::buildProcedure(const std::string& proccode) {
+    ProcSig* sig = nullptr;
+    if (!resolveProc(proccode, &sig) || !sig || !sig->fn)
+        return fail("missing procedure " + proccode);
+
+    auto* fn = m_.createFunction(entryName_, {Type::ctx()});
+    Builder b(m_);
+    b.setBlock(fn->body);
+    std::vector<Value> args;
+    args.reserve(sig->ids.size());
+    for (size_t i = 0; i < sig->ids.size(); ++i) {
+        args.push_back(b.create("xyo.hostarg", {}, {Type::value()},
+            {{"index", Attr::integer(static_cast<int64_t>(i))}})->result(0));
+    }
+    AttrMap callAttrs{{"callee", Attr::str(sig->fnName)}};
+    if (sig->reporter) callAttrs["ret"] = Attr::integer(1);
+    Op* call = sig->reporter
+        ? b.create("xyo.call", std::move(args), {Type::value()},
+                   std::move(callAttrs))
+        : b.create("xyo.call", std::move(args), {}, std::move(callAttrs));
+    if (sig->reporter)
+        b.create("xyo.hostret", {call->result(0)}, {});
+    b.createTerminator("func.return", {});
+    return emitPendingProcedures();
 }
 
 bool ScriptBuilder::emitPendingProcedures() {
@@ -1855,6 +1884,37 @@ BuildOutcome buildScriptFromBlocks(Module& module, Blocks& blocks,
     out.hasLoop = sb.hasLoop();
     out.internalYield = sb.usedInternalYield();
     if (procNames) *procNames = sb.procNames();
+    return out;
+}
+
+
+BuildOutcome buildProcedureFromBlocks(Module& module, Blocks& blocks,
+                                      const std::string& proccode,
+                                      const std::string& entryName,
+                                      const StringPinner& pin,
+                                      const BuildOptions* options) {
+    BuildOutcome out;
+    static const bool lenient = [] {
+        const char* e = std::getenv("XYO_MLIR_NOFALLBACK");
+        return !e || e[0] != '0';
+    }();
+    ScriptBuilder sb(module, blocks, pin, entryName, lenient);
+    if (options && options->coroMode) sb.setCoroMode(true);
+    if (options && options->target)
+        sb.setTarget(static_cast<const xyo::Target*>(options->target));
+    if (!sb.buildProcedure(proccode)) {
+        out.reason = sb.error();
+        return out;
+    }
+    out.ok = true;
+    out.hasLoop = sb.hasLoop();
+    out.internalYield = sb.usedInternalYield();
+    // entry の hostarg/hostret ABI layout に使う。
+    if (const Mutation* proto = blocks.getProcedurePrototype(proccode)) {
+        out.procedureArgCount = proto->argumentIds.size();
+        out.procedureReporter = proto->isReporterCall();
+        out.procedureWarp = proto->warp();
+    }
     return out;
 }
 

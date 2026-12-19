@@ -8,6 +8,7 @@
 #if defined(XYO_JIT)
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <deque>

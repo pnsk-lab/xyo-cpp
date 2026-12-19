@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <vector>

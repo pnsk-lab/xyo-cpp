@@ -25,6 +25,10 @@ struct BuildOutcome {
     /// 内部で yield する helper（compat・glide・sayforsecs 等）を使った。
     /// これがあるとスタックレス・コルーチン化はできない。
     bool internalYield = false;
+    /// buildProcedureFromBlocks だけ: 対象手続きの ABI メタデータ。
+    size_t procedureArgCount = 0;
+    bool procedureReporter = false;
+    bool procedureWarp = false;
 };
 
 /// ビルド時のオプション。
@@ -52,6 +56,15 @@ BuildOutcome buildScriptFromBlocks(Module& module, Blocks& blocks,
                                    const StringPinner& pin = {},
                                    std::map<std::string, std::string>* procNames = nullptr,
                                    const BuildOptions* options = nullptr);
+
+/// `proccode` の手続き本体を含む module を作り、entry では外部 ABI の
+/// `xyo.hostarg` から実引数を読んでその手続きを呼ぶ。reporter なら
+/// `xyo.hostret` へ結果を書く。WASM procedure-level JIT 専用の小さい入口。
+BuildOutcome buildProcedureFromBlocks(Module& module, Blocks& blocks,
+                                      const std::string& proccode,
+                                      const std::string& entryName,
+                                      const StringPinner& pin = {},
+                                      const BuildOptions* options = nullptr);
 
 } // namespace mlir
 } // namespace xyo

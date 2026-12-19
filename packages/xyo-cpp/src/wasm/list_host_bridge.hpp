@@ -41,7 +41,7 @@ struct NumericListTransaction {
         }
     };
     std::vector<Stage> stages;
-    static constexpr size_t kMaxItems = 65536;
+    static constexpr size_t kMaxItems = 1000000;
 
     explicit NumericListTransaction(const std::vector<Variable*>& variables) {
         stages.reserve(variables.size());
@@ -128,11 +128,15 @@ struct NumericListTransaction {
         const bool needleNumeric = needle.isNumber();
         const double needleNumber = needleNumeric
             ? needle.asNumberUnchecked() : 0.0;
-        for (uint32_t index = 0; index < s.length(); ++index) {
-            Value entry;
-            if (!readValue(binding, double(index) + 1, entry))
-                return false;
-            const bool equal = rt::compareEqual(entry, needle);
+        const bool fastNumericNeedle = needleNumeric &&
+            !std::isnan(needleNumber);
+        auto matches = [&](Value entry, uint32_t index, double& out) {
+            // Keep the numeric hot loop inside this translation unit. Calling
+            // the fully general Scratch comparator for every element hides the
+            // contiguous numeric scan that the interpreter uses.
+            const bool equal = fastNumericNeedle && entry.isNumber()
+                ? entry.asNumberUnchecked() == needleNumber
+                : rt::compareEqual(entry, needle);
             bool sameValueZero = false;
             if (op == 1) {
                 if (entry.isNumber() && needleNumeric) {
@@ -149,9 +153,46 @@ struct NumericListTransaction {
                 }
             }
             if (equal || sameValueZero) {
-                result = op == 1 ? 1.0 : double(index + 1);
+                out = op == 1 ? 1.0 : double(index + 1);
                 return true;
             }
+            return false;
+        };
+        // Read-heavy searches dominate list_search. Scanning contiguous backing
+        // storage directly avoids a bounds conversion, journal lookup and vector
+        // branch for every element; sparse journals still use the exact slow path.
+        const bool exactNumericBits = fastNumericNeedle &&
+            needleNumber != 0.0 && s.owner->list->numericOnly &&
+            !s.everNonNumeric;
+        auto scanContiguous = [&](const Value* items, uint32_t len) {
+            if (exactNumericBits) {
+                // Nonzero finite doubles have one bit representation. In a
+                // numeric-only list, string-coercion equality cannot apply,
+                // so the Scratch equality hit is exactly a tagged-bits hit.
+                for (uint32_t index = 0; index < len; ++index) {
+                    if (items[index].bits == needle.bits) {
+                        result = op == 1 ? 1.0 : double(index + 1);
+                        return true;
+                    }
+                }
+                result = 0.0;
+                return true;
+            }
+            for (uint32_t index = 0; index < len; ++index)
+                if (matches(items[index], index, result)) return true;
+            result = 0.0;
+            return true;
+        };
+        if (s.materialized)
+            return scanContiguous(s.items.data(), uint32_t(s.items.size()));
+        if (s.replacements.empty() && s.appended.empty() &&
+            s.owner->list->isContiguous())
+            return scanContiguous(s.owner->list->items, s.length());
+        for (uint32_t index = 0; index < s.length(); ++index) {
+            Value entry;
+            if (!readValue(binding, double(index) + 1, entry))
+                return false;
+            if (matches(entry, index, result)) return true;
         }
         result = 0.0;
         return true;
