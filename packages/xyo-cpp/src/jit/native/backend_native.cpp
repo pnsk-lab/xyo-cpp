@@ -182,6 +182,7 @@ public:
         hot->writableSlots = std::move(wasmLowered.writableSlots);
         hot->listIds = std::move(wasmLowered.listIds);
         hot->usesStringHost = wasmLowered.usesStringHost;
+        hot->usesDirectListAccess = wasmLowered.usesDirectListAccess;
         auto wasmCompiled = std::make_unique<CompiledScript>();
         wasmCompiled->wasm = std::move(hot);
         wasmCompiled->mayYield = false;
@@ -314,6 +315,7 @@ public:
         hot->writableSlots = std::move(lowered.writableSlots);
         hot->listIds = std::move(lowered.listIds);
         hot->usesStringHost = lowered.usesStringHost;
+        hot->usesDirectListAccess = lowered.usesDirectListAccess;
         hot->procedureArgCount = lowered.procedureArgCount;
         hot->procedureReporter = lowered.procedureReporter;
         if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");

@@ -11,6 +11,7 @@
 #include "jit/native/lower_native_wasm.hpp"
 #include "mlir/ir.hpp"
 #include "core/value.hpp"
+#include "core/sstr.hpp"
 
 namespace {
 
@@ -282,6 +283,48 @@ void buildForEachModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+mlir::Value testListPtr(mlir::Builder& b) {
+    return b.create("xyo.list.ptr", {}, {mlir::Type::ptr()},
+        {{"id", mlir::Attr::str("lt")},
+         {"name", mlir::Attr::str("l_t")}})->result(0);
+}
+
+void buildListSearchModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_search_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    static SStr* two = SStr::create(u"2");
+    mlir::Value list = testListPtr(b);
+    mlir::Value needle = b.cst(xyo::Value::string(two).bits);
+    mlir::Op* index = b.create("xyo.list.itemnum", {list, needle},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", index->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildListSearchDynamicModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_search_dynamic_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    mlir::Op* index = b.create("xyo.list.itemnum",
+        {list, b.getVar("vx", "x")}, {mlir::Type::value()});
+    b.setVar("vx", "x", index->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildListReplaceModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_replace_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    b.create("xyo.list.replace", {list, b.cstNum(2.0), b.cstNum(7.0)}, {});
+    mlir::Op* item = b.create("xyo.list.item", {list, b.cstNum(2.0)},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", item->result(0));
+    b.createTerminator("func.return", {});
+}
+
 void buildNonWarpRepeatModule(mlir::Module& m) {
     auto* fn = m.createFunction("nonwarp_repeat_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -380,6 +423,9 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "procedure_default_fn", buildProcedureDefaultModule, false) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
     ok = emitOne(dir, "foreach_fn", buildForEachModule) && ok;
+    ok = emitOne(dir, "list_search_fn", buildListSearchModule) && ok;
+    ok = emitOne(dir, "list_search_dynamic_fn", buildListSearchDynamicModule) && ok;
+    ok = emitOne(dir, "list_replace_fn", buildListReplaceModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;
     {

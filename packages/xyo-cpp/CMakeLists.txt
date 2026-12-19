@@ -904,6 +904,12 @@ if(XYO_BUILD_SHELL)
     option(XYO_WASM_ASYNCIFY "Emscripten: enable Asyncify (browser play)" OFF)
     option(XYO_WASM_BROWSER "Emscripten: emit the browser HTML shell (play)" OFF)
     option(XYO_WASM_ASSERTIONS "Emscripten: enable runtime assertions in browser shell" OFF)
+    # wasm SIMD128 is used by the host runtime's vectorized list scan and
+    # by generated modules' direct list scan. Disable for old engines.
+    option(XYO_WASM_SIMD128 "Emscripten: enable wasm SIMD128 runtime kernels" ON)
+    if(XYO_WASM_SIMD128)
+      target_compile_options(xyo PRIVATE -msimd128)
+    endif()
     # XYO_WASM_JIT: 実行時 wasm 生成 JIT（Phase C）のブリッジを有効化する。
     #   -sIMPORTED_MEMORY で JS 提供の WebAssembly.Memory を共有し、
     #   -sMODULARIZE で createXyo(options) 形式にし、生成モジュールへ
