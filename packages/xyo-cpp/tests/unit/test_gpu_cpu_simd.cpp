@@ -96,9 +96,8 @@ int testDirectExecutor() {
     if (!req.executed || !req.laneOut) return g_fail;
 
     const uint32_t stride = gpu::laneOutStride(req.nWb, 0);
-    const double* first = req.laneOut;
     const double* last = req.laneOut + size_t(req.lanes - 1) * stride;
-    CHECK(first[0] == 0.0);                  // 中間レーンは dirty flag なし
+    CHECK(req.laneStateOnlyFinal);           // 中間レーンは走査しない
     CHECK(last[8] == 3.0);                   // wb0/wb1 両方を書いた
     CHECK(last[9] == 27.0);                  // lane12: 12*2+3
     CHECK(last[10] == 0.0);                  // lane12: 12%5-2
@@ -206,16 +205,11 @@ int testListExecutor() {
     CHECK(gpu::cpuSimdExecParallel(req));
     CHECK(req.executed);
     if (!req.executed) return g_fail;
-    const uint32_t stride = gpu::laneOutStride(0, 1);
-    const uint32_t countOff = gpu::laneOutListCountOffset(0);
     CHECK(req.compactListEvents);
     CHECK(req.compactListEventStride == 1);
     CHECK(req.compactListEventData != nullptr);
-    for (uint32_t lane = 0; lane < 17; ++lane) {
-        const double* base = req.laneOut + size_t(lane) * stride;
-        CHECK(base[countOff] == 1.0);
+    for (uint32_t lane = 0; lane < 17; ++lane)
         CHECK(req.compactListEventData[lane] == 20.0 * (lane + 1));
-    }
 
     Runtime rt;
     Sprite sprite{&rt};

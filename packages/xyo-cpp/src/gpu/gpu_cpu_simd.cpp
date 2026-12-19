@@ -343,10 +343,9 @@ __attribute__((target("avx2"))) bool writeGroupOutput(
         if (req.maxListEvents)
             base[laneOutListCountOffset(req.nWb)] = double(eventCount);
         if (lane + 1 != req.lanes) {
-            // straight-line program では位置/pen の dirty flag は発生し得ない。
-            // writeback が変数について実際に読むのは最終レーンの wb のみなので、
-            // 中間レーンは flags=0 と listCount だけ書いてメモリ帯域を抑える。
-            base[0] = 0.0;
+            // CPU executor は laneStateOnlyFinal を返し、runtime は中間
+            // レーンを走査しない。ここで flags/count を埋める必要はなく、
+            // 巨大 dispatch で最終レーン以外の laneOut ページに触れない。
             continue;
         }
         base[0] = down ? 8.0 : 0.0;
@@ -676,8 +675,6 @@ bool cpuSimdExecParallel(ExecRequest& req) {
         // 必ず最終ライタ規則で最終レーンに集約されるため、先頭レーン群の
         // dirty flag を無効化したうえで最終レーンだけを評価する。
         // （lane 独立なので乱数も最終レーンの seed だけで厳密に再現できる。）
-        for (uint32_t lane = 0; lane < req.lanes; ++lane)
-            outBuf[size_t(lane) * stride] = 0.0;
         if (!executeGroupAvx2(req, req.lanes - 1, 1, outBuf,
                              eventPlan.data(), eventPayloadBuf,
                              eventPayloadStride))
