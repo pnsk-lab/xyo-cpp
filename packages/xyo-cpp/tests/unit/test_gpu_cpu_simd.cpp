@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/cast.hpp"
+#include "core/slist.hpp"
 #include "engine/runtime.hpp"
 #include "gpu/gpu_cpu_simd.hpp"
 #include "gpu/gpu_isa.hpp"
@@ -242,6 +243,140 @@ int testListExecutor() {
     return g_fail;
 }
 
+
+void makeWriteTarget(Runtime& rt, Target& target, const char* name,
+                     std::initializer_list<double> values) {
+    target.variables.emplace(
+        name, Variable::create(name, u"w", Variable::kListType, false));
+    Variable* var = target.lookupVariableById(name);
+    for (double v : values) var->list->push(Value::num(v));
+}
+
+bool runWriteProgram(gpu::Program& p, Runtime& rt, Target& target,
+                     double lanes) {
+    JitCtx ctx{};
+    ctx.runtime = &rt;
+    ctx.target = &target;
+    ctx.isWarp = 1;
+    return xyo_gpu_repeat(&ctx, &p, lanes) == 1;
+}
+
+gpu::Program laneIndexValueWriteProgram(gpu::Op writeOp) {
+    gpu::Program p;
+    pushF(p.code, 1.0f);                    // index = 1
+    if (writeOp != gpu::OP_LIST_DELETE &&
+        writeOp != gpu::OP_LIST_DELETEALL) {
+        op(p.code, gpu::OP_ITER);
+        pushF(p.code, 1.0f);
+        op(p.code, gpu::OP_ADD);
+        pushF(p.code, 10.0f);
+        op(p.code, gpu::OP_MUL);            // value = (lane + 1) * 10
+    }
+    op(p.code, writeOp, 0);
+    op(p.code, gpu::OP_HALT);
+    p.writeLists.push_back({"w", u"w"});
+    p.maxListEvents = 1;
+    return p;
+}
+
+int testCompactListWrites() {
+    if (!hostAvx2()) return 0;
+    {
+        Runtime rt;
+        Sprite sprite{&rt};
+        Target target{&rt, &sprite};
+        makeWriteTarget(rt, target, "w", {100, 200, 300});
+        Variable* var = target.lookupVariableById("w");
+        gpu::Program p = laneIndexValueWriteProgram(gpu::OP_LIST_REPLACE);
+        CHECK(gpu::cpuSimdProgramSupported(p));
+        CHECK(runWriteProgram(p, rt, target, 16));
+        CHECK(var->list->len == 3);
+        if (var->list->len == 3) {
+            CHECK(var->list->get0(0).asNumberUnchecked() == 160.0);
+            CHECK(var->list->get0(1).asNumberUnchecked() == 200.0);
+            CHECK(var->list->get0(2).asNumberUnchecked() == 300.0);
+        }
+    }
+    {
+        Runtime rt;
+        Sprite sprite{&rt};
+        Target target{&rt, &sprite};
+        makeWriteTarget(rt, target, "w", {100, 200, 300});
+        Variable* var = target.lookupVariableById("w");
+        gpu::Program p = laneIndexValueWriteProgram(gpu::OP_LIST_INSERT);
+        CHECK(runWriteProgram(p, rt, target, 16));
+        CHECK(var->list->len == 19);
+        if (var->list->len == 19) {
+            CHECK(var->list->get0(0).asNumberUnchecked() == 160.0);
+            CHECK(var->list->get0(1).asNumberUnchecked() == 150.0);
+            CHECK(var->list->get0(15).asNumberUnchecked() == 10.0);
+            CHECK(var->list->get0(16).asNumberUnchecked() == 100.0);
+        }
+    }
+    {
+        Runtime rt;
+        Sprite sprite{&rt};
+        Target target{&rt, &sprite};
+        makeWriteTarget(rt, target, "w",
+                        {10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+                         110, 120, 130, 140, 150, 160, 170, 180, 190, 200});
+        Variable* var = target.lookupVariableById("w");
+        gpu::Program p = laneIndexValueWriteProgram(gpu::OP_LIST_DELETE);
+        CHECK(runWriteProgram(p, rt, target, 16));
+        CHECK(var->list->len == 4);
+        if (var->list->len == 4) {
+            CHECK(var->list->get0(0).asNumberUnchecked() == 170.0);
+            CHECK(var->list->get0(3).asNumberUnchecked() == 200.0);
+        }
+    }
+    {
+        Runtime rt;
+        Sprite sprite{&rt};
+        Target target{&rt, &sprite};
+        makeWriteTarget(rt, target, "w", {100, 200, 300});
+        Variable* var = target.lookupVariableById("w");
+        gpu::Program p;
+        op(p.code, gpu::OP_LIST_DELETEALL, 0);
+        op(p.code, gpu::OP_HALT);
+        p.writeLists.push_back({"w", u"w"});
+        p.maxListEvents = 1;
+        CHECK(gpu::cpuSimdProgramSupported(p));
+        CHECK(runWriteProgram(p, rt, target, 16));
+        CHECK(var->list->len == 0);
+    }
+    return g_fail;
+}
+
+int testAppendListLimit() {
+    if (!hostAvx2()) return 0;
+    Runtime rt;
+    Sprite sprite{&rt};
+    Target target{&rt, &sprite};
+    makeWriteTarget(rt, target, "w", {0});
+    Variable* var = target.lookupVariableById("w");
+    gpu::Program p;
+    op(p.code, gpu::OP_ITER);
+    pushF(p.code, 1.0f);
+    op(p.code, gpu::OP_ADD);
+    op(p.code, gpu::OP_LIST_APPEND, 0);
+    op(p.code, gpu::OP_HALT);
+    p.writeLists.push_back({"w", u"w"});
+    p.maxListEvents = 1;
+    CHECK(gpu::cpuSimdProgramSupported(p));
+
+    const uint32_t oldLimit = xyo_list_limit;
+    xyo_list_limit = 3;
+    const bool ok = runWriteProgram(p, rt, target, 16);
+    xyo_list_limit = oldLimit;
+    CHECK(ok);
+    CHECK(var->list->len == 3);
+    if (var->list->len == 3) {
+        CHECK(var->list->get0(1).asNumberUnchecked() == 1.0);
+        CHECK(var->list->get0(2).asNumberUnchecked() == 2.0);
+    }
+    return g_fail;
+}
+
 int testRuntimeWriteback() {
     if (!hostAvx2()) return 0;
     Runtime rt;
@@ -288,6 +423,8 @@ int test_gpu_cpu_simd_main() {
     testDirectExecutor();
     testRandomLanes();
     testListExecutor();
+    testCompactListWrites();
+    testAppendListLimit();
     testRuntimeWriteback();
     std::printf("gpu-cpu-simd: %d checks, %d failures\n",
                 g_checks, g_fail - before);

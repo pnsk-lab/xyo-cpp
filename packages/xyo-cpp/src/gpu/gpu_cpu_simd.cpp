@@ -655,8 +655,11 @@ bool cpuSimdExecParallel(ExecRequest& req) {
     if (eventPlan.size() != writeOps) return false;
     thread_local double* eventPayload = nullptr;
     thread_local size_t eventPayloadCap = 0;
-    if (eventPayloadStride) {
-        const size_t eventElems = size_t(req.lanes) * eventPayloadStride;
+    if (writeOps) {
+        // deleteall-only program は payload 幅 0 でも compact protocol を
+        // 使う。null + 0 への pointer arithmetic を避けて 1 要素確保する。
+        const size_t eventElems = std::max<size_t>(
+            1, size_t(req.lanes) * eventPayloadStride);
         if (eventPayloadCap < eventElems) {
             std::free(eventPayload);
             eventPayload = static_cast<double*>(
