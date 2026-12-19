@@ -1,6 +1,7 @@
-// xyo-cpp: LLVM 非依存の x86-64 JIT バックエンド。
-// xyo dialect（自前 SSA IR）を native::lowerNative で直接機械語化する。
-// LLVM 経路には一切触れず、環境変数 XYO_JIT_BACKEND=native でのみ選択。
+// xyo-cpp: LLVM 非依存の direct-lowering JIT バックエンド。
+// xyo dialect（自前 SSA IR）を、ネイティブでは x86-64 機械語、Emscripten
+// では WebAssembly バイナリへ直接 lowering する。LLVM 経路には一切触れず、
+// 環境変数 XYO_JIT_BACKEND=native でのみ選択。
 #include "../backend.hpp"
 
 #include <cstdio>
@@ -22,7 +23,10 @@
 #include "../aot_emit.hpp"  // JitPinned
 #include "exec_mem.hpp"
 #include "lower_native.hpp"
+#include "lower_native_wasm.hpp"
 #include "aot_native.hpp"
+#include "../../wasm/host_bridge.hpp"
+#include "../../wasm/hot_jit.hpp"
 
 namespace xyo {
 namespace {
@@ -106,6 +110,15 @@ public:
             }
             return {};
         }
+#if defined(__EMSCRIPTEN__)
+        // 最適化前の構造化 IR でも一度 lowering を試し、結果は保持する。
+        // これにより pipeline が WASM 未対応の形を作った場合でも、従来の
+        // scalar/warp repeat  subset は interpreter fallback へ落とさずに
+        // 実行できる。文字列リテラルは build 時に backend pinned 済み。
+        native::NativeWasmLowered unoptimizedWasmLowered =
+            native::lowerNativeWasm(m, entryName);
+#endif
+
         mlir::PassStats stats;
         // 小さな純粋手続き（sha256 の ROTR/SHR/AND 系）を呼出し側へ
         // inline してから標準 pipeline を回す。xyo.call は
@@ -135,6 +148,54 @@ public:
             dump && dump[0] == '1')
             std::fprintf(stderr, "%s\n", m.print().c_str());
         for (SStr* s : m.pinnedStrings) pinned.strings.push_back(s);
+
+#if defined(__EMSCRIPTEN__)
+        // Emscripten では x86-64 機械語を実行できないため、native backend
+        // は同じ xyo dialect を WASM バイナリへ直接 lowering する。標準
+        // pipeline 後の最適化 IR を優先し、未対応形だけなら事前に保持した
+        // 未最適化 lowering へ戻る。どちらも unsupported op なら compile
+        // failure で interpreter fallback（誤実行しない）。
+        native::NativeWasmLowered optimizedWasmLowered =
+            native::lowerNativeWasm(m, entryName);
+        native::NativeWasmLowered wasmLowered =
+            optimizedWasmLowered.ok ? std::move(optimizedWasmLowered)
+                                    : std::move(unoptimizedWasmLowered);
+        if (!wasmLowered.ok || wasmLowered.bytes.empty()) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native-wasm] fallback %s: %s\n",
+                             topId.c_str(), wasmLowered.error.c_str());
+            return {};
+        }
+        const int handle = wasm::instantiate(
+            wasmLowered.bytes.data(),
+            static_cast<int>(wasmLowered.bytes.size()), false);
+        if (handle < 0) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native-wasm] instantiate failed %s\n",
+                             topId.c_str());
+            return {};
+        }
+        auto hot = std::make_shared<wasm::HotCode>(handle,
+                                                   wasmLowered.slotIds);
+        hot->writableSlots = std::move(wasmLowered.writableSlots);
+        hot->usesStringHost = wasmLowered.usesStringHost;
+        auto wasmCompiled = std::make_unique<CompiledScript>();
+        wasmCompiled->wasm = std::move(hot);
+        wasmCompiled->mayYield = false;
+        wasmCompiled->cooperativeOnly = true;
+        wasmCompiled->mainThread = true;  // JS VM is not safe on workers.
+        wasmCompiled->shortSync = false;
+        wasmCompiled->lazy = false;
+        wasmCompiled->mlirFrontend = true;
+        if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+            dbg && dbg[0] == '1')
+            std::fprintf(stderr, "[native-wasm] compiled %s bytes=%zu opt=%d\n",
+                         topId.c_str(), wasmLowered.bytes.size(),
+                         optimizedWasmLowered.ok ? 1 : 0);
+        return wasmCompiled;
+#endif
 
         // 生成コード用の実行メモリ。スクリプトキャッシュはエンジン寿命
         // まで生きるので、このバックエンドが append-only で保持する。
