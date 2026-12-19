@@ -344,14 +344,7 @@ bool JitEngine::scanScriptForever(Blocks& blocks, const Block* top) {
     };
     push(top);
     while (!work.empty()) {
-        if (seen.size() > kSyncStrongLoopGraphLimit) {
-            if (std::getenv("XYO_JIT_SCAN_TRACE"))
-                std::fprintf(stderr,
-                             "[scan] top=%s limit=%zu seen=%zu strong=%d weak=%d\n",
-                             top->id.c_str(), kSyncStrongLoopGraphLimit,
-                             seen.size(), int(foundStrong), int(foundWeak));
-            return false;
-        }
+        if (seen.size() > kSyncStrongLoopGraphLimit) return false;
         const Block* b = work.back();
         work.pop_back();
         if (b->opcode == "control_forever" ||
@@ -373,11 +366,6 @@ bool JitEngine::scanScriptForever(Blocks& blocks, const Block* top) {
             }
         }
     }
-    if (std::getenv("XYO_JIT_SCAN_TRACE"))
-        std::fprintf(stderr,
-                     "[scan] top=%s seen=%zu strong=%d weak=%d\n",
-                     top->id.c_str(), seen.size(), int(foundStrong),
-                     int(foundWeak));
     return foundStrong ||
            (foundWeak && seen.size() <= kSyncWeakLoopGraphLimit);
 }

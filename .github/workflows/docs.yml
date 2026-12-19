@@ -56,8 +56,11 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      # `pnpm pack` は pnpm 組込みコマンド（tarball 作成）で package.json の
+      # "pack" スクリプトを実行しない。`run pack` で vp pack + copy-lib-assets
+      # を走らせ、dist-lib/ を生成して workspace 解決できるようにする。
       - name: Pack browser player library (vp pack)
-        run: pnpm --filter @xyo-cpp/browser-llvm-jit pack
+        run: pnpm --filter @xyo-cpp/browser-llvm-jit run pack
 
       - name: Build site
         run: pnpm --filter xyo-web build

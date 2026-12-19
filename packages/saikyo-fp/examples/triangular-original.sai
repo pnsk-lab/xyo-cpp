@@ -1,0 +1,9 @@
+r = x;
+for i in 0..100 {
+    if (i < 50) {
+        r = r + y;
+    } else {
+        r = r - y;
+    }
+}
+return r;

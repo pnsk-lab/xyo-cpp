@@ -3,7 +3,9 @@
 // 結果とレジスタ保存を検証する。
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "jit/native/lower_native.hpp"
 #include "jit/native/exec_mem.hpp"
@@ -120,6 +122,43 @@ struct Fixture {
     }
 };
 
+// 実行が stackless coroutine なら、scheduler と同じく完了まで resume して
+// ハンドルを破棄する（テストは scheduler を通さず entry を直接呼ぶため）。
+void driveCoro(const NativeLowered& l, JitCtx& ctx) {
+    if (!l.coro) return;
+    CHECK(l.coroResume != nullptr && l.coroDone != nullptr &&
+          l.coroDestroy != nullptr);
+    using ResumeFn = void (*)(void*);
+    using DoneFn = bool (*)(void*);
+    using DestroyFn = void (*)(void*);
+    auto resume = reinterpret_cast<ResumeFn>(l.coroResume);
+    auto done = reinterpret_cast<DoneFn>(l.coroDone);
+    auto destroy = reinterpret_cast<DestroyFn>(l.coroDestroy);
+    void* h = ctx.coroHandle;
+    CHECK(h != nullptr);
+    if (!h) return;
+    int guard = 0;
+    while (!done(h) && guard++ < 64) resume(h);
+    CHECK(done(h));
+    destroy(h);
+    CHECK(ctx.coroHandle == nullptr);
+    CHECK(ctx.coroFrame == nullptr);
+}
+
+// 環境変数を退避して一時的に設定する（テスト後に戻す）。
+struct ScopedEnv {
+    std::string name, old;
+    bool had = false;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* e = std::getenv(n)) { had = true; old = e; }
+        setenv(n, v, 1);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name.c_str(), old.c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+};
+
 } // namespace
 
 int test_lower_native_main() {
@@ -174,7 +213,10 @@ int test_lower_native_main() {
     }
 
     // ---- repeat ループ: x=0; repeat(5){ change x by 3 } → 15 ----
+    // 明示的に stackless coroutine 経路を強制し、entry への初回呼出し後は
+    // scheduler と同じく resume で完了まで駆動する。
     {
+        ScopedEnv coroEnv("XYO_NATIVE_CORO", "1");
         mlir::Module m2;
         auto* fn2 = m2.createFunction("loop_fn", {mlir::Type::ctx()});
         mlir::Builder b2(m2);
@@ -204,10 +246,12 @@ int test_lower_native_main() {
             ++g_checks; ++g_fail;
         } else {
             mem2.finalize();
+            CHECK(l2.coro);
             Fixture fx2;
             uint64_t dmg = invokeAndCheckRegs(
                 reinterpret_cast<Fn>(l2.entry), &fx2.ctx);
             CHECK(dmg == 0);
+            driveCoro(l2, fx2.ctx);
             Variable* var2 = fx2.thread->jitVarSlots[0];
             CHECK(var2 != nullptr);
             if (var2 && var2->value.isNumber()) {
@@ -215,6 +259,85 @@ int test_lower_native_main() {
                     ++g_checks; ++g_fail;
                     std::printf("FAIL repeat result: got %g want 15\n",
                                 cast::toNumber(var2->value));
+                } else {
+                    ++g_checks;
+                }
+            }
+        }
+    }
+
+    // ---- Phase 2: yielding procedure call (entry -> spin_fn) with a
+    // non-yielding helper procedure mixed in. spin_fn suspends in its loop;
+    // the entry lazily manages spin_fn's child frame through the call-site
+    // protocol (push/resume/release in JitCtx::coroFrames).
+    {
+        ScopedEnv coroEnv("XYO_NATIVE_CORO", "1");
+        mlir::Module m3;
+        // pure_fn(ctx): change x by 1; return
+        auto* pure = m3.createFunction("pure_fn", {mlir::Type::ctx()});
+        mlir::Builder bp(m3);
+        bp.setBlock(pure->body);
+        bp.setVar("vx", "x", bp.add(bp.getVar("vx", "x"), bp.cstNum(1)));
+        bp.createTerminator("func.return", {});
+        // spin_fn(ctx): repeat 5 { change x by 3; loop_yield; yield }; return
+        auto* spin = m3.createFunction("spin_fn", {mlir::Type::ctx()});
+        mlir::Builder bs(m3);
+        bs.setBlock(spin->body);
+        mlir::Op* loop = bs.create("xyo.repeat", {bs.cstNum(5)}, {});
+        mlir::Region* region = loop->addRegion();
+        mlir::Block* body = region->addBlock();
+        {
+            mlir::Builder nb(m3);
+            nb.setBlock(body);
+            nb.setVar("vx", "x", nb.add(nb.getVar("vx", "x"), nb.cstNum(3)));
+            nb.createTerminator("xyo.loop_yield", {});
+            nb.createTerminator("xyo.yield", {});
+        }
+        bs.createTerminator("func.return", {});
+        // entry_fn(ctx): x=0; call pure_fn; call spin_fn; call spin_fn; return
+        auto* entry = m3.createFunction("entry_fn", {mlir::Type::ctx()});
+        mlir::Builder be(m3);
+        be.setBlock(entry->body);
+        be.setVar("vx", "x", be.cstNum(0));
+        be.create("xyo.call", {}, {},
+                  {{"callee", mlir::Attr::str("pure_fn")}});
+        be.create("xyo.call", {}, {},
+                  {{"callee", mlir::Attr::str("spin_fn")}});
+        be.create("xyo.call", {}, {},
+                  {{"callee", mlir::Attr::str("spin_fn")}});
+        be.createTerminator("func.return", {});
+        CHECK(mlir::verify(m3));
+        mlir::PassStats stats;
+        mlir::runStandardPipeline(m3, &stats);
+        CHECK(mlir::verify(m3));
+
+        ExecMem mem3;
+        NativeLowered l3 = lowerNative(m3, "entry_fn", mem3);
+        if (!l3.ok) {
+            std::printf("FAIL lowerNative coro calls: %s\n",
+                        l3.error.c_str());
+            ++g_checks; ++g_fail;
+        } else {
+            mem3.finalize();
+            CHECK(l3.coro);
+            Fixture fx3;
+            uint64_t dmg = invokeAndCheckRegs(
+                reinterpret_cast<Fn>(l3.entry), &fx3.ctx);
+            CHECK(dmg == 0);
+            // spin_fn's first suspension lazily allocates its child handle
+            // and registers it in coroFrames.
+            CHECK(fx3.ctx.coroHandle != nullptr);
+            driveCoro(l3, fx3.ctx);
+            // Both child frames must have been released at their call sites.
+            CHECK(fx3.ctx.coroFrames == nullptr);
+            CHECK(fx3.ctx.coroDepth == 0);
+            Variable* var3 = fx3.thread->jitVarSlots[0];
+            CHECK(var3 != nullptr);
+            if (var3 && var3->value.isNumber()) {
+                if (cast::toNumber(var3->value) != 31.0) {
+                    ++g_checks; ++g_fail;
+                    std::printf("FAIL coro calls result: got %g want 31\n",
+                                cast::toNumber(var3->value));
                 } else {
                     ++g_checks;
                 }

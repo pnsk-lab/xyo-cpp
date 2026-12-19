@@ -217,7 +217,24 @@ public:
 
         auto cs = std::make_unique<CompiledScript>();
         cs->entry = reinterpret_cast<ScriptFn>(lowered.entry);
-        cs->mayYield = lowered.mayYield;
+        if (lowered.coro && lowered.coroResume && lowered.coroDone &&
+            lowered.coroDestroy) {
+            // Native stackless coroutine: same scheduler contract as the
+            // LLVM switched-resume path (coroHandle/coroFrame/coroFrameSize,
+            // coroResume/coroDone/coroDestroy, source revision + binding
+            // stamp validation and conservative GC scan of the heap frame).
+            cs->coroResume = reinterpret_cast<CompiledScript::CoroResume>(
+                lowered.coroResume);
+            cs->coroDone = reinterpret_cast<CompiledScript::CoroDone>(
+                lowered.coroDone);
+            cs->coroDestroy = reinterpret_cast<CompiledScript::CoroResume>(
+                lowered.coroDestroy);
+            cs->coroSourceBlocks = blocks;
+            cs->coroSourceRevision = blocks->revision();
+            cs->mayYield = true;
+        } else {
+            cs->mayYield = lowered.mayYield;
+        }
         // この lowering が生成する yield は全て協調的（warp budget 検査
         // または xyo_yield — どちらも fiber 不在では安全に no-op）。
         // 意味論 yield（非 warp ループの毎反復 yield・wait 等）を含む
@@ -230,12 +247,9 @@ public:
         cs->mlirFrontend = true;
         if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
             dbg && dbg[0] == '1')
-            std::fprintf(stderr, "[native] compiled %s (mayYield=%d)\n",
-                         topId.c_str(), int(cs->mayYield));
-        if (const char* ad = std::getenv("XYO_NATIVE_ADDRS");
-            ad && ad[0] == '1')
-            std::fprintf(stderr, "[native-addr] %s %p\n", topId.c_str(),
-                         (void*)lowered.entry);
+            std::fprintf(stderr, "[native] compiled %s (mayYield=%d coro=%d)\n",
+                         topId.c_str(), int(cs->mayYield),
+                         int(cs->coroResume != nullptr));
         return cs;
     }
 

@@ -79,7 +79,15 @@ public:
     void callAbs(const void* target);       // movabs rax,target; call rax
     void ret();
     void jmp(Label label);
+    void jmpReg(Reg r);                     // jmp *r (indirect tail jump)
     void jcc(Cond cc, Label label);
+    void repMovsq();                        // rep movsq (rsi -> rdi, rcx qwords)
+    // Stackless coroutine suspend/resume boundary: the resumed continuation
+    // has caller-saved GPR/XMM clobbered while callee-saved GPRs and frame
+    // slots are restored to their suspend-time values. Forget caller-saved
+    // register tags and slot-memory tags so post-resume reloads are emitted
+    // (callee-saved register tags stay valid).
+    void clobberCoroResume();
     void setcc(Cond cc, Reg r);             // setcc r8 (low byte of r)
     void movzx8to64(Reg dst, Reg src);      // movzbq dst, src8
     void movsxd(Reg dst, Reg src);          // movslq (sign-extend 32->64)

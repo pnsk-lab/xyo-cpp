@@ -84,6 +84,24 @@ int main(int argc, char** argv) {
                   needle->body == nullptr,
                   "ASCII comparison/search does not widen compact leaves");
     }
+    {
+        std::u16string base;
+        for (int i = 0; i < 96; ++i) base.push_back(char16_t('a' + i % 3));
+        std::u16string upperText = base;
+        for (char16_t& c : upperText) c = char16_t(c - 32);
+        SStr* lowerLong = SStr::create(base);
+        SStr* upperLong = SStr::create(upperText);
+        check(compareStringsCaseInsensitive(lowerLong, upperLong) == 0,
+              "long ASCII comparison crosses SIMD blocks");
+        std::u16string mutation = base;
+        mutation[47] = u'Z';
+        check(compareStringsCaseInsensitive(SStr::create(base),
+                                            SStr::create(mutation)) < 0,
+              "long ASCII comparison interior ordering");
+        check(sstrContains(SStr::create(base + u"-X" + base),
+                           SStr::create(u"x")),
+              "long ASCII single-character contains");
+    }
 
     SStr* joined = sstrConcat(u"caf\u00e9", u"!");
     check(joined->isLatin1() == compact, "compact flat concatenation");

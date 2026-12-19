@@ -1,0 +1,1 @@
+for i in 0..w { t=x+y; x=y; y=t; } return x;

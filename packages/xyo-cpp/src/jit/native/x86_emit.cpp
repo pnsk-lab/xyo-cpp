@@ -520,6 +520,26 @@ void Emitter::jmp(Label label) {
     emitRel32(li);
 }
 
+void Emitter::jmpReg(Reg r) {
+    // jmp r/m64: FF /4
+    rex(false, false, false, ext(idx(r)));
+    u8(0xFF);
+    modrmRR(4, idx(r));
+    resetSym();
+}
+
+void Emitter::repMovsq() {
+    // rep movsq (F3 48 A5): [rdi..] <- [rsi..], rcx qwords. DF=0 per SysV ABI.
+    symClobberReg(Reg::rsi);
+    symClobberReg(Reg::rdi);
+    symClobberReg(Reg::rcx);
+    u8(0xF3);
+    u8(0x48);
+    u8(0xA5);
+}
+
+void Emitter::clobberCoroResume() { symClobberCall(); }
+
 void Emitter::jcc(Cond cc, Label label) {
     int32_t li = -1 - label.pos;
     assert(li >= 0 && li < static_cast<int32_t>(labelPos_.size()));

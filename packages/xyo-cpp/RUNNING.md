@@ -255,6 +255,15 @@ latency if code frequently requests `view()`; compare workloads before
 changing the default.
 
 
+### x86 SIMD string kernels
+
+On AVX2-capable x86-64 hosts, long string ASCII detection, exact and
+case-insensitive comparisons, and single-character ASCII `contains` scans use
+runtime-dispatched 256-bit SIMD kernels. Binaries still run on baseline
+x86-64 through the scalar fallback. Set `XYO_STRING_AVX2=0` to disable the
+kernels for paired A/B benchmarks.
+
+
 ### Experimental short-string interning
 
 XYO_STRING_SHORT_INTERN=1 (or --string-short-intern=on) enables a bounded

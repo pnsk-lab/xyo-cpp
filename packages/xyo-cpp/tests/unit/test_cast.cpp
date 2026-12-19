@@ -633,6 +633,33 @@ static void test_case_insensitive() {
     CHECK_EQ(lo.size(), 2);
     CHECK_EQ(lo[0], u'i');
     CHECK_EQ(lo[1], 0x0307);
+
+    // AVX2/SSE フォールバック共通: 16/32 要素境界をまたぐ長い ASCII 列。
+    std::u16string base;
+    for (int i = 0; i < 160; ++i) base.push_back(char16_t('a' + i % 3));
+    std::u16string upper = base;
+    for (char16_t& c : upper) c = char16_t(c - 32);
+    CHECK_EQ(compareStringsCaseInsensitive(base, upper), 0);
+    for (size_t pos : {size_t(0), size_t(15), size_t(16), size_t(31),
+                       size_t(32), size_t(33), size_t(127)}) {
+        std::u16string x = base, y = base;
+        x[pos] = u'a';
+        y[pos] = u'B';
+        CHECK(compareStringsCaseInsensitive(x, y) < 0);
+        CHECK(compareStringsCaseInsensitive(y, x) > 0);
+    }
+    // ASCII fold compatible な非 ASCII 混在でも、上位ビット列を畳まない。
+    std::u16string mixedA = base + u"東京HELLO" + base;
+    std::u16string mixedB = base + u"東京hello" + base;
+    CHECK_EQ(compareStringsCaseInsensitive(SStr::create(mixedA),
+                                           SStr::create(mixedB)), 0);
+    std::u16string highA = base + char16_t(0x8000) + u"A";
+    std::u16string highB = base + char16_t(0x8000) + u"a";
+    CHECK_EQ(compareStringsCaseInsensitive(SStr::create(highA),
+                                           SStr::create(highB)), 0);
+    std::u16string hay = base + u"needle-X" + base;
+    CHECK(sstrContains(hay, std::u16string_view(u"x")));
+    CHECK(!sstrContains(hay, std::u16string_view(u"q")));
 }
 
 static void test_gc() {

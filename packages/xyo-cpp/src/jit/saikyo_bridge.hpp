@@ -1,6 +1,6 @@
 // xyo-cpp: Project SAIKYO 解析ライブラリへの no-exception ブリッジ。
 //
-// SAIKYO（third_party/saikyo）は例外を使うため `-fexceptions` で別ライブラリ
+// SAIKYO（monorepo の packages/saikyo-fp）は例外を使うため `-fexceptions` で別ライブラリ
 // としてコンパイルされる（CMake の saikyo_bridge）。このヘッダは例外を
 // 伝えない C++ API を公開し、すべての失敗は std::optional / エラー文字列で
 // 返る。ホスト側（-fno-exceptions）から安全に呼べる。

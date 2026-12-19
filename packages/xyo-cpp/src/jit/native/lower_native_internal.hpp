@@ -115,6 +115,26 @@ uint64_t xyo_list_contents(xyo::JitCtx*, xyo::Variable*);
 int32_t xyo_wait_should_yield(xyo::JitCtx*);
 void xyo_bcastwait_begin_v(xyo::JitCtx*, uint64_t);
 int32_t xyo_bcastwait_step(xyo::JitCtx*);
+void xyo_empty_repeat_begin(xyo::JitCtx*, double);
+int32_t xyo_empty_repeat_step(xyo::JitCtx*);
+// ---- blocking direct helpers (Fiber-less begin / step / yield forms) ----
+void xyo_mot_glidebegin_xy(xyo::JitCtx*, uint64_t, uint64_t, uint64_t);
+void xyo_mot_glidebegin_to(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_mot_glidestep(xyo::JitCtx*);
+void xyo_looks_backdropbegin(xyo::JitCtx*, uint64_t);
+int32_t xyo_looks_backdropstep(xyo::JitCtx*);
+void xyo_looks_saybegin(xyo::JitCtx*, uint64_t, uint64_t);
+void xyo_looks_thinkbegin(xyo::JitCtx*, uint64_t, uint64_t);
+void xyo_sns_askbegin(xyo::JitCtx*, uint64_t);
+int32_t xyo_snd_playbegin(xyo::JitCtx*, uint64_t);
+int32_t xyo_music_playnote_begin(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_playdrum_begin(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_mididrum_begin(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_music_rest_begin(xyo::JitCtx*, uint64_t);
+int32_t xyo_snd_seteffect_begin(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_snd_changeeffect_begin(xyo::JitCtx*, uint64_t, uint64_t);
+int32_t xyo_snd_setvolume_begin(xyo::JitCtx*, uint64_t);
+int32_t xyo_snd_changevolume_begin(xyo::JitCtx*, uint64_t);
 // ---- compat / 手続き ----
 void xyo_rt_setarg(const void*, const char*, uint64_t);
 uint64_t xyo_rt_compat(xyo::JitCtx*, const void*);
@@ -137,6 +157,49 @@ int32_t intExactOk(uint64_t bits, int32_t nonNeg);
 } // namespace xyo::native_detail
 
 namespace xyo::native {
+
+// Blocking direct helpers whose Fiber implementation yields internally.
+// Native coroutine lowering expands them to begin/step/(suspend) form
+// (mirroring lower_llvm.cpp emitCoroBlockingDirect).
+enum class CoroBlockingDirect {
+    None,
+    GlideXY,
+    GlideTo,
+    BackdropWait,
+    SaySecs,
+    ThinkSecs,
+    AskWait,
+    PlayWait,
+    MusicPlayNote,
+    MusicPlayDrum,
+    MusicMidiDrum,
+    MusicRest,
+    SndSetEffect,
+    SndChangeEffect,
+};
+
+inline CoroBlockingDirect coroBlockingDirectOf(const std::string& sym) {
+    if (sym == "xyo_mot_glidexy") return CoroBlockingDirect::GlideXY;
+    if (sym == "xyo_mot_glideto") return CoroBlockingDirect::GlideTo;
+    if (sym == "xyo_looks_switchbackdropwait")
+        return CoroBlockingDirect::BackdropWait;
+    if (sym == "xyo_looks_saysecs") return CoroBlockingDirect::SaySecs;
+    if (sym == "xyo_looks_thinksecs") return CoroBlockingDirect::ThinkSecs;
+    if (sym == "xyo_sns_askwait") return CoroBlockingDirect::AskWait;
+    if (sym == "xyo_snd_playwait") return CoroBlockingDirect::PlayWait;
+    if (sym == "xyo_music_playnote")
+        return CoroBlockingDirect::MusicPlayNote;
+    if (sym == "xyo_music_playdrum")
+        return CoroBlockingDirect::MusicPlayDrum;
+    if (sym == "xyo_music_mididrum")
+        return CoroBlockingDirect::MusicMidiDrum;
+    if (sym == "xyo_music_rest") return CoroBlockingDirect::MusicRest;
+    if (sym == "xyo_snd_seteffect")
+        return CoroBlockingDirect::SndSetEffect;
+    if (sym == "xyo_snd_changeeffect")
+        return CoroBlockingDirect::SndChangeEffect;
+    return CoroBlockingDirect::None;
+}
 
 constexpr uint64_t kNanBits = static_cast<uint64_t>(val::kNan);
 constexpr uint64_t kFalseBits = static_cast<uint64_t>(val::kFalse);
@@ -269,6 +332,16 @@ struct Shared {
     AotScriptOut* aotScript = nullptr;
     // isOriginal target の index（BlockCached slot キー "ti\x01blockId" 用）。
     uint32_t aotTargetIndex = 0;
+    // ---- native stackless coroutine ----
+    // true: native coroutine lowering is enabled for this module/entry.
+    // coroFn marks every function that is lowered as a stackless coroutine
+    // (the entry root plus reachable procedures that can suspend directly or
+    // through a call).  fnFrameSize holds each coroutine function's probe
+    // pass FRAME so the real emit pass can emit suspend-site immediates and
+    // verify the layout.
+    bool coroEntry = false;
+    std::unordered_map<std::string, bool> coroFn;
+    std::unordered_map<std::string, uint32_t> fnFrameSize;
 };
 
 // インライン展開のネスト上限。callee 適格性は非再帰が保証されている
@@ -325,6 +398,24 @@ struct Lowerer {
     bool voluntaryYield = false;
     bool warpFn = false;    // 手続き定義が warp（isWarp を昇格・復元）
     unsigned argBase = 1;   // reporter 手続きは 2（ret slot 分）
+    // ---- native stackless coroutine ----
+    // coroFn はこの関数がコルーチン化されているとき真（entry または
+    // suspend し得る手続き）。suspend 点はフレームスナップショットを heap
+    // の NativeCoroFrame へ写してから coroSuspendRet（done を立てない
+    // epilogue）へ jump する。coroSelfSlot はこの起動の own handle を保持
+    // するフレームスロット（entry は初回先頭で確保、手続きは初回 suspend
+    // 時に遅延確保）。
+    bool coroFn = false;
+    bool coroIsEntry = false;
+    uint32_t coroFrameBytes = 0;
+    bool coroHasRegions = false;  // r12-r14 を保存/復元する
+    bool coroUsesR15 = false;     // r15（yield カウンタ）を保存/復元する
+    int32_t coroSelfSlot = 0;     // own handle slot
+    Emitter::Label coroResumeBB;   // resolve block（resume入口）のラベル
+    Emitter::Label coroBodyStart;  // 初回実行の本体入口
+    Emitter::Label coroSuspendRet; // suspend 用 epilogue（done を立てない）
+    const std::unordered_map<std::string, Emitter::Label>* fnResumeLabels =
+        nullptr;                   // coroFn の resume wrapper ラベル
     // ---- warp ループの 64 反復チャンク展開（emitChunkedRepeat） ----
     // 0 でない間: xyo.loop_yield(warp) / xyo.warp_yield の検査は emit せず
     // 純粋な pass-through になる（63 コピー）。最終コピーでは 1 に戻し、
@@ -2658,15 +2749,12 @@ struct Lowerer {
             return;
         }
         if (n.compare(0, 9, "xyo.list.") == 0) {
-            const std::string id(op.attrStr("id"));
-            if (!id.empty()) {
-                // リスト var のスロットは既存のものだけ消す（まだ
-                // 採番されていなければ転送エントリも無い）。
-                const std::string key =
-                    id + "\x1f" + std::string(op.attrStr("name"));
-                auto it = sh->slotIndex.find(key);
-                if (it != sh->slotIndex.end()) varFw.erase(it->second);
-            }
+            // リスト helper は遅延生成等で値を書き換え得る。以前は
+            // 誤ったキー書式（slotFor は id + '\x03' + name + kind）で
+            // 該当スロットを消そうとしていたが一度も一致していなかった。
+            // 実行時の id→name フォールバックで別スロットが同一 Variable
+            // を指す可能性もあるため、安全側で全クリアする。
+            varFwClear();
         }
     }
 
@@ -2689,6 +2777,10 @@ struct Lowerer {
     void emitForEach(mlir::Op& op);
     void emitWarpYield(mlir::Op& op);
     void emitLoopYield(mlir::Op& op);
+    /// Stackless coroutine suspend: save callee-saved regs + local frame to
+    /// ctx->coroHandle and jump to coroSuspendRet. `resume` is the label bound
+    /// right after this sequence (its runtime address is stored in the frame).
+    void emitCoroSuspend(Emitter::Label resume);
     void emitStop(mlir::Op& op);
     void emitWaitUntil(mlir::Op& op);
     void emitBcastWait(mlir::Op& op);
@@ -2739,11 +2831,19 @@ void computeLsaAlloc(mlir::Module::Function* mf, mlir::Op& loopOp,
                      const Shared* sh);
 
 // ---- 関数/parfor 本体の emit ----
-bool emitOneFunction(Emitter& e, Shared& sh,
-                     const std::unordered_map<std::string, Emitter::Label>& labels,
-                     const mlir::Module::Function& mf,
-                     bool emitSlotInits, std::string* error,
-                     bool* outMayYield, bool* outVoluntary);
+struct EmitFrameInfo {
+    int32_t frame = 0;
+    int32_t nPush = 0;
+    bool hasRegions = false;
+    bool usesR15 = false;
+};
+bool emitOneFunction(
+    Emitter& e, Shared& sh,
+    const std::unordered_map<std::string, Emitter::Label>& labels,
+    const std::unordered_map<std::string, Emitter::Label>& resumeLabels,
+    const mlir::Module::Function& mf, bool emitSlotInits, bool isEntry,
+    std::string* error, bool* outMayYield, bool* outVoluntary,
+    EmitFrameInfo* outFrame = nullptr);
 bool emitParForBody(Emitter& e, Shared& sh, mlir::Region* region,
                     std::string* error);
 

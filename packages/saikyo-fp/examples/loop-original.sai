@@ -1,0 +1,5 @@
+r = x;
+for i in 0..1000000000 {
+    r = r + y;
+}
+return r;

@@ -1,0 +1,3 @@
+r = x;
+for i in 0..y { r = r + z; }
+return r;
