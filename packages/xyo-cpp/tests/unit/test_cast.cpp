@@ -720,6 +720,7 @@ extern int test_saikyo_main();
 extern int test_saikyo_interp_main();
 extern int test_x86_emit_main();
 extern int test_lower_native_main();
+extern int test_gpu_cpu_simd_main();
 int main() {
     // A small isolated executable-mode check for the opt-in LLVM coroutine.
     // Most other tests explicitly require the legacy Fiber JIT; those tests
@@ -845,13 +846,14 @@ int main() {
     int saikyoInterpFail = test_saikyo_interp_main();
     int x86EmitFail = test_x86_emit_main();
     int lowerNativeFail = test_lower_native_main();
+    int gpuCpuSimdFail = test_gpu_cpu_simd_main();
     return (g_fail + e2eFail + penFail + aotFail + wasmEmitFail +
             wasmCompileFail + minifyFail + depsFail + analysisFail + complexityFail + parforFail + penHoistFail + rewriteFail +
             parallelStringsFail + schedulerFail + matpowFail + dpFail +
             equalityLiteralFail + colorFastFail + motionNumericFail + slotHoistFail +
             listCodegenBoundsFail + nanCodegenFail + literalContextFail + numericPromotionFail + typeProfileFail + dangerFail + listStringInternFail +
             glChunkPlanFail + scratchCompatFail + listLimitFail + listReadMemoFail + sstrConsFail + gcPoolFail +
-            optFlagsFail + layqFail + mlirFail + saikyoFail + saikyoInterpFail + x86EmitFail + lowerNativeFail + optimizeFail)
+            optFlagsFail + layqFail + mlirFail + saikyoFail + saikyoInterpFail + x86EmitFail + lowerNativeFail + optimizeFail + gpuCpuSimdFail)
                ? 1
                : 0;
 }

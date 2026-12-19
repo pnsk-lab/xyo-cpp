@@ -303,6 +303,16 @@ struct ExecRequest {
     // 結果（executed=true のとき有効）: laneOut フラット double 配列
     // laneOutStride(nWb) × lanes — 呼出し側が走査して書き戻す。
     const double* laneOut = nullptr;         // GPU 側で readback 済み領域
+    // CPU SIMD executor の compact list event 出力。kind/listIndex は
+    // straight-line bytecode から静的に復元でき、ここには lane 昇順の
+    // payload（append=value, replace/insert=index,value, delete=index,
+    // deleteall=なし）だけを lane ごと compactListEventStride 幅で並べる。
+    bool compactListEvents = false;
+    // straight-line subset では位置/pen/変数の中間レーン writeback が
+    // 観測不能なため、最終レーンだけを走査すればよいことを示す。
+    bool laneStateOnlyFinal = false;
+    const double* compactListEventData = nullptr;
+    uint32_t compactListEventStride = 0;
     uint32_t nRecords = 0;                   // 描画された総ストローク数
     bool overflow = false;                   // レコード溢れ（→CPU へ）
     bool executed = false;

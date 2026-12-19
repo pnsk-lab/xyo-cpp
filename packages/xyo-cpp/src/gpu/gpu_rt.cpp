@@ -23,6 +23,7 @@
 #include "../engine/runtime.hpp"
 #include "../model/target.hpp"
 #include "../model/variable.hpp"
+#include "gpu_cpu_simd.hpp"
 #include "gpu_isa.hpp"
 #include "gpu_vulkan.hpp"
 #include "gpu_webgpu.hpp"
@@ -44,6 +45,43 @@ uint32_t flagAt(const double* lo, size_t stride, uint32_t lane) {
 uint32_t maskAt(const double* lo, size_t stride, uint32_t lane,
                 uint32_t wbIdx) {
     return uint32_t(lo[size_t(lane) * stride + kWbMaskOff + wbIdx / 32]);
+}
+
+struct CompactWriteOp {
+    uint32_t kind = 0;
+    uint32_t target = 0;
+    uint32_t payloadWidth = 0;
+};
+
+uint32_t compactPayloadWidth(uint32_t kind) {
+    return kind == 0 || kind == 3 ? 1u : (kind == 1 || kind == 2 ? 2u : 0u);
+}
+
+// CPU SIMD executor は straight-line bytecode の書込み op 列が静的に
+// 一意なので、kind/listIndex を event payload へ重複して書かない。
+// ここで同じ走査をして適用時の解釈へ使う。
+bool scanCompactWriteOps(const gpu::Program& p,
+                         std::vector<CompactWriteOp>& ops,
+                         uint32_t& payloadStride) {
+    ops.clear();
+    payloadStride = 0;
+    for (size_t pc = 0; pc + 1 < p.code.size(); pc += 2) {
+        uint32_t kind;
+        switch (p.code[pc]) {
+        case gpu::OP_LIST_APPEND: kind = 0; break;
+        case gpu::OP_LIST_REPLACE: kind = 1; break;
+        case gpu::OP_LIST_INSERT: kind = 2; break;
+        case gpu::OP_LIST_DELETE: kind = 3; break;
+        case gpu::OP_LIST_DELETEALL: kind = 4; break;
+        default: continue;
+        }
+        const uint32_t target = p.code[pc + 1];
+        if (target >= p.writeLists.size()) return false;
+        const uint32_t width = compactPayloadWidth(kind);
+        ops.push_back({kind, target, width});
+        payloadStride += width;
+    }
+    return true;
 }
 
 // 変数の非破壊的解決（生成しない）。未解決は nullptr。
@@ -174,9 +212,6 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     static const bool dbg = std::getenv("XYO_GPU_DEBUG") != nullptr;
     if (disabled || !progPtr || !c || !c->runtime || !c->target)
         return 0;
-    if (c->runtime->renderer &&
-        !c->runtime->renderer->gpuComputeAllowed())
-        return 0;
     const gpu::Program& p = *static_cast<const gpu::Program*>(progPtr);
     Runtime* rt = c->runtime;
     Target* t = c->target;
@@ -186,7 +221,14 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     if (!c->isWarp) return 0;
     // stage は setXY no-op、dragging 中は移動拒否 — 意味論が違うため
     if (t->isStage || t->dragging) return 0;
-    if (!rt->renderer && !gpu::vulkanExecSupported()) return 0;
+    const bool cpuSimdCandidate = gpu::cpuSimdProgramSupported(p);
+    // CPU SIMD は GPU device/context を使わないため、software GL を
+    // 避ける gpuComputeAllowed の性能判定で落とさない。
+    if (!cpuSimdCandidate && c->runtime->renderer &&
+        !c->runtime->renderer->gpuComputeAllowed())
+        return 0;
+    if (!rt->renderer && !gpu::vulkanExecSupported() && !cpuSimdCandidate)
+        return 0;
     // 高コストなリストスナップショット構築より前に、pen 状態だけで
     // 確定する拒否条件を判定する（pen 付き CPU ループの毎回の無駄を防ぐ）。
     if (t->penState) {
@@ -621,12 +663,16 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     // headless/Windows では Vulkan compute executor（ストロークは
     // 描画しない — headless の CPU フォールバックと同じ観測結果）。
     const auto timeSnap1 = std::chrono::steady_clock::now();
+    // straight-line numeric/list subset は GPU dispatch/readback を介さず、
+    // AVX2 CPU SIMD で先に実行する。対象外・実行失敗時のみ GL/Vulkan/WebGPU。
+    bool execOk = cpuSimdCandidate && gpu::cpuSimdExecParallel(req);
 #if defined(__EMSCRIPTEN__)
-    bool execOk = gpu::webgpuExecParallel(req, rt);
+    if (!execOk) execOk = gpu::webgpuExecParallel(req, rt);
 #else
-    bool execOk = rt->renderer
-                      ? rt->renderer->gpuExecParallel(req)
-                      : gpu::vulkanExecParallel(req);
+    if (!execOk)
+        execOk = rt->renderer
+                     ? rt->renderer->gpuExecParallel(req)
+                     : gpu::vulkanExecParallel(req);
 #endif
     const auto timeExec1 = std::chrono::steady_clock::now();
     if (std::getenv("XYO_GPU_TIMING")) {
@@ -650,13 +696,24 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     if (dbg)
         std::fprintf(stderr, "xyo-gpu: executed %u lanes\n", lanes);
     // list append 出力の検証を全件先に済ませる（不正なら副作用なしで CPU）。
-    const size_t stride =
-        gpu::laneOutStride(req.nWb, req.maxListEvents);
+    const size_t stride = req.compactListEvents
+        ? gpu::laneOutStride(req.nWb, 0)
+        : gpu::laneOutStride(req.nWb, req.maxListEvents);
     const double* lo = req.laneOut;
     const uint32_t listCountOff = gpu::laneOutListCountOffset(nWb);
     const uint32_t listEventsOff = gpu::laneOutListEventsOffset(nWb);
+    std::vector<CompactWriteOp> compactOps;
+    uint32_t compactStride = 0;
+    if (req.compactListEvents) {
+        if (!scanCompactWriteOps(p, compactOps, compactStride) ||
+            compactStride != req.compactListEventStride ||
+            (compactStride && !req.compactListEventData))
+            return 0;
+        for (const CompactWriteOp& op : compactOps)
+            if (op.target >= writeListPtrs.size()) return 0;
+    }
     std::unordered_map<uint64_t, uint32_t> snapSeen;
-    if (req.maxListEvents > 0) {
+    if (!req.compactListEvents && req.maxListEvents > 0) {
         for (uint32_t l = 0; l < lanes; ++l) {
             double cd = lo[size_t(l) * stride + listCountOff];
             if (!std::isfinite(cd) || cd < 0.0 ||
@@ -741,7 +798,9 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     // 位置は成分別の最終ライタ（集約 dirty では他成分の古い値が
     // 復活し得るため）。
     int lastX = -1, lastY = -1;
-    for (uint32_t l = lanes; l-- > 0 && (lastX < 0 || lastY < 0);) {
+    const uint32_t stateScans = req.laneStateOnlyFinal ? 1 : lanes;
+    for (uint32_t scan = stateScans; scan-- > 0 && (lastX < 0 || lastY < 0);) {
+        const uint32_t l = req.laneStateOnlyFinal ? lanes - 1 : scan;
         uint32_t fl = flagAt(lo, stride, l);
         if (lastX < 0 && (fl & gpu::kLaneFlagX)) lastX = int(l);
         if (lastY < 0 && (fl & gpu::kLaneFlagY)) lastY = int(l);
@@ -759,7 +818,8 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     // 方向: 最終ライタのレーン
     {
         int lastDir = -1;
-        for (uint32_t l = lanes; l-- > 0;) {
+        for (uint32_t scan = stateScans; scan-- > 0;) {
+            const uint32_t l = req.laneStateOnlyFinal ? lanes - 1 : scan;
             if (flagAt(lo, stride, l) & gpu::kLaneFlagDirection) {
                 lastDir = int(l);
                 break;
@@ -780,7 +840,8 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
             gpu::kLaneFlagSize, gpu::kLaneFlagHue, gpu::kLaneFlagSat,
             gpu::kLaneFlagBri, gpu::kLaneFlagTransp};
         bool any = false;
-        for (uint32_t l = lanes; l-- > 0;) {
+        for (uint32_t scan = stateScans; scan-- > 0;) {
+            const uint32_t l = req.laneStateOnlyFinal ? lanes - 1 : scan;
             uint32_t fl = flagAt(lo, stride, l);
             if (lastPd < 0 && (fl & kFPdDirty)) lastPd = int(l);
             if (lastColN < 0 && (fl & kFColN)) lastColN = int(l);
@@ -839,7 +900,8 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
         const uint32_t mw = (req.nWb + 31) / 32;
         const size_t wbOff = kWbMaskOff + mw;
         for (uint32_t i = 0; i < req.nWb; ++i) {
-            for (uint32_t l = lanes; l-- > 0;) {
+            for (uint32_t scan = stateScans; scan-- > 0;) {
+                const uint32_t l = req.laneStateOnlyFinal ? lanes - 1 : scan;
                 if (maskAt(lo, stride, l, i) & (1u << (i % 32))) {
                     double v = lo[size_t(l) * stride + wbOff + i];
                     // Scratch の NaN は単一表現へ正規化する（CPU 演算と同様）
@@ -853,7 +915,82 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     // リスト書込みイベント: 論理反復順（lane 昇順、レーン内イベント順）
     // に CPU で適用する。同一リストの読み書きは privateLists 側で
     // lane 専用状態として処理済みなので、ここには現れない。
-    if (req.maxListEvents > 0 && !writeListPtrs.empty()) {
+    if (req.compactListEvents && !writeListPtrs.empty()) {
+        // 最も多い「各レーンが同じリストへ 1 回 append」は順序が
+        // そのまま連続する。ensure を 1 回にして lane-major payload を
+        // 直接書き込み、イベント適用ループ自身のメモリ帯域を避ける。
+        bool applied = false;
+        if (compactOps.size() == 1 && compactOps[0].kind == 0) {
+            SList* list = writeListPtrs[compactOps[0].target];
+            uint64_t accepted64 = lanes;
+            if (xyo_list_limit) {
+                accepted64 = list->len >= xyo_list_limit
+                    ? 0 : uint64_t(xyo_list_limit - list->len);
+                if (accepted64 > lanes) accepted64 = lanes;
+            }
+            const uint64_t capRoom = UINT32_MAX - uint64_t(list->len);
+            if (accepted64 > capRoom) accepted64 = capRoom;
+            const uint32_t accepted = uint32_t(accepted64);
+            if (!list->extra) {
+                gpuListCacheInvalidate(list);
+                list->ensure(list->len + accepted);
+                ir::beginSourceListContentWrite();
+                Value* dst = list->items + list->len;
+                for (uint32_t i = 0; i < accepted; ++i) {
+                    const double value =
+                        req.compactListEventData[size_t(i) * compactStride];
+                    dst[i] = Value::numCanonical(value);
+                }
+                list->len += accepted;
+                ir::endSourceListContentWrite();
+                if (lanes) list->monitorDirty = true;
+                applied = true;
+            }
+        }
+        if (!applied) {
+            for (uint32_t l = 0; l < lanes; ++l) {
+                const double* data = req.compactListEventData +
+                                     size_t(l) * compactStride;
+                for (const CompactWriteOp& op : compactOps) {
+                    SList* list = writeListPtrs[op.target];
+                    switch (op.kind) {
+                    case 0:
+                        gpuListCacheInvalidate(list);
+                        list->push(Value::numCanonical(data[0]));
+                        list->monitorDirty = true;
+                        break;
+                    case 1: {
+                        const double idx = data[0], value = data[1];
+                        rt::listReplace(list, Value::num(idx),
+                                        Value::numCanonical(value));
+                        const int32_t ri =
+                            cast::listIndex(Value::num(idx), list->len);
+                        if (ri >= 0 && size_t(ri) < list->len)
+                            gpuListCacheApplyReplace(
+                                list, idx, list->get0(uint32_t(ri)));
+                    } break;
+                    case 2:
+                        gpuListCacheInvalidate(list);
+                        rt::listInsert(list, Value::num(data[0]),
+                                       Value::numCanonical(data[1]));
+                        break;
+                    case 3:
+                        gpuListCacheInvalidate(list);
+                        rt::listDelete(list, Value::num(data[0]));
+                        break;
+                    case 4:
+                        gpuListCacheInvalidate(list);
+                        rt::listDeleteAll(list);
+                        list->monitorDirty = true;
+                        break;
+                    default:
+                        break;
+                    }
+                    data += op.payloadWidth;
+                }
+            }
+        }
+    } else if (req.maxListEvents > 0 && !writeListPtrs.empty()) {
         for (uint32_t l = 0; l < lanes; ++l) {
             const double* laneBase = lo + size_t(l) * stride;
             uint32_t cnt = uint32_t(laneBase[listCountOff]);
@@ -900,7 +1037,6 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
             }
         }
     }
-
     // lane 専用可変リスト: 最終レーンの最終状態を書き戻す。
     if (req.nPrivateLists) {
         const size_t pstride = gpu::kPrivateListCap + 1;
