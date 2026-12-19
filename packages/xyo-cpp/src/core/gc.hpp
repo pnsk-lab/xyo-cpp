@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -95,6 +96,48 @@ private:
     }
     std::vector<uintptr_t> slots_;
     size_t size_ = 0;
+};
+
+/// MemBalancer ("Optimal heap limits for reducing browser memory use") の
+/// 簡略実装。前回収集後に確保した量・時間と、今回収集開始時点のヒープ量・時間から
+/// 割当速度/回収速度を指数平滑し、次回のヒープ閾値を
+/// `live + sqrt(live * allocation-rate / (c * collection-rate))` で求める。
+/// c は大きいほどヒープを小さく GC を頻繁にする調整パラメータで、
+/// 既定値は V8 の memory_balancer_c_value と同じ 3e-10。
+class GcMemBalancer {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr double kDefaultTuningFactor = 3e-10;
+    GcMemBalancer();
+    explicit GcMemBalancer(Clock::time_point allocationStart);
+
+    void setTuningFactor(double c) {
+        if (c > 0.0) tuningFactor_ = c;
+    }
+
+    /// 回収終了時の生存バイト数から次回閾値（live+ゴミ許容量の絶対値）を返す。
+    /// bytesAtCollectionStart は回収開始時点の bytesAllocated_（live+未回収ゴミ）。
+    size_t finishCollection(size_t liveBytes, size_t bytesAtCollectionStart,
+                            Clock::time_point gcStart, Clock::time_point gcEnd,
+                            size_t minBytes, size_t maxBytes);
+
+private:
+    static constexpr size_t kMinExtraBytes = 2u << 20;
+    static constexpr double kAllocationSmoothFactor = 0.95;
+    static constexpr double kCollectionSmoothFactor = 0.5;
+    static double smooth(double previous, double current, double factor) {
+        return previous >= 0.0
+            ? previous * factor + current * (1.0 - factor)
+            : current;
+    }
+
+    Clock::time_point allocationStart_;
+    size_t lastLiveBytes_ = 0;
+    double tuningFactor_ = kDefaultTuningFactor;
+    double allocationBytesSmoothed_ = -1.0;
+    double allocationSecondsSmoothed_ = -1.0;
+    double collectionBytesSmoothed_ = -1.0;
+    double collectionSecondsSmoothed_ = -1.0;
 };
 
 class Gc {
@@ -279,8 +322,9 @@ private:
     std::vector<GcHeader*> pending_;
     std::atomic<size_t> bytesAllocated_{0};
     size_t minThreshold_ = 8 << 20;   // XYO_GC_THRESHOLD (MiB) で上書き可
-    size_t threshold_ = 8 << 20;   // 8MiB 起点（ファイバ走査修正後も
-                                  // 文字列ループの collect 回数が支配的だったため）
+    size_t maxThreshold_ = ~size_t(0);   // XYO_GC_MAX_HEAP (MiB) で上限指定可
+    size_t threshold_ = 8 << 20;   // 初回は 8MiB、以後 MemBalancer が更新
+    GcMemBalancer memBalancer_;
     size_t collectCount_ = 0;      // collect 実施回数（診断用）
     uintptr_t lastPage_ = ~uintptr_t(0);   // pageSet_ 挿入の間引き用
     std::atomic<bool> collecting_{false};
