@@ -5,9 +5,7 @@
   "packageManager": "pnpm@12.6.0",
   "scripts": {
     "dev:web": "pnpm --filter xyo-web dev",
-    "build:web": "pnpm --filter xyo-cpp-docs build && pnpm --filter xyo-web build",
-    "dev:docs": "pnpm --filter xyo-cpp-docs dev",
-    "build:docs": "pnpm --filter xyo-cpp-docs build",
+    "build:web": "pnpm --filter xyo-web build",
     "check": "vp check",
     "lint": "vp lint",
     "fmt": "vp fmt"

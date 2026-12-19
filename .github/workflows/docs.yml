@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - 'apps/web/**'
-      - 'apps/xyo-cpp-docs/**'
       - 'docs/**'
       - 'packages/xyo-cpp/RUNNING.md'
       - 'packages/xyo-cpp/web/llvm-jit/src/**'
@@ -60,10 +59,7 @@ jobs:
       - name: Pack browser player library (vp pack)
         run: pnpm --filter @xyo-cpp/browser-llvm-jit pack
 
-      - name: Build xyo-cpp docs (/xyo-cpp)
-        run: pnpm --filter xyo-cpp-docs build
-
-      - name: Build web site (/) and mount /xyo-cpp
+      - name: Build site
         run: pnpm --filter xyo-web build
 
       - name: Configure GitHub Pages

@@ -2,8 +2,8 @@
 title: Scratch ブロック
 description: サイト内で使うScratchブロックの形状、入れ子、入力欄の見本。
 ---
-import ScratchBlock from '../../../components/ScratchBlock.astro';
-import ScratchScript from '../../../components/ScratchScript.astro';
+import ScratchBlock from '../../../../components/ScratchBlock.astro';
+import ScratchScript from '../../../../components/ScratchScript.astro';
 
 Scratchの形を、単色の輪郭で表示します。ブロックの幅は文字に合わせて変わり、長い説明や入れ子でも角と接続部分の形を保ちます。
 
@@ -57,8 +57,8 @@ Scratchの形を、単色の輪郭で表示します。ブロックの幅は文�
 `ScratchBlock` が一つのブロック、`ScratchScript` が縦積みのまとまりです。繰り返しや条件の見出しは通常のスロットに、内側の処理は `slot="body"` に渡します。
 
 ```astro
-import ScratchBlock from '../../../components/ScratchBlock.astro';
-import ScratchScript from '../../../components/ScratchScript.astro';
+import ScratchBlock from '../../../../components/ScratchBlock.astro';
+import ScratchScript from '../../../../components/ScratchScript.astro';
 
 <ScratchScript a11y="旗が押されたときに10歩動かす処理を10回繰り返す">
   <ScratchBlock kind="hat" label="旗が押されたとき" />

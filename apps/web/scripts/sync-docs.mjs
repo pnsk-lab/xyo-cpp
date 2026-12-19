@@ -3,9 +3,9 @@ import { extname } from 'node:path';
 
 const root = new URL('../../../', import.meta.url);
 const src = new URL('../../../docs/', import.meta.url);
-const content = new URL('../src/content/docs/', import.meta.url);
-const reference = new URL('../src/content/docs/reference/', import.meta.url);
-const research = new URL('../src/content/docs/research/', import.meta.url);
+const content = new URL('../src/content/docs/xyo-cpp/', import.meta.url);
+const reference = new URL('../src/content/docs/xyo-cpp/reference/', import.meta.url);
+const research = new URL('../src/content/docs/xyo-cpp/research/', import.meta.url);
 
 await rm(reference, { recursive: true, force: true });
 await rm(research, { recursive: true, force: true });

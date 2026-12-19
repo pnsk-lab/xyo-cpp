@@ -4,13 +4,15 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build && node scripts/mount-xyo-cpp.mjs",
+    "dev": "node scripts/sync-docs.mjs && astro dev",
+    "build": "node scripts/sync-docs.mjs && astro build && node scripts/copy-playground-assets.mjs",
     "preview": "astro preview",
     "astro": "astro"
   },
   "dependencies": {
+    "@astrojs/starlight": "^0.43.3",
     "@tailwindcss/vite": "^4.3.3",
+    "@xyo-cpp/browser-llvm-jit": "workspace:*",
     "astro": "^7.3.5",
     "tailwindcss": "^4.3.3",
     "vite-plus": "^1.0.0"

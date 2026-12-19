@@ -22,3 +22,7 @@ pnpm-debug.log*
 
 # jetbrains setting folder
 .idea/
+
+# generated docs
+src/content/docs/xyo-cpp/reference/
+src/content/docs/xyo-cpp/research/
