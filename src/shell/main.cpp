@@ -517,41 +517,56 @@ static int runLoaded(Runtime& rt, const Sb3LoadResult* r, int maxFrames,
         const auto t0 = std::chrono::steady_clock::now();
         rt.step();
         executedFrames = step + 1;
-#ifdef XYO_JIT
-        if (showAotFrames) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - lastAotFrameReport >= std::chrono::seconds(1)) {
-                const double seconds = std::chrono::duration<double>(
-                    now - aotFrameStart).count();
-                if (maxFrames > 0)
-                    std::fprintf(stderr,
-                        "[aot-run] frame=%d/%d (上限比 %.0f%%) elapsed=%.1fs threads=%zu\n",
-                        executedFrames, maxFrames,
-                        double(executedFrames) * 100 / maxFrames,
-                        seconds, rt.threads.size());
-                else
-                    std::fprintf(stderr,
-                        "[aot-run] frame=%d elapsed=%.1fs threads=%zu\n",
-                        executedFrames, seconds, rt.threads.size());
+        if (const char* fd = std::getenv("XYO_FRAME_DUMP"); fd && fd[0]) {
+            static int every = std::atoi(fd) > 0 ? std::atoi(fd) : 1;
+            if (step % every == 0) {
+                std::fprintf(stderr, "[frame %d] ms=%.1f threads=%zu:", step,
+                             rt.currentMSecs, rt.threads.size());
+                for (Thread* th : rt.threads) {
+                    std::fprintf(stderr, " %s(st=%d stack=%zu comp=%d)",
+                                 th->topBlock.c_str(), th->status,
+                                 th->stack.size(), int(th->isCompiled));
+                }
+                static const char* wanted[] = {
+                    "落ちミノ種類", "落ちミノx", "落ちミノy", "落ちミノ向き",
+                    "ハードドロップ？", "ホールドした？", "AI?",
+                    "AI_落ちミノ種類", "AI操作", "置きミノ", "_最終盤面",
+                    "_最終移動コード", "AI_置きミノ履歴", "押されたボタン",
+                    "遊び時間", "落下待ち時間", "ホールド可？", "乗ってた？",
+                    "キャンセル回数", "_", "_3", "落ちミノ座標"};
+                for (Target* tgt : rt.targets) {
+                    const std::string tn = SStr::toUtf8(tgt->getName());
+                    for (auto& [vid, v] : tgt->variables) {
+                        const std::string vn = SStr::toUtf8(v.name);
+                        bool want = false;
+                        for (const char* w : wanted)
+                            if (vn == w) { want = true; break; }
+                        if (!want) continue;
+                        if (vn == "AI操作" && v.type == Variable::kListType && v.list) {
+                            std::fprintf(stderr, " %s/%s[%u]{", tn.c_str(),
+                                         vn.c_str(), unsigned(v.list->len));
+                            for (size_t i = 0; i < v.list->len && i < 8; ++i) {
+                                SStr* e = cast::toString(v.list->get0(i));
+                                if (i) std::fputc(',', stderr);
+                                std::fprintf(stderr, "%s",
+                                             e ? SStr::toUtf8(e->view()).c_str() : "?");
+                            }
+                            std::fputc('}', stderr);
+                        } else if (v.type == Variable::kListType && v.list) {
+                            std::fprintf(stderr, " %s/%s[%u]", tn.c_str(),
+                                         vn.c_str(), unsigned(v.list->len));
+                        } else {
+                            SStr* s = cast::toString(v.value);
+                            std::fprintf(stderr, " %s/%s=%s", tn.c_str(),
+                                         vn.c_str(),
+                                         s ? SStr::toUtf8(s->view()).c_str()
+                                           : "?");
+                        }
+                    }
+                }
+                std::fputc('\n', stderr);
                 std::fflush(stderr);
-                lastAotFrameReport = now;
             }
-        }
-#endif
-        if (startupTiming && step == 0)
-            std::fprintf(stderr, "[startup] first-step       %.3fms\n",
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - startupT0).count());
-        if (g_printList) flushList(list, printed);
-        if (g_hotSave && g_hotSaveFrame > 0 &&
-            step + 1 == g_hotSaveFrame) {
-            std::string why;
-            if (!saveHotStart(rt, g_hotSave, g_hotFingerprint, &why)) {
-                std::fprintf(stderr, "hot-save: %s\n", why.c_str());
-                return 1;
-            }
-            std::fprintf(stderr, "hot-save: %s\n", g_hotSave);
-            return 0;
         }
         if (fps > 0) {
             const auto dt = std::chrono::steady_clock::now() - t0;
@@ -1492,6 +1507,75 @@ static int playLoaded(Runtime& rt, const std::string& title, int scale,
         if (profile) ren.beginProfileFrame();
         const auto stepStarted = profile ? clock::now() : t0;
         rt.step();
+        if (const char* fd = std::getenv("XYO_FRAME_DUMP"); fd && fd[0]) {
+            static int every = std::atoi(fd) > 0 ? std::atoi(fd) : 1;
+            if (frame % every == 0) {
+                std::fprintf(stderr, "[playframe %ld] ms=%.1f threads=%zu:",
+                             frame, rt.currentMSecs, rt.threads.size());
+                for (Thread* th : rt.threads) {
+                    std::fprintf(stderr, " %s(st=%d stack=%zu sf=%zu comp=%d)",
+                                 th->topBlock.c_str(), th->status,
+                                 th->stack.size(), th->stackFrames.size(),
+                                 int(th->isCompiled));
+                    size_t shown = 0;
+                    for (size_t si = th->stackFrames.size(); si > 0 && shown < 4; --si) {
+                        StackFrame* sf = th->stackFrames[si - 1].get();
+                        const BlockCached* cb = sf ? (sf->currentBlock ? sf->currentBlock : sf->op) : nullptr;
+                        std::fprintf(stderr, "/%s:%s", cb ? cb->id.c_str() : "-",
+                                     cb ? cb->opcode.c_str() : "-");
+                        ++shown;
+                    }
+                }
+                static const char* wanted[] = {
+                    "落ちミノ種類", "落ちミノx", "落ちミノy", "落ちミノ向き",
+                    "ハードドロップ？", "ホールドした？", "AI?",
+                    "AI_落ちミノ種類", "AI操作", "置きミノ", "_最終盤面",
+                    "_最終移動コード", "AI_置きミノ履歴", "押されたボタン",
+                    "遊び時間", "落下待ち時間", "ホールド可？", "乗ってた？",
+                    "キャンセル回数", "_", "_3", "AI_移動用コード",
+                    "AI_手数", "AI_落ちミノ向き", "AI_落ちミノx",
+                    "AI_落ちミノy", "AI_評価", "ホールド"};
+                for (Target* tgt : rt.targets) {
+                    const std::string tn = SStr::toUtf8(tgt->getName());
+                    for (auto& [vid, v] : tgt->variables) {
+                        const std::string vn = SStr::toUtf8(v.name);
+                        bool want = false;
+                        for (const char* w : wanted)
+                            if (vn == w) { want = true; break; }
+                        if (!want) continue;
+                        if (vn == "置きミノ" || vn == "_最終盤面" ||
+                            vn == "_最終移動コード" || vn == "AI_置きミノ履歴") {
+                            if (v.type == Variable::kListType && v.list)
+                                std::fprintf(stderr, " %s/%s[%u]", tn.c_str(),
+                                             vn.c_str(), unsigned(v.list->len));
+                            continue;
+                        }
+                        if (vn == "AI操作" && v.type == Variable::kListType && v.list) {
+                            std::fprintf(stderr, " %s/%s[%u]{", tn.c_str(),
+                                         vn.c_str(), unsigned(v.list->len));
+                            for (size_t i = 0; i < v.list->len && i < 8; ++i) {
+                                SStr* e = cast::toString(v.list->get0(i));
+                                if (i) std::fputc(',', stderr);
+                                std::fprintf(stderr, "%s",
+                                             e ? SStr::toUtf8(e->view()).c_str() : "?");
+                            }
+                            std::fputc('}', stderr);
+                        } else if (v.type == Variable::kListType && v.list) {
+                            std::fprintf(stderr, " %s/%s[%u]", tn.c_str(),
+                                         vn.c_str(), unsigned(v.list->len));
+                        } else {
+                            SStr* sv = cast::toString(v.value);
+                            std::fprintf(stderr, " %s/%s=%s", tn.c_str(),
+                                         vn.c_str(),
+                                         sv ? SStr::toUtf8(sv->view()).c_str()
+                                            : "?");
+                        }
+                    }
+                }
+                std::fputc('\n', stderr);
+                std::fflush(stderr);
+            }
+        }
 #ifdef XYO_JIT
         ++aotFrames;
         if (showAotFrames &&

@@ -867,6 +867,27 @@ add_test(NAME xyo-interpreter-parity-regressions
 set_tests_properties(xyo-interpreter-parity-regressions PROPERTIES
   ENVIRONMENT "XYO_JIT_MODE=off")
 
+# Native x86 lowering must honor runtime warp inheritance at loop yields:
+# a non-warp procedure called from a warp procedure runs in warp mode (no
+# per-iteration yield); called directly it yields every iteration.
+if(TARGET xyo-cli)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME xyo-native-warp-yield-inheritance
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/differential/native_warp_yield_inheritance.py"
+              --binary "$<TARGET_FILE:xyo-cli>")
+    set_tests_properties(xyo-native-warp-yield-inheritance
+      PROPERTIES TIMEOUT 120)
+    add_test(NAME xyo-native-coroutine
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/differential/native_coroutine.py"
+              --binary "$<TARGET_FILE:xyo-cli>")
+    set_tests_properties(xyo-native-coroutine
+      PROPERTIES TIMEOUT 180)
+  endif()
+endif()
+
 # Production HotSpot chooses per script whether to compile procedures
 # on first use. Verify the CLI policy, selected tier and Scratch output.
 if(TARGET xyo-cli)

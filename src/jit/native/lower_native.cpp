@@ -20,6 +20,7 @@
 // ループ単位の regalloc 解析は lower_native_regalloc.cpp へ分割済み。
 // 新しい最適化の追加手順は docs/notes/jit/native-plugin-arch-2026-12-16.md。
 #include "lower_native_internal.hpp"
+#include "native_coro.hpp"
 
 namespace xyo::native {
 
@@ -256,6 +257,28 @@ void Lowerer::emitOp(mlir::Op& op) {
             return;
         }
         loadAsBits(op.operands[0]);
+        if (coroFn) {
+            // miscLimits の 1-tick 待ちは begin の戻り値で条件付き
+            // suspend する（Fiber なしでは helper 内 xyo_yield が効かない）。
+            mayYield = true;
+            voluntaryYield = true;
+            e().movRR(Reg::rsi, Reg::rax);
+            e().movRR(Reg::rdi, Reg::rbx);
+            callSym(n == "xyo.snd.setvolume"
+                        ? (void*)&xyo_snd_setvolume_begin
+                        : (void*)&xyo_snd_changevolume_begin);
+            if (!funcListHdr.empty()) reloadFuncListHdr();
+            Emitter::Label done = e().newLabel();
+            e().testRR(Reg::rax, Reg::rax);
+            e().jcc(Cond::e, done);
+            Emitter::Label resume = e().newLabel();
+            emitCoroSuspend(resume);
+            e().bind(resume);
+            xaReloadAll();
+            if (!funcListHdr.empty()) reloadFuncListHdr();
+            e().bind(done);
+            return;
+        }
         e().movRR(Reg::rsi, Reg::rax);
         e().movRR(Reg::rdi, Reg::rbx);
         callSym(n == "xyo.snd.setvolume"
@@ -1144,13 +1167,19 @@ void preparePrologue(Lowerer& l, mlir::Block& body) {
 
 } // namespace
 
+namespace {
+
+} // namespace
+
 // 1 関数を prologue/param spill/本体/epilogue まで emit する。
 // 失敗時は error へ理由を入れて false を返す。
-bool emitOneFunction(Emitter& e, Shared& sh,
-                     const std::unordered_map<std::string, Emitter::Label>& labels,
-                     const mlir::Module::Function& mf,
-                     bool emitSlotInits, std::string* error,
-                     bool* outMayYield, bool* outVoluntary) {
+bool emitOneFunction(
+    Emitter& e, Shared& sh,
+    const std::unordered_map<std::string, Emitter::Label>& labels,
+    const std::unordered_map<std::string, Emitter::Label>& resumeLabels,
+    const mlir::Module::Function& mf, bool emitSlotInits, bool isEntry,
+    std::string* error, bool* outMayYield, bool* outVoluntary,
+    EmitFrameInfo* outFrame) {
     auto lit = labels.find(mf.name);
     if (lit != labels.end()) e.bind(lit->second);
 
@@ -1159,8 +1188,19 @@ bool emitOneFunction(Emitter& e, Shared& sh,
     l.sh = &sh;
     l.curFn = const_cast<mlir::Module::Function*>(&mf);
     l.fnLabels = &labels;
+    l.fnResumeLabels = &resumeLabels;
     l.pfBodyLabels = sh.pfLabelVec;
     l.warpFn = mf.warp();
+    {
+        auto cfit = sh.coroFn.find(mf.name);
+        l.coroFn = sh.coroEntry && !l.aotMode() &&
+                   cfit != sh.coroFn.end() && cfit->second;
+    }
+    l.coroIsEntry = l.coroFn && isEntry;
+    {
+        auto fit = sh.fnFrameSize.find(mf.name);
+        l.coroFrameBytes = fit != sh.fnFrameSize.end() ? fit->second : 0;
+    }
     if (mf.op && mf.op->attrInt("ret") != 0) l.argBase = 2;
 
     // ---- 関数特性の静的判定（prologue/epilogue の trimming） ----
@@ -1211,6 +1251,9 @@ bool emitOneFunction(Emitter& e, Shared& sh,
     };
     if (mf.body) scanFlags(*mf.body);
     const bool needWarpSet = l.warpFn && (observesWarp || callsNonWarp);
+    const int32_t nPush = 1 + (hasRegions ? 3 : 0) + (usesR15 ? 1 : 0);
+    l.coroHasRegions = hasRegions;
+    l.coroUsesR15 = usesR15;
 
     // ---- prologue ----
     e.push(Reg::rbp);
@@ -1274,6 +1317,34 @@ bool emitOneFunction(Emitter& e, Shared& sh,
                   Reg::rax);
     }
 
+    // ---- stackless coroutine: 先頭で resume/初回を判定する ----
+    // 解決ブロック（復元）は本体・epilogue の後ろに out-of-line で置く。
+    // entry は初回でも handle を先に確保する（scheduler 契約）。手続きは
+    // 初回 suspend まで遅延確保するため、通常呼出しは prologue の
+    // active==null チェックだけを通って本体へ落ちる。
+    if (l.coroFn) {
+        l.coroResumeBB = e.newLabel();
+        l.coroBodyStart = e.newLabel();
+        l.coroSuspendRet = e.newLabel();
+        l.coroSelfSlot = l.allocSlot();
+        if (l.coroIsEntry) {
+            e.jmp(l.coroResumeBB);
+            e.bind(l.coroBodyStart);
+        } else {
+            e.movMR(Reg::rax, Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, nativeCoroActive)));
+            e.testRR(Reg::rax, Reg::rax);
+            e.jcc(Cond::ne, l.coroResumeBB);
+            e.movImm32signext(Reg::rcx, 0);
+            e.movRM(Reg::rbp, l.coroSelfSlot, Reg::rcx);
+            e.movRM(Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx,
+                                                  nativeCoroSuspended)),
+                    Reg::rcx);
+            e.bind(l.coroBodyStart);
+        }
+    }
+
     // ---- 変数スロット初期化（entry 関数のみ・先頭で 1 回）----
     if (emitSlotInits) {
         if (l.aotMode()) {
@@ -1334,6 +1405,25 @@ bool emitOneFunction(Emitter& e, Shared& sh,
 
     // ---- epilogue ----
     e.bind(l.ret());
+    // stackless coroutine: 正常完了（ret/stop/procret 経由）をマークする。
+    // suspend 経路は別 epilogue（coroSuspendRet）を使うので done にならない。
+    // rax（reporter 戻り値）は保持し、rcx/rdx のみをスクラッチにする。
+    // ctx->nativeCoroSuspended = 0 は「通常完了」をネイティブ呼出し元へ
+    // 伝える（suspend 時は suspend 列が handle を書く）。
+    if (l.coroFn) {
+        e.movMR(Reg::rcx, Reg::rbp, l.coroSelfSlot);
+        Emitter::Label noHandle = e.newLabel();
+        e.testRR(Reg::rcx, Reg::rcx);
+        e.jcc(Cond::e, noHandle);
+        e.movImm32signext(Reg::rdx, 1);
+        e.movRM(Reg::rcx, static_cast<int32_t>(NativeCoroFrame::kDoneOff),
+                Reg::rdx);
+        e.bind(noHandle);
+        e.movImm32signext(Reg::rcx, 0);
+        e.movRM(Reg::rbx,
+                static_cast<int32_t>(offsetof(JitCtx, nativeCoroSuspended)),
+                Reg::rcx);
+    }
     // warp 復元。スクラッチは rcx を使う: reporter 手続きの戻り値は
     // rax に乗ったまま epilogue を通過させる（out スロット廃止）。
     if (needWarpSet) {
@@ -1344,12 +1434,7 @@ bool emitOneFunction(Emitter& e, Shared& sh,
     if (usesR15)
         e.movRM(Reg::rbx, static_cast<int32_t>(offsetof(JitCtx, yieldCheckN)),
                 Reg::r15);
-    {
-        int32_t nPush = 1; // rbx
-        if (hasRegions) nPush += 3;
-        if (usesR15) nPush += 1;
-        e.lea(Reg::rsp, Reg::rbp, -8 * nPush);
-    }
+    e.lea(Reg::rsp, Reg::rbp, -8 * nPush);
     if (usesR15) e.pop(Reg::r15);
     if (hasRegions) {
         e.pop(Reg::r14);
@@ -1360,17 +1445,129 @@ bool emitOneFunction(Emitter& e, Shared& sh,
     e.pop(Reg::rbp);
     e.ret();
 
+    if (l.coroFn) {
+        // ---- coroutine resolution (resume entry / entry first-run) ----
+        // epilogue は ret で終わるのでここへは fallthrough しない。
+        e.bind(l.coroResumeBB);
+        Emitter::Label firstRun = e.newLabel();
+        if (l.coroIsEntry) {
+            // entry の prologue は無条件にここへ来る。active が null なら初回。
+            e.movMR(Reg::rax, Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, nativeCoroActive)));
+            e.testRR(Reg::rax, Reg::rax);
+            e.jcc(Cond::e, firstRun);
+        } else {
+            // 手続きは prologue で active != null のときだけここへ来る。
+            e.movMR(Reg::rax, Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, nativeCoroActive)));
+        }
+        // resume: rax = handle。active/suspended をクリアしてフレーム復元。
+        e.movImm32signext(Reg::rcx, 0);
+        e.movRM(Reg::rbx,
+                static_cast<int32_t>(offsetof(JitCtx, nativeCoroActive)),
+                Reg::rcx);
+        e.movRM(Reg::rbx,
+                static_cast<int32_t>(offsetof(JitCtx, nativeCoroSuspended)),
+                Reg::rcx);
+        e.movRM(Reg::rbp, l.coroSelfSlot, Reg::rax);
+        // 保存済みの局所フレーム [rsp, rsp+frameBytes) を復元し、
+        // 保存した callee-saved レジスタと resume 先へ飛ぶ。
+        e.movRR(Reg::rdi, Reg::rsp);
+        e.lea(Reg::rsi, Reg::rax,
+              static_cast<int32_t>(NativeCoroFrame::kFrameOff));
+        e.movImm32signext(Reg::rcx,
+                          static_cast<int32_t>(l.coroFrameBytes / 8));
+        e.repMovsq();
+        if (hasRegions) {
+            e.movMR(Reg::r12, Reg::rax,
+                    static_cast<int32_t>(NativeCoroFrame::kR12Off));
+            e.movMR(Reg::r13, Reg::rax,
+                    static_cast<int32_t>(NativeCoroFrame::kR13Off));
+            e.movMR(Reg::r14, Reg::rax,
+                    static_cast<int32_t>(NativeCoroFrame::kR14Off));
+        }
+        if (usesR15)
+            e.movMR(Reg::r15, Reg::rax,
+                    static_cast<int32_t>(NativeCoroFrame::kR15Off));
+        e.movMR(Reg::rax, Reg::rax,
+                static_cast<int32_t>(NativeCoroFrame::kResumeOff));
+        e.jmpReg(Reg::rax);
+        if (l.coroIsEntry) {
+            // 初回: entry/root handle を確保して本体へ。
+            e.bind(firstRun);
+            // selfSlot を 0 で初期化（確保失敗時の epilogue が安全に
+            // スキップできるように）。
+            e.movImm32signext(Reg::rcx, 0);
+            e.movRM(Reg::rbp, l.coroSelfSlot, Reg::rcx);
+            e.movRR(Reg::rdi, Reg::rbx);
+            e.movImm32signext(
+                Reg::rsi, static_cast<int32_t>(
+                              NativeCoroFrame::totalBytes(l.coroFrameBytes)));
+            e.movImm32signext(Reg::rdx,
+                              static_cast<int32_t>(l.coroFrameBytes));
+            e.movImm32signext(Reg::rcx, 1);  // flags: entry/root
+            l.callSym((void*)&xyo_native_coro_create);
+            // ハンドル確保に失敗したら本体を走らせず epilogue へ。
+            // scheduler は coroHandle==null を見て fail-closed する。
+            e.testRR(Reg::rax, Reg::rax);
+            e.jcc(Cond::e, l.ret());
+            e.movRM(Reg::rbp, l.coroSelfSlot, Reg::rax);
+            e.movImm32signext(Reg::rcx, 0);
+            e.movRM(Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx,
+                                                  nativeCoroSuspended)),
+                    Reg::rcx);
+            e.jmp(l.coroBodyStart);
+        }
+        // ---- suspend return epilogue (done を立てない) ----
+        e.bind(l.coroSuspendRet);
+        if (needWarpSet) {
+            e.movMR32(Reg::rcx, Reg::rbp, l.warpSaveSlot);
+            e.movRM32(Reg::rbx, static_cast<int32_t>(offsetof(JitCtx, isWarp)),
+                      Reg::rcx);
+        }
+        if (usesR15)
+            e.movRM(Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, yieldCheckN)),
+                    Reg::r15);
+        e.lea(Reg::rsp, Reg::rbp, -8 * nPush);
+        if (usesR15) e.pop(Reg::r15);
+        if (hasRegions) {
+            e.pop(Reg::r14);
+            e.pop(Reg::r13);
+            e.pop(Reg::r12);
+        }
+        e.pop(Reg::rbx);
+        e.pop(Reg::rbp);
+        e.ret();
+    }
+
     // フレームサイズを確定して prologue を patch。
     // push×5 後 rsp ≡ 8 (mod 16) なので、frame ≡ 8 (mod 16) で rsp が
     // 16 アラインになる。
     const int32_t used = -l.minOff;
-    const int32_t nPush = 1 + (hasRegions ? 3 : 0) + (usesR15 ? 1 : 0);
     // rbp を基準に push したレジスタ数で rsp の mod16 が変わるため、
     // nPush が奇数のときだけ 8 を足して 16 アラインを保つ。
     int32_t frame =
         static_cast<int32_t>((used + 15) & ~15) + ((nPush & 1) ? 8 : 0);
     e.patchU32(framePatchPos, static_cast<uint32_t>(frame));
 
+    if (l.coroFn) {
+        auto fit = sh.fnFrameSize.find(mf.name);
+        if (fit != sh.fnFrameSize.end() &&
+            frame != static_cast<int32_t>(fit->second)) {
+            *error = "coro frame size mismatch: " + mf.name +
+                     " probe=" + std::to_string(fit->second) +
+                     " real=" + std::to_string(frame);
+            return false;
+        }
+    }
+    if (outFrame) {
+        outFrame->frame = frame;
+        outFrame->nPush = nPush;
+        outFrame->hasRegions = hasRegions;
+        outFrame->usesR15 = usesR15;
+    }
     *outMayYield = l.mayYield;
     *outVoluntary = l.voluntaryYield;
     return true;
@@ -1627,6 +1824,162 @@ static void hoistNativeConstants(mlir::Module& m) {
     }
 }
 
+// ---------------- native stackless coroutine plan ----------------
+//
+// Phase 2: any acyclic call graph reachable from the entry can be lowered
+// as stackless coroutines.  Functions with direct suspension sites suspend
+// directly; their callers propagate suspension at each call site (and
+// resume the child frame thereafter), mirroring the LLVM yield-from
+// protocol.  Functions that neither yield nor call a yielding function stay
+// ordinary native functions (synchronous calls, no handle).
+//
+// Direct suspension sites are loop_yield/warp_yield, wait/wait_until/
+// bcastwait/empty_repeat, snd volume changes, and blocking direct helpers
+// expanded to begin/step/(suspend) form (glide, say/think for secs, ask and
+// wait, play until done, music notes, sound effect setters).  xyo.parfor.try
+// is synchronous (worker bodies never yield) so it is allowed too.
+//
+// Rejected (fall back to the Fiber lowering):
+//  * xyo.compat.call/get (the C++ compat resume loop can yield internally);
+//  * recursive calls (`rec` attribute) or any call-graph cycle reachable
+//    from the entry;
+//  * unknown callees, or a reporter as entry;
+//  * no reachable suspension point at all (nothing to gain).
+namespace {
+
+bool nativeCoroEnvEnabled() {
+    const char* v = std::getenv("XYO_NATIVE_CORO");
+    if (v && v[0] == '1' && v[1] == '\0') return true;
+    if (v && v[0] == '0' && v[1] == '\0') return false;
+    // 未指定: LLVM general coroutine と同じゲート（Mega preset）に従う。
+    const char* g = std::getenv("XYO_JIT_CORO_GENERAL");
+    return g && g[0] == '1' && g[1] == '\0';
+}
+
+struct CoroFnFacts {
+    bool directYield = false;
+    bool badOp = false;
+    std::vector<std::string> callees;
+};
+
+void collectCoroBlockFacts(const mlir::Block& b, CoroFnFacts& f) {
+    for (mlir::Op* op : b.ops) {
+        if (!op) continue;
+        const std::string& n = op->name;
+        bool skipRegions = false;
+        if (n == "xyo.loop_yield" || n == "xyo.warp_yield" ||
+            n == "xyo.wait" || n == "xyo.wait_until" ||
+            n == "xyo.bcastwait" || n == "xyo.empty_repeat" ||
+            n == "xyo.snd.setvolume" || n == "xyo.snd.changevolume") {
+            f.directYield = true;
+        } else if (n == "xyo.parfor.try") {
+            // The parallel worker region only runs pure arithmetic and
+            // pfctr/pfwrite stores (no yield sites).  The sequential
+            // fallback loop lives in the sibling xyo.if else-region and is
+            // scanned normally, so skip just the worker body here.
+            skipRegions = true;
+        } else if (n == "xyo.compat.call" || n == "xyo.compat.get" ||
+                   n == "xyo.pfwrite" || n == "xyo.pfctr") {
+            f.badOp = true;
+        } else if (n == "xyo.direct" || n == "xyo.direct.get") {
+            const std::string sym(op->attrStr("sym"));
+            const bool blocking =
+                coroBlockingDirectOf(sym) != CoroBlockingDirect::None;
+            const bool markedYield = op->attrInt("yields") != 0;
+            if (markedYield || blocking) {
+                if (n == "xyo.direct.get" || !blocking)
+                    f.badOp = true;
+                else
+                    f.directYield = true;
+            }
+        } else if (n == "xyo.call") {
+            if (op->attrInt("rec") != 0)
+                f.badOp = true;
+            else
+                f.callees.push_back(std::string(op->attrStr("callee")));
+        }
+        if (!skipRegions) {
+            for (const auto& r : op->regions)
+                if (r)
+                    for (const auto& rb : r->blocks)
+                        if (rb) collectCoroBlockFacts(*rb, f);
+        }
+    }
+}
+
+bool computeCoroPlan(mlir::Module& m, const std::string& entryName,
+                     Shared& sh) {
+    if (!nativeCoroEnvEnabled()) return false;
+    mlir::Module::Function* entry = m.function(entryName);
+    if (!entry || !entry->body) return false;
+    // entry は hat スクリプト（void 関数）のみ。reporter は対象外。
+    if (entry->op && entry->op->attrInt("ret") != 0) return false;
+
+    std::unordered_map<std::string, CoroFnFacts> facts;
+    for (auto& f : m.functions()) {
+        if (!f.body) continue;
+        CoroFnFacts ff;
+        collectCoroBlockFacts(*f.body, ff);
+        facts.emplace(f.name, std::move(ff));
+    }
+    if (facts.find(entryName) == facts.end()) return false;
+
+    // Reachability + cycle detection + bad-op check on the reachable set.
+    std::unordered_map<std::string, int> color;  // 1=visiting, 2=done
+    std::vector<std::string> reachable;
+    bool ok = true;
+    std::function<void(const std::string&)> visit =
+        [&](const std::string& fn) {
+            auto cit = color.find(fn);
+            if (cit != color.end()) {
+                if (cit->second == 1) ok = false;  // cycle
+                return;
+            }
+            auto fit = facts.find(fn);
+            if (fit == facts.end()) {
+                // unknown callee (or declaration without body): reject.
+                ok = false;
+                return;
+            }
+            color[fn] = 1;
+            reachable.push_back(fn);
+            if (fit->second.badOp) ok = false;
+            for (const std::string& callee : fit->second.callees)
+                visit(callee);
+            color[fn] = 2;
+        };
+    visit(entryName);
+    if (!ok) return false;
+
+    // Bottom-up (acyclic) fixpoint: which reachable functions must be
+    // coroutine-ized.
+    std::unordered_map<std::string, bool> suspendable;
+    for (const std::string& fn : reachable)
+        suspendable[fn] = facts[fn].directYield;
+    bool changed = true;
+    for (int iter = 0; changed && iter < 256; ++iter) {
+        changed = false;
+        for (const std::string& fn : reachable) {
+            if (suspendable[fn]) continue;
+            for (const std::string& callee : facts[fn].callees) {
+                auto it = suspendable.find(callee);
+                if (it != suspendable.end() && it->second) {
+                    suspendable[fn] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!suspendable[entryName]) return false;
+    sh.coroEntry = true;
+    for (const std::string& fn : reachable)
+        if (suspendable[fn]) sh.coroFn[fn] = true;
+    return true;
+}
+
+} // namespace
+
 NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
                           ExecMem& mem, AotBuild* aotBuild,
                           AotScriptOut* aotOut, uint32_t aotTargetIndex) {
@@ -1644,6 +1997,7 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
     // AOT: probe パスでは relocation を記録しない（破棄されるコードに
     // 対する記録は無意味）。本番 emit の直前にだけ有効化する。
     const bool wantAot = aotBuild && aotOut;
+    if (!wantAot && !aotOut) computeCoroPlan(source, entryName, sh);
     computeNoStop(source, sh);
     computeInlineEligibility(source, sh);
     bool anyYield = false;
@@ -1677,14 +2031,59 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
         std::unordered_map<std::string, Emitter::Label> probeLabels;
         for (auto& f : source.functions())
             probeLabels.emplace(f.name, probeE.newLabel());
+        std::unordered_map<std::string, Emitter::Label> probeResumeLabels;
+        for (auto& f : source.functions())
+            if (sh.coroEntry &&
+                sh.coroFn.find(f.name) != sh.coroFn.end() &&
+                sh.coroFn.at(f.name))
+                probeResumeLabels.emplace(f.name, probeE.newLabel());
+        // Probe must take the same slot-allocation path for supported
+        // xyo.parfor.try sites as the real emit.  Only the label vector
+        // identity/size is inspected during emission; the labels themselves
+        // are never resolved in the throwaway probe emitter.
+        std::vector<Emitter::Label> probePfLabels;
+        for (size_t i = 0; i < sh.parforRegions.size(); ++i)
+            probePfLabels.push_back(probeE.newLabel());
+        sh.pfLabelVec = &probePfLabels;
+        std::unordered_map<std::string, uint32_t> probeFrames;
+        int32_t probeEntryNpush = 0;
         for (auto& f : source.functions()) {
             if (!f.body) continue;
             std::string err;
             bool my = false, vy = false;
-            if (!emitOneFunction(probeE, sh, probeLabels, f,
-                                 false, &err, &my, &vy)) {
+            EmitFrameInfo fi;
+            if (!emitOneFunction(probeE, sh, probeLabels, probeResumeLabels,
+                                 f, false, f.name == entryName, &err, &my,
+                                 &vy, &fi)) {
                 out.error = std::move(err);
                 return out;
+            }
+            if (sh.coroEntry &&
+                sh.coroFn.find(f.name) != sh.coroFn.end() &&
+                sh.coroFn.at(f.name)) {
+                if (fi.frame <= 0) {
+                    out.error = "coro: invalid frame size";
+                    return out;
+                }
+                probeFrames[f.name] = static_cast<uint32_t>(fi.frame);
+                if (f.name == entryName) probeEntryNpush = fi.nPush;
+            }
+        }
+        sh.pfLabelVec = nullptr;
+        if (sh.coroEntry) {
+            // 実 emit と同じスロット配置（probe は slot を増やさない）に
+            // 基づくフレームサイズ。suspend/resume のコピー量と handle
+            // 確保サイズに使う。
+            sh.fnFrameSize = std::move(probeFrames);
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1') {
+                auto eit = sh.fnFrameSize.find(entryName);
+                std::fprintf(stderr,
+                             "[native] coro entry=%s frame=%u nPush=%d "
+                             "coro_fns=%zu\n",
+                             entryName.c_str(),
+                             eit == sh.fnFrameSize.end() ? 0u : eit->second,
+                             probeEntryNpush, sh.coroFn.size());
             }
         }
     }
@@ -1700,6 +2099,12 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
     std::unordered_map<std::string, Emitter::Label> labels;
     for (auto& f : source.functions())
         labels.emplace(f.name, e.newLabel());
+    std::unordered_map<std::string, Emitter::Label> resumeLabels;
+    for (auto& f : source.functions())
+        if (sh.coroEntry &&
+            sh.coroFn.find(f.name) != sh.coroFn.end() &&
+            sh.coroFn.at(f.name))
+            resumeLabels.emplace(f.name, e.newLabel());
     // parfor 本体関数のラベル（採番順）。
     std::vector<Emitter::Label> pfLabels;
     for (size_t i = 0; i < sh.parforRegions.size(); ++i)
@@ -1717,8 +2122,9 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
         if (wantAot)
             aotOut->fnOffsets.emplace_back(f.name,
                                            static_cast<uint32_t>(fStart));
-        if (!emitOneFunction(e, sh, labels, f, f.name == entryName,
-                             &err, &my, &vy)) {
+        if (!emitOneFunction(e, sh, labels, resumeLabels, f,
+                             f.name == entryName, f.name == entryName, &err,
+                             &my, &vy, nullptr)) {
             out.error = std::move(err);
             return out;
         }
@@ -1739,6 +2145,53 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
             out.error = std::move(err);
             return out;
         }
+    }
+    // ---- coroutine wrappers ----
+    // 各 coroutine 関数の resume wrapper: rdi = handle を受け取り、
+    // ctx->nativeCoroActive = handle を立てて関数先頭へ tail-jump する。
+    // 関数 prologue が active を消費してフレームを復元する。
+    // entry には更に scheduler 契約の _done / _destroy wrapper も置く。
+    size_t coroResumeOff = 0, coroDoneOff = 0, coroDestroyOff = 0;
+    if (sh.coroEntry) {
+        for (auto& f : source.functions()) {
+            auto cfit = sh.coroFn.find(f.name);
+            if (cfit == sh.coroFn.end() || !cfit->second) continue;
+            auto lit = labels.find(f.name);
+            if (lit == labels.end()) {
+                out.error = "coro: function label missing";
+                return out;
+            }
+            auto rit = resumeLabels.find(f.name);
+            if (rit == resumeLabels.end()) {
+                out.error = "coro: resume label missing";
+                return out;
+            }
+            e.bind(rit->second);
+            if (f.name == entryName) coroResumeOff = e.offset();
+            e.movMR(Reg::rax, Reg::rdi,
+                    static_cast<int32_t>(NativeCoroFrame::kCtxOff));
+            e.movRM(Reg::rax,
+                    static_cast<int32_t>(offsetof(JitCtx, nativeCoroActive)),
+                    Reg::rdi);
+            e.movRR(Reg::rdi, Reg::rax);
+            e.jmp(lit->second);
+        }
+        auto doneL = e.newLabel();
+        auto destroyL = e.newLabel();
+        e.bind(doneL);
+        coroDoneOff = e.offset();
+        e.movMR(Reg::rax, Reg::rdi,
+                static_cast<int32_t>(NativeCoroFrame::kDoneOff));
+        e.ret();
+        e.bind(destroyL);
+        coroDestroyOff = e.offset();
+        e.push(Reg::rbp);
+        e.movRR(Reg::rbp, Reg::rsp);
+        e.movImm64(Reg::rax,
+                   reinterpret_cast<int64_t>(&xyo_native_coro_destroy));
+        e.call(Reg::rax);
+        e.pop(Reg::rbp);
+        e.ret();
     }
     e.resolve();
 
@@ -1770,6 +2223,12 @@ NativeLowered lowerNative(mlir::Module& source, const std::string& entryName,
     }
     std::memcpy(dst, code.data(), code.size());
     out.entry = dst + entryOff;
+    if (sh.coroEntry) {
+        out.coro = true;
+        out.coroResume = dst + coroResumeOff;
+        out.coroDone = dst + coroDoneOff;
+        out.coroDestroy = dst + coroDestroyOff;
+    }
     out.mayYield = anyYield;
     out.voluntaryYield = anyVoluntary;
     out.ok = true;

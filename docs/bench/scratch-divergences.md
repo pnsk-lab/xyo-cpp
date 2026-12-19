@@ -459,6 +459,13 @@ id→name の順序が JIT ではキャッシュに潰されていた。）
 これで JIT も呼び出しごとに Scratch と同じ id→name 解決を行う。
 再現 fixture は scratch / HotSpot / interp の 3 者で一致する。
 
+native バックエンドのストア転送キャッシュ `varFw` もスロット index キーで
+同じ id→name フォールバックによる別名（例: `("g","local")` と `("vl","local")`
+が同一 `Variable`）を見落としていたため、`xyo.setvar` で他スロットの転送を
+破棄するよう修正した（詳細は
+[docs/notes/jit/native-stackless-coroutine-2026-12-19.md](<../notes/jit/native-stackless-coroutine-2026-12-19.md>)）。
+native でも `run_repros.py` は 19/19 一致する。
+
 ## 回帰テスト
 
 | テスト | 内容 | 結果 |

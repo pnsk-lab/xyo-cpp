@@ -278,7 +278,7 @@ private:
     /// マーク待ち（cons string の鎖・リストの入れ子を反復で辿る）
     std::vector<GcHeader*> pending_;
     std::atomic<size_t> bytesAllocated_{0};
-    size_t minThreshold_ = 8 << 20;   // XYO_GC_THRESHOLD (MiB) で上書き可
+    size_t minThreshold_ = 64 << 20;  // XYO_GC_THRESHOLD (MiB) で上書き可
     size_t threshold_ = 8 << 20;   // 8MiB 起点（ファイバ走査修正後も
                                   // 文字列ループの collect 回数が支配的だったため）
     size_t collectCount_ = 0;      // collect 実施回数（診断用）

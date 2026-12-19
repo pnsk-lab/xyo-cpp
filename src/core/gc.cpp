@@ -381,19 +381,6 @@ Gc& Gc::get() {
 
 void* Gc::alloc(GcType type, uint32_t bytes) {
     const size_t total = sizeof(GcHeader) + size_t(bytes);
-    if (std::getenv("XYO_GC_TRACE")) {
-        static bool once = false;
-        const auto b = bytesAllocated_.load(std::memory_order_relaxed);
-        if (!once && b > (512ull << 20)) {
-            once = true;
-            std::fprintf(stderr,
-                         "[gc-trace] deferred=%d collecting=%d bytes=%.1fMB threshold=%.1fMB pool=%d\n",
-                         int(deferredCollect_.load(std::memory_order_relaxed)),
-                         int(collecting_.load(std::memory_order_relaxed)),
-                         double(b) / 1048576.0, double(threshold_) / 1048576.0,
-                         int(poolEnabled_));
-        }
-    }
     const bool pooled = poolEnabled_ && type == GcType::Str && total <= kCellBytes[2];
     if (pooled) {
         // Hot path: the slab is owned by this thread, so no lock and no global

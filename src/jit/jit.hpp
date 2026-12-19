@@ -299,10 +299,27 @@ struct JitCtx {
     // Nested procedure coroutine frames (recursive yield-from calls).
     CoroFrameNode* coroFrames = nullptr;
     uint32_t coroDepth = 0;
+    // Native stackless coroutine handoff state (per activation, not scanned):
+    //  active: handle being resumed (set by resume wrapper, consumed/cleared
+    //          by the resumed function's prologue).
+    //  suspended: handle of the frame that just suspended (set by suspend
+    //          sequence before returning to the native caller; cleared on
+    //          normal completion and on resume entry).  The caller reads it
+    //          right after a coroutine call / resume call.
+    void* nativeCoroActive = nullptr;
+    void* nativeCoroSuspended = nullptr;
     // Poll-based Scratch `wait` state (fiber-less continuations).
     double waitStartMs = 0;
     double waitDurationMs = 0;
     uint8_t waitImmediate = 0;
+    // Split empty-warp-repeat state (xyo.empty_repeat) so the chunked
+    // loop can suspend at its cooperative yield points.
+    uint64_t emptyRepeatLeft = 0;
+    uint64_t emptyRepeatCounter = 0;
+    uint64_t emptyRepeatObserved = 0;
+    uint64_t emptyRepeatEpoch = 0;
+    int32_t emptyRepeatPending = 0;  // 0 none, 1 epoch-yield, 2 loop-yield
+    int32_t emptyRepeatMode = 0;
     // Poll-based glide state.
     double glideStartMs = 0;
     double glideDurationMs = 0;

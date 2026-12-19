@@ -1,6 +1,7 @@
 // xyo-cpp: native lowering — yield 制御（loop/warp yield・stop・wait 系）.
 // lower_native.cpp からの機械的分割（意味論は変更しない）。
 #include "lower_native_internal.hpp"
+#include "native_coro.hpp"
 
 namespace xyo::native {
 
@@ -88,6 +89,77 @@ void emitWarpDueCheckNative(Lowerer& l, Emitter::Label handBB,
 }
 
 
+void Lowerer::emitCoroSuspend(Emitter::Label resume) {
+    // この関数の own handle は frame の self slot に保持する。entry は
+    // 初回先頭で確保済み。手続きフレームは初回 suspend まで遅延確保する
+    // （suspend しない呼出しは handle も heap 確保も不要）。
+    e().movMR(Reg::rax, Reg::rbp, coroSelfSlot);
+    if (!coroIsEntry) {
+        Emitter::Label haveHandle = e().newLabel();
+        e().testRR(Reg::rax, Reg::rax);
+        e().jcc(Cond::ne, haveHandle);
+        // lazy create (child frame): rdi=ctx, rsi=total, rdx=frame, rcx=0
+        e().movRR(Reg::rdi, Reg::rbx);
+        e().movImm32signext(
+            Reg::rsi,
+            static_cast<int32_t>(NativeCoroFrame::totalBytes(coroFrameBytes)));
+        e().movImm32signext(Reg::rdx,
+                            static_cast<int32_t>(coroFrameBytes));
+        e().movImm32signext(Reg::rcx, 0);
+        callSym((void*)&xyo_native_coro_create);
+        Emitter::Label made = e().newLabel();
+        e().testRR(Reg::rax, Reg::rax);
+        e().jcc(Cond::ne, made);
+        // OOM: mark stopped and return through the normal epilogue so the
+        // caller's stopped check stops the script instead of using garbage.
+        e().movImm32signext(Reg::rcx, 1);
+        e().movRM32(Reg::rbx,
+                    static_cast<int32_t>(offsetof(JitCtx, stopped)),
+                    Reg::rcx);
+        e().jmp(ret());
+        e().bind(made);
+        e().movRM(Reg::rbp, coroSelfSlot, Reg::rax);
+        e().bind(haveHandle);
+    }
+    // resume 先（この suspend 列の直後に bind されるラベル）を RIP 相対で保存。
+    e().leaLabel(Reg::rcx, resume);
+    e().movRM(Reg::rax,
+              static_cast<int32_t>(NativeCoroFrame::kResumeOff), Reg::rcx);
+    // 実効レジスタ（callee-saved）を保存。使うものだけ。
+    if (coroHasRegions) {
+        e().movRM(Reg::rax, static_cast<int32_t>(NativeCoroFrame::kR12Off),
+                  Reg::r12);
+        e().movRM(Reg::rax, static_cast<int32_t>(NativeCoroFrame::kR13Off),
+                  Reg::r13);
+        e().movRM(Reg::rax, static_cast<int32_t>(NativeCoroFrame::kR14Off),
+                  Reg::r14);
+    }
+    if (coroUsesR15)
+        e().movRM(Reg::rax, static_cast<int32_t>(NativeCoroFrame::kR15Off),
+                  Reg::r15);
+    // 局所フレーム [rsp, rsp + frameBytes) を handle の frame 領域へ複写。
+    // スロットは rbp 相対だが frame 先頭（rsp）からの相対位置は不変なので、
+    // 再開時の新しいスタックフレームへ同じバイト列を戻せばよい。
+    e().lea(Reg::rdi, Reg::rax,
+            static_cast<int32_t>(NativeCoroFrame::kFrameOff));
+    e().movRR(Reg::rsi, Reg::rsp);
+    e().movImm32signext(Reg::rcx,
+                        static_cast<int32_t>(coroFrameBytes / 8));
+    e().repMovsq();
+    // 呼出し元（親の call サイトまたは scheduler）へ、どの handle が
+    // suspend したかを伝える。rax は repMovsq で壊れない。
+    e().movRM(Reg::rbx,
+              static_cast<int32_t>(offsetof(JitCtx, nativeCoroSuspended)),
+              Reg::rax);
+    // 再開後は caller-saved の GPR/XMM が未定義（slot と callee-saved は
+    // 復元済み）。Emitter のシンボリックタグを破棄しないと直後の
+    // xaReloadAll() やスロット再読込が「既にレジスタにある」と誤認して
+    // 省略され、再開直後に陳腐化したレジスタを読む。
+    e().clobberCoroResume();
+    // done を立てない epilogue で呼出し元へ戻る。
+    e().jmp(coroSuspendRet);
+}
+
 void Lowerer::emitLoopYield(mlir::Op& op) {
     mayYield = true;
     // warp 属性は「静的に warp 手続き内で生成された」ことだけを表す。
@@ -117,8 +189,18 @@ void Lowerer::emitLoopYield(mlir::Op& op) {
     e().jcc(Cond::ne, done);
     emitWarpDueCheckNative(*this, handBB, done);
     e().bind(handBB);
-    e().movRR(Reg::rdi, Reg::rbx);
-    callSym((void*)&xyo_yield);
+    if (coroFn) {
+        // stackless coroutine: Fiber 切替の代わりにフレームを heap へ
+        // スナップショットして scheduler へ return する。再開時はここから。
+        Emitter::Label resume = e().newLabel();
+        emitCoroSuspend(resume);
+        e().bind(resume);
+        // call をまたいだ直後と同じ状態に戻す（xmm 割付の再ロード）。
+        xaReloadAll();
+    } else {
+        e().movRR(Reg::rdi, Reg::rbx);
+        callSym((void*)&xyo_yield);
+    }
     if (!funcListHdr.empty()) reloadFuncListHdr();
     e().bind(done);
 }
@@ -268,8 +350,15 @@ void Lowerer::emitWarpYield(mlir::Op& op) {
         e().movRM(Reg::r8, static_cast<int32_t>(offsetof(Variable, value)),
                   Reg::rax);
     }
-    e().movRR(Reg::rdi, Reg::rbx);
-    callSym((void*)&xyo_yield);
+    if (coroFn) {
+        Emitter::Label resume = e().newLabel();
+        emitCoroSuspend(resume);
+        e().bind(resume);
+        xaReloadAll();
+    } else {
+        e().movRR(Reg::rdi, Reg::rbx);
+        callSym((void*)&xyo_yield);
+    }
     if (!funcListHdr.empty()) reloadFuncListHdr();
     // reload → 結果スロットへ。call をまたぐ値はすべてスロット経由。
     size_t ri = 0;
@@ -394,8 +483,15 @@ void Lowerer::emitWaitUntil(mlir::Op& op) {
     e().testRR(Reg::rax, Reg::rax);
     Emitter::Label skip = e().newLabel();
     e().jcc(Cond::e, skip);
-    e().movRR(Reg::rdi, Reg::rbx);
-    callSym((void*)&xyo_yield);
+    if (coroFn) {
+        Emitter::Label resume = e().newLabel();
+        emitCoroSuspend(resume);
+        e().bind(resume);
+        xaReloadAll();
+    } else {
+        e().movRR(Reg::rdi, Reg::rbx);
+        callSym((void*)&xyo_yield);
+    }
     if (!funcListHdr.empty()) reloadFuncListHdr();
     e().bind(skip);
     e().jmp(head);
@@ -428,8 +524,15 @@ void Lowerer::emitBcastWait(mlir::Op& op) {
     e().jcc(Cond::e, yieldBB);
     e().jmp(head);
     e().bind(yieldBB);
-    e().movRR(Reg::rdi, Reg::rbx);
-    callSym((void*)&xyo_yield);
+    if (coroFn) {
+        Emitter::Label resume = e().newLabel();
+        emitCoroSuspend(resume);
+        e().bind(resume);
+        xaReloadAll();
+    } else {
+        e().movRR(Reg::rdi, Reg::rbx);
+        callSym((void*)&xyo_yield);
+    }
     if (!funcListHdr.empty()) reloadFuncListHdr();
     e().jmp(head);
     e().bind(done);
@@ -460,8 +563,15 @@ bool Lowerer::emitWaitOp(mlir::Op& op) {
         e().jcc(Cond::e, yieldBB);
         e().jmp(head);
         e().bind(yieldBB);
-        e().movRR(Reg::rdi, Reg::rbx);
-        callSym((void*)&xyo_yield);
+        if (coroFn) {
+            Emitter::Label resume = e().newLabel();
+            emitCoroSuspend(resume);
+            e().bind(resume);
+            xaReloadAll();
+        } else {
+            e().movRR(Reg::rdi, Reg::rbx);
+            callSym((void*)&xyo_yield);
+        }
         if (!funcListHdr.empty()) reloadFuncListHdr();
         e().jmp(head);
         e().bind(done);
@@ -477,6 +587,32 @@ bool Lowerer::emitEmptyRepeatOp(mlir::Op& op) {
     if (n == "xyo.empty_repeat") {
         if (op.operands.empty()) {
             failOp(op, "empty_repeat needs count");
+            return true;
+        }
+        if (coroFn) {
+            mayYield = true;
+            ldI(op.operands[0], Reg::rdi);
+            callSym((void*)&xyo_to_num);       // xmm0 = count as double
+            e().movRR(Reg::rdi, Reg::rbx);
+            callSym((void*)&xyo_empty_repeat_begin);
+            if (!funcListHdr.empty()) reloadFuncListHdr();
+            Emitter::Label head = e().newLabel();
+            Emitter::Label done = e().newLabel();
+            e().bind(head);
+            e().movRR(Reg::rdi, Reg::rbx);
+            callSym((void*)&xyo_empty_repeat_step);
+            if (!funcListHdr.empty()) reloadFuncListHdr();
+            e().testRR(Reg::rax, Reg::rax);
+            e().jcc(Cond::e, done);
+            {
+                Emitter::Label resume = e().newLabel();
+                emitCoroSuspend(resume);
+                e().bind(resume);
+                xaReloadAll();
+            }
+            if (!funcListHdr.empty()) reloadFuncListHdr();
+            e().jmp(head);
+            e().bind(done);
             return true;
         }
         mayYield = true;
