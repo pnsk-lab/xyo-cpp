@@ -341,6 +341,48 @@ int testCompactListWrites() {
     return g_fail;
 }
 
+
+int testMultipleAppendOrdering() {
+    if (!hostAvx2()) return 0;
+    Runtime rt;
+    Sprite sprite{&rt};
+    Target target{&rt, &sprite};
+    makeWriteTarget(rt, target, "w", {});
+    target.variables.emplace(
+        "w2", Variable::create("w2", u"w2", Variable::kListType, false));
+    Variable* w0 = target.lookupVariableById("w");
+    Variable* w1 = target.lookupVariableById("w2");
+    CHECK(w0 && w0->list && w1 && w1->list);
+    if (!w0 || !w0->list || !w1 || !w1->list) return g_fail;
+
+    gpu::Program p;
+    op(p.code, gpu::OP_ITER);
+    pushF(p.code, 1.0f);
+    op(p.code, gpu::OP_ADD);
+    op(p.code, gpu::OP_LIST_APPEND, 0);
+    op(p.code, gpu::OP_ITER);
+    pushF(p.code, 1.0f);
+    op(p.code, gpu::OP_ADD);
+    pushF(p.code, 10.0f);
+    op(p.code, gpu::OP_MUL);
+    op(p.code, gpu::OP_LIST_APPEND, 1);
+    op(p.code, gpu::OP_HALT);
+    p.writeLists.push_back({"w", u"w"});
+    p.writeLists.push_back({"w2", u"w2"});
+    p.maxListEvents = 2;
+    CHECK(gpu::cpuSimdProgramSupported(p));
+    CHECK(runWriteProgram(p, rt, target, 16));
+    CHECK(w0->list->len == 16);
+    CHECK(w1->list->len == 16);
+    if (w0->list->len == 16 && w1->list->len == 16) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            CHECK(w0->list->get0(i).asNumberUnchecked() == double(i + 1));
+            CHECK(w1->list->get0(i).asNumberUnchecked() == 10.0 * (i + 1));
+        }
+    }
+    return g_fail;
+}
+
 int testAppendListLimit() {
     if (!hostAvx2()) return 0;
     Runtime rt;
@@ -418,6 +460,7 @@ int test_gpu_cpu_simd_main() {
     testRandomLanes();
     testListExecutor();
     testCompactListWrites();
+    testMultipleAppendOrdering();
     testAppendListLimit();
     testRuntimeWriteback();
     std::printf("gpu-cpu-simd: %d checks, %d failures\n",

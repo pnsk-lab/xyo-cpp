@@ -696,8 +696,9 @@ extern "C" int32_t xyo_gpu_repeat(JitCtx* c, const void* progPtr,
     if (dbg)
         std::fprintf(stderr, "xyo-gpu: executed %u lanes\n", lanes);
     // list append 出力の検証を全件先に済ませる（不正なら副作用なしで CPU）。
-    const size_t stride =
-        gpu::laneOutStride(req.nWb, req.maxListEvents);
+    const size_t stride = req.compactListEvents
+        ? gpu::laneOutStride(req.nWb, 0)
+        : gpu::laneOutStride(req.nWb, req.maxListEvents);
     const double* lo = req.laneOut;
     const uint32_t listCountOff = gpu::laneOutListCountOffset(nWb);
     const uint32_t listEventsOff = gpu::laneOutListEventsOffset(nWb);

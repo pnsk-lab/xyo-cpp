@@ -331,17 +331,14 @@ __attribute__((target("avx2"))) inline bool pushAvx(
 
 __attribute__((target("avx2"))) bool writeGroupOutput(
     const ExecRequest& req, uint32_t lane0, uint32_t count,
-    const double* slots, const uint32_t* wbMask, uint32_t eventCount,
-    double* out) {
-    const uint32_t stride = laneOutStride(req.nWb, req.maxListEvents);
+    const double* slots, const uint32_t* wbMask, double* out) {
+    const uint32_t stride = laneOutStride(req.nWb, 0);
     const uint32_t mw = (req.nWb + 31) / 32;
     for (uint32_t j = 0; j < count; ++j) {
         const uint32_t lane = lane0 + j;
         double* base = out + size_t(lane) * stride;
         const bool first = lane == 0;
         const bool down = first ? req.penDown : req.penDownAll;
-        if (req.maxListEvents)
-            base[laneOutListCountOffset(req.nWb)] = double(eventCount);
         if (lane + 1 != req.lanes) {
             // CPU executor は laneStateOnlyFinal を返し、runtime は中間
             // レーンを走査しない。ここで flags/count を埋める必要はなく、
@@ -403,7 +400,7 @@ __attribute__((target("avx2"))) bool executeGroupAvx2(
         __m256d a, b;
         switch (op) {
         case OP_HALT:
-            return writeGroupOutput(req, lane0, count, slots, wbMask, eventCount, out);
+            return writeGroupOutput(req, lane0, count, slots, wbMask, out);
         case OP_PUSH: {
             float f;
             std::memcpy(&f, &ar, 4);
@@ -631,7 +628,9 @@ bool cpuSimdExecParallel(ExecRequest& req) {
     req.compactListEventStride = 0;
     if (!supportedProgram(req)) return false;
 #ifdef XYO_GPU_CPU_AVX2
-    const uint32_t stride = laneOutStride(req.nWb, req.maxListEvents);
+    // list event は compact payload へ出すため laneOut には legacy event
+    // 領域を確保しない。runtime も compact 時は同じ stride で読む。
+    const uint32_t stride = laneOutStride(req.nWb, 0);
     const size_t outElems = size_t(req.lanes) * stride;
     thread_local double* out = nullptr;
     thread_local size_t outCap = 0;
