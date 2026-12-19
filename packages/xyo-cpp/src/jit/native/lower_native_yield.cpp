@@ -228,6 +228,15 @@ void Lowerer::emitWarpYield(mlir::Op& op) {
         pos = end + 1;
     }
     mayYield = true;
+    // wmask: ループ内で実際に書き込む変数だけを handoff 時に spill する。
+    // 読取専用で運搬している変数を古い値で書き戻すと、yield 中に他スクリプトが
+    // 更新した値を潰してしまう（LLVM lowering と同じ契約）。
+    std::vector<char> writeMask(namePairs.size(), 1);
+    if (op.hasAttr("wmask")) {
+        const std::string wm(op.attrStr("wmask"));
+        for (size_t i = 0; i < wm.size() && i < writeMask.size(); ++i)
+            writeMask[i] = wm[i] == '1';
+    }
     std::string kinds(op.attrStr("kinds"));
     std::vector<char> kind(namePairs.size(), 'b');
     bool kindsOk = kinds.size() == namePairs.size();
@@ -335,6 +344,10 @@ void Lowerer::emitWarpYield(mlir::Op& op) {
     e().bind(handBB);
     oi = 0;
     for (size_t i = 0; i < namePairs.size(); ++i) {
+        if (!writeMask[i]) {
+            oi += kind[i] == 'b' ? 2 : 1;
+            continue;
+        }
         loadVarPtr(varSlotIdx[i], Reg::r8);
         if (kind[i] == 'i') {
             const mlir::Value& v = op.operands[oi++];

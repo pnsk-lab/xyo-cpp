@@ -12,9 +12,7 @@
 #include <cmath>
 #include <ctime>
 #include <limits>
-#ifdef __EMSCRIPTEN__
 #include <mutex>
-#endif
 
 // M_PI/M_LN10 não são padrão ISO — fora do POSIX podem não existir em <cmath>
 #ifndef M_PI
@@ -35,6 +33,10 @@
 #include "../jit/jit.hpp"
 #ifdef __EMSCRIPTEN__
 #include "../wasm/hot_jit.hpp"
+#endif
+#ifdef XYO_SAIKYO
+#include "../jit/closedform.hpp"
+#include "../jit/saikyo_bridge.hpp"
 #endif
 #include "../model/target.hpp"
 #include "../rt/runtime_helpers.hpp"
@@ -541,12 +543,127 @@ Value opMathop(const ArgValues& a, BlockUtility&) {
 extern "C" int32_t xyo_gpu_repeat(JitCtx*, const void*, double);
 #endif
 
+// SAIKYO 閉形式ループのインタプリタ経路 — カウンタ（テスト用）。
+// matpow の xyo_matpow_runs と同じく extern "C" の単純な整数。
+extern "C" int64_t xyo_saikyo_interp_runs = 0;
+extern "C" int64_t xyo_saikyo_interp_rejects = 0;
+
+#ifdef XYO_SAIKYO
+/// warp 中の control_repeat を SAIKYO 閉形式で直接評価する。
+/// 成功（書き戻しまで完了 or 0 反復確定）なら true。false なら何も
+/// 変更していないので逐次ループへそのまま落ちる。
+static bool tryInterpClosedForm(double times, BlockUtility& u) {
+    using xyo::jit::ClosedFormPlan;
+    Target* target = u.target();
+    if (!target || !target->blocks || !u.op) return false;
+    Runtime* rt = u.runtime();
+    if (!rt || rt->blockCountEnabled) return false;
+    if (!std::isfinite(times) || times < 0 || times > 9.0e15) return false;
+
+    const BlockCached* op = u.op;
+    const Block* source = target->blocks->getBlock(op->id);
+    if (!source) return false;
+
+    // コンパイル/公開は1回だけ（クローンや worker スレッドと共有）。
+    static std::mutex saikyoMutex;
+    const ClosedFormPlan* plan = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(saikyoMutex);
+        if (!op->saikyoChecked) {
+            std::string why;
+            if (auto analyzed = jit::analyzeClosedForm(
+                    *target->blocks, source, &why)) {
+                op->saikyoPlan = std::make_shared<ClosedFormPlan>(
+                    std::move(*analyzed));
+            }
+            op->saikyoChecked = true;
+        }
+        plan = static_cast<const ClosedFormPlan*>(op->saikyoPlan.get());
+    }
+    if (!plan) return false;
+
+    const int64_t k = int64_t(plan->vars.size());
+    if (k <= 0 || k > 4) return false;
+
+    // ctlRepeat は jsRound（JS Math.round）で回数を決めるので、逐次と
+    // 一致するよう同じ丸め後の値を trip として渡す（証明書の count 式と
+    // 一致しない場合は eval 側が拒否する）。
+    const int64_t trip = int64_t(times);
+
+    // 状態変数の解決。読み取りは逐次ループが初回反復で見る値と同じ
+    // （これから書き戻しが起きるまで他の書き込みは入らない — warp 中）。
+    Variable* vslot[4] = {nullptr, nullptr, nullptr, nullptr};
+    const Value* vars[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int64_t i = 0; i < k; ++i) {
+        const BlockField& f = *plan->vars[size_t(i)];
+        // フィールド値は変数名の文字列。ビューはその場限りなので
+        // lookupOrCreateVariable のコピーに委ねる（matpow と同じく
+        // 実在変数しか来ないはずだが、無ければ作るのが Scratch 意味論）。
+        std::u16string varName(cast::toString(f.value)->view());
+        Variable* var = target->lookupOrCreateVariable(f.id, varName);
+        if (!var) return false;
+        vslot[size_t(i)] = var;
+        vars[size_t(i)] = &var->value;
+    }
+
+    // 書き戻す変数ごとに xyo_saikyo_eval。結果は一旦ローカルへ保持し、
+    // 全て ret==1（または書き込み無し）のときだけまとめて書き戻す。
+    uint8_t writ[4] = {0, 0, 0, 0};
+    int32_t post[4] = {0, 0, 0, 0};
+    for (int64_t i = 0; i < k; ++i) {
+        writ[size_t(i)] = uint8_t(plan->written[size_t(i)]);
+        post[size_t(i)] = plan->postSrc[size_t(i)];
+    }
+    double results[4] = {0, 0, 0, 0};
+    bool any = false;
+    for (int64_t i = 0; i < k; ++i) {
+        if (!plan->written[size_t(i)]) continue;
+        const auto& blob = plan->blobs[size_t(i)];
+        if (blob.empty()) return false;
+        any = true;
+        double out[1] = {0};
+        const int ret = jit::saikyo::xyo_saikyo_eval(
+            nullptr, blob.data(), int64_t(blob.size()), vars, k,
+            int64_t(plan->boundVar), trip, writ, post, out);
+        if (ret == 0) {
+            ++xyo_saikyo_interp_rejects;
+            return false;   // ドメイン外 — 逐次ループへ
+        }
+        if (ret == 2)
+            return true;    // 0 反復確定: 書き込み無しでループ終了
+        results[size_t(i)] = out[0];
+    }
+    if (!any) return true;   // 書き込み無しループ（実際には来ないはず）
+
+    for (int64_t i = 0; i < k; ++i) {
+        if (!plan->written[size_t(i)]) continue;
+        Variable* var = vslot[size_t(i)];
+        var->value = Value::num(results[size_t(i)]);
+        rt->notifyWaitVariableWrite(*var);
+        if (jitMode() == JitMode::HotSpot)
+            var->observeValueType(var->value);
+    }
+    ++xyo_saikyo_interp_runs;
+    return true;
+}
+#endif // XYO_SAIKYO
+
 Value ctlRepeat(const ArgValues& a, BlockUtility& u) {
     double times = jsnum::jsRound(num(a, "TIMES"));
     ExecContext& sf = u.stackFrame();
     if (!sf.hasLoopCounter) {
         sf.loopCounter = times;
         sf.hasLoopCounter = true;
+#ifdef XYO_SAIKYO
+        // 閉形式ループ（warp 中のみ）: 本体が純粋多項式の repeat は
+        // SAIKYO の証明付き閉形式で最終値へ直接進める。評価は実行時に
+        // 初期値・反復回数が証明ドメイン内か再検査し、外なら逐次へ落ちる
+        // （JIT の emitClosedFormPlan と同じ安全構造）。
+        StackFrame* sfFrame = u.thread ? u.thread->peekStackFrame() : nullptr;
+        if (sfFrame && sfFrame->warpMode &&
+            tryInterpClosedForm(times, u))
+            sf.loopCounter = 0;
+#endif
 #ifdef __EMSCRIPTEN__
         // The LLVM JIT emits the same delegation around counted warp loops.
         // Browser WASM HotSpot modules cannot yet lower GPU bytecode themselves,

@@ -1031,7 +1031,8 @@ struct Lowerer {
     std::vector<LValue*> spillAndYieldBits(
         const std::vector<std::string>& ids,
         const std::vector<std::string>& names,
-        const std::vector<LValue*>& bits);
+        const std::vector<LValue*>& bits,
+        const std::vector<char>* writeMask = nullptr);
     void emitChunkedRepeat(Op& op, LValue* count, const ChunkInfo& info);
     llvm::AllocaInst* yieldCounter();
     void emitOp(Op& op);
@@ -2921,9 +2922,12 @@ std::vector<llvm::Value*> Lowerer::spillAndYield(
 
 std::vector<llvm::Value*> Lowerer::spillAndYieldBits(
     const std::vector<std::string>& ids, const std::vector<std::string>& names,
-    const std::vector<LValue*>& bits) {
+    const std::vector<LValue*>& bits, const std::vector<char>* writeMask) {
     std::vector<LValue*> reloaded;
     for (size_t i = 0; i < ids.size(); ++i) {
+        // 読取専用で運搬した変数は書き戻さない（他スクリプトの更新を
+        // yield 前の古い運搬値で潰さない）。yield 後は必ず再読込する。
+        if (writeMask && i < writeMask->size() && !(*writeMask)[i]) continue;
         LValue* var = slotVariable(ids[i], names[i], false);
         b.CreateStore(bits[i],
                       b.CreateConstGEP1_32(i8(), var,
@@ -4677,8 +4681,16 @@ void Lowerer::emitOp(Op& op) {
                 llvm::ConstantInt::get(i64(), kNumBitsLimit),
                 b.CreateBitCast(preD[i], i64()));
         }
+        std::vector<char> writeMask;
+        if (op.hasAttr("wmask")) {
+            const std::string wm(op.attrStr("wmask"));
+            writeMask.assign(namePairs.size(), 1);
+            for (size_t i = 0; i < wm.size() && i < writeMask.size(); ++i)
+                writeMask[i] = wm[i] == '1';
+        }
         std::vector<LValue*> reloadedBits =
-            spillAndYieldBits(ids, names, preBits);
+            spillAndYieldBits(ids, names, preBits,
+                              op.hasAttr("wmask") ? &writeMask : nullptr);
         std::vector<LValue*> reloadedD(namePairs.size(), nullptr);
         std::vector<LValue*> reloadedI(namePairs.size(), nullptr);
         for (size_t i = 0; i < namePairs.size(); ++i) {

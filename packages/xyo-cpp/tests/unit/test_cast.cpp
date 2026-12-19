@@ -717,6 +717,7 @@ extern int test_opt_flags_main();
 extern int test_mlir_main();
 #endif
 extern int test_saikyo_main();
+extern int test_saikyo_interp_main();
 extern int test_x86_emit_main();
 extern int test_lower_native_main();
 extern int test_gpu_cpu_simd_main();
@@ -842,6 +843,7 @@ int main() {
     int mlirFail = test_mlir_main();
 #endif
     int saikyoFail = test_saikyo_main();
+    int saikyoInterpFail = test_saikyo_interp_main();
     int x86EmitFail = test_x86_emit_main();
     int lowerNativeFail = test_lower_native_main();
     int gpuCpuSimdFail = test_gpu_cpu_simd_main();
@@ -851,7 +853,7 @@ int main() {
             equalityLiteralFail + colorFastFail + motionNumericFail + slotHoistFail +
             listCodegenBoundsFail + nanCodegenFail + literalContextFail + numericPromotionFail + typeProfileFail + dangerFail + listStringInternFail +
             glChunkPlanFail + scratchCompatFail + listLimitFail + listReadMemoFail + sstrConsFail + gcPoolFail +
-            optFlagsFail + layqFail + mlirFail + saikyoFail + x86EmitFail + lowerNativeFail + optimizeFail + gpuCpuSimdFail)
+            optFlagsFail + layqFail + mlirFail + saikyoFail + saikyoInterpFail + x86EmitFail + lowerNativeFail + optimizeFail + gpuCpuSimdFail)
                ? 1
                : 0;
 }

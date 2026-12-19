@@ -226,7 +226,11 @@ if(XYO_JIT)
   file(GLOB_RECURSE XYO_JIT_SOURCES CONFIGURE_DEPENDS src/jit/*.cpp)
   list(REMOVE_ITEM XYO_JIT_SOURCES
        ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/nojit_stub.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/saikyo_bridge.cpp)
+       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/saikyo_bridge.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/closedform.cpp)
+  # closedform.cpp はインタプリタ（ctlRepeat の SAIKYO 閉形式経路）からも
+  # 呼ばれるので XYO_JIT の有無に関わらずコアへ入れる。LLVM/JIT 非依存。
+  list(APPEND XYO_CORE_SOURCES src/jit/closedform.cpp)
   if(XYO_JIT_BACKEND STREQUAL "llvm")
     list(REMOVE_ITEM XYO_JIT_SOURCES
          ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_none.cpp

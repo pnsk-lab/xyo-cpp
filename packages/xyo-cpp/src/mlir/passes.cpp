@@ -393,6 +393,10 @@ struct LoopCandidate {
     // ガード版: entry は定数でなく、入口ガード（int_exact_ok）が
     // 整数性を保証する。区間の起点はガード範囲。
     bool intGuarded = false;
+    // このループ本体が変数へ書き込むか。getvar だけの読取専用変数も
+    // 値を運搬するが、実メモリへの書き戻し/spill は絶対に行わない
+    // （yield で他スクリプトが更新した値を古い運搬値で潰さない）。
+    bool written = false;
 };
 
 /// 昇格できる「葉」の op（入れ子 region は xyo.if だけ別扱い）。
@@ -680,7 +684,9 @@ bool scanBlock(Block& b, Scan* s, int depth) {
             LoopCandidate c;
             c.id = std::string(op->attrStr("id"));
             c.name = std::string(op->attrStr("name"));
-            s->cands.emplace(c.id, c);
+            c.written = op->name == "xyo.setvar";
+            auto [it, inserted] = s->cands.emplace(c.id, c);
+            if (c.written) it->second.written = true;
         }
     }
     return true;
@@ -3139,7 +3145,7 @@ struct Promoter {
                     // 持ち回らず d だけを spill/reload する（本体が
                     // add.f/mod.f だけになり LLVM が最適化しやすい）。
                     // 整数ループは i64 だけを持ち回る。
-                    std::string vars, kinds;
+                    std::string vars, kinds, wmask;
                     std::vector<Value> operands;
                     std::vector<Type> results;
                     for (size_t i = 0; i < order.size(); ++i) {
@@ -3148,6 +3154,7 @@ struct Promoter {
                         vars += c.id;
                         vars += '\x1f';
                         vars += c.name;
+                        wmask += c.written ? '1' : '0';
                         // 変数ごとの運搬表現: i=i32, d=f64 のみ, b=(bits,f64)。
                         const char kd = kindOf(c.id);
                         if (kd == 'i') {
@@ -3167,7 +3174,8 @@ struct Promoter {
                         }
                     }
                     AttrMap wyAttrs{{"vars", Attr::str(std::move(vars))},
-                                    {"kinds", Attr::str(std::move(kinds))}};
+                                    {"kinds", Attr::str(std::move(kinds))},
+                                    {"wmask", Attr::str(std::move(wmask))}};
                     if (boxLoop_) wyAttrs["box"] = Attr::integer(1);
                     Op* wy = make("xyo.warp_yield", std::move(operands),
                                   std::move(results), std::move(wyAttrs));
@@ -3192,6 +3200,7 @@ struct Promoter {
                 // 整数ループは from_int で spill し to_int で戻す。
                 for (const std::string& id : order) {
                     LoopCandidate& c = cands[id];
+                    if (!c.written) continue;  // 読取専用: 古い値で潰さない
                     Value sv = c.bits;
                     if (intLoop && c.isInt) sv = intBitsOf(c.iv, b, out);
                     Op* st = make("xyo.setvar", {sv}, {},
@@ -3245,6 +3254,7 @@ struct Promoter {
                 }
                 for (const std::string& id : order) {
                     LoopCandidate& c = cands[id];
+                    if (!c.written) continue;  // 読取専用: 古い値で潰さない
                     Value sv = c.bits;
                     if (intLoop && c.isInt) sv = intBitsOf(c.iv, b, out);
                     Op* st = make("xyo.setvar", {sv}, {},
@@ -4007,12 +4017,15 @@ struct Promoter {
                 LoopCandidate& c = cands[order[i]];
                 Value wv;
                 if (intLoop && c.isInt) {
-                    Op* fx = m.create("xyo.from_int", {loop->result(roff)},
-                                       {Type::value()});
-                    fx->parent = &parent;
-                    wb.push_back(fx);
-                    wv = fx->result(0);
+                    if (c.written) {
+                        Op* fx = m.create("xyo.from_int", {loop->result(roff)},
+                                           {Type::value()});
+                        fx->parent = &parent;
+                        wb.push_back(fx);
+                        wv = fx->result(0);
+                    }
                     ++roff;
+                    if (!c.written) continue;
                     Op* st = m.create("xyo.setvar", {wv}, {},
                                       {{"id", Attr::str(c.id)},
                                        {"name", Attr::str(c.name)}});
@@ -4021,18 +4034,22 @@ struct Promoter {
                     continue;
                 }
                 if (kindOf(c.id) == 'd') {
-                    Op* bx = m.create("xyo.box.f", {loop->result(roff)},
-                                       {Type::value()});
-                    bx->parent = &parent;
-                    wb.push_back(bx);
+                    if (c.written) {
+                        Op* bx = m.create("xyo.box.f", {loop->result(roff)},
+                                           {Type::value()});
+                        bx->parent = &parent;
+                        wb.push_back(bx);
+                    }
                     ++roff;
-                    Op* st = m.create("xyo.setvar", {bx->result(0)}, {},
+                    if (!c.written) continue;
+                    Op* st = m.create("xyo.setvar", {wb.back()->result(0)}, {},
                                       {{"id", Attr::str(c.id)},
                                        {"name", Attr::str(c.name)}});
                     st->parent = &parent;
                     wb.push_back(st);
                     continue;
                 }
+                if (!c.written) { roff += 2; continue; }
                 wv = loop->result(roff);
                 roff += 2;
                 Op* st = m.create("xyo.setvar", {wv}, {},
@@ -4818,17 +4835,20 @@ struct Promoter {
             thenB->ops.push_back(y);
         }
         // (6) 脱出後の書き戻し（runWhile と同じく select なし）。
+        size_t wpos = loopIndex;
         for (size_t i = 0; i < order.size(); ++i) {
             LoopCandidate& c = cands[order[i]];
+            if (!c.written) continue;
             Op* st = make("xyo.setvar", {ifOp->result(2 * i)}, {},
                           {{"id", Attr::str(c.id)},
                            {"name", Attr::str(c.name)}});
             st->parent = &parent;
             parent.ops.insert(parent.ops.begin() +
-                                  static_cast<ptrdiff_t>(loopIndex + i),
+                                  static_cast<ptrdiff_t>(wpos),
                               st);
+            ++wpos;
         }
-        loopIndex += order.size();
+        loopIndex = wpos;
         if (stats) {
             ++stats->promotedLoops;
             stats->promotedVars += order.size();
@@ -4972,23 +4992,28 @@ struct Promoter {
                 LoopCandidate& c = pi.cands[id];
                 Value wv;
                 if (c.isInt) {
-                    Op* fx = pi.make("xyo.from_int", {intLoop->result(roff)},
-                                     {Type::value()});
-                    fx->parent = thenB;
-                    thenB->ops.push_back(fx);
-                    wv = fx->result(0);
+                    if (c.written) {
+                        Op* fx = pi.make("xyo.from_int", {intLoop->result(roff)},
+                                         {Type::value()});
+                        fx->parent = thenB;
+                        thenB->ops.push_back(fx);
+                        wv = fx->result(0);
+                    }
                     ++roff;
                 } else if (pi.kindOf(id) == 'd') {
-                    Op* bx = pi.make("xyo.box.f", {intLoop->result(roff)},
-                                     {Type::value()});
-                    bx->parent = thenB;
-                    thenB->ops.push_back(bx);
-                    wv = bx->result(0);
+                    if (c.written) {
+                        Op* bx = pi.make("xyo.box.f", {intLoop->result(roff)},
+                                         {Type::value()});
+                        bx->parent = thenB;
+                        thenB->ops.push_back(bx);
+                        wv = bx->result(0);
+                    }
                     ++roff;
                 } else {
-                    wv = intLoop->result(roff);
+                    if (c.written) wv = intLoop->result(roff);
                     roff += 2;
                 }
+                if (!c.written) continue;
                 Op* st = pi.make("xyo.setvar", {wv}, {},
                                  {{"id", Attr::str(c.id)},
                                   {"name", Attr::str(c.name)}});
@@ -5058,15 +5083,19 @@ struct Promoter {
                 LoopCandidate& c = pf.cands[id];
                 Value wv;
                 if (pf.kindOf(id) == 'd') {
-                    Op* bx = pf.make("xyo.box.f", {floatLoop->result(roff)},
-                                     {Type::value()});
-                    bx->parent = &parent;
-                    wb.push_back(bx);
-                    wv = bx->result(0);
+                    if (c.written) {
+                        Op* bx = pf.make("xyo.box.f", {floatLoop->result(roff)},
+                                         {Type::value()});
+                        bx->parent = &parent;
+                        wb.push_back(bx);
+                    }
                     ++roff;
+                    if (!c.written) continue;
+                    wv = wb.back()->result(0);
                 } else {
-                    wv = floatLoop->result(roff);
+                    if (c.written) wv = floatLoop->result(roff);
                     roff += 2;
+                    if (!c.written) continue;
                 }
                 Op* st = pf.make("xyo.setvar", {wv}, {},
                                  {{"id", Attr::str(c.id)},
@@ -5774,15 +5803,19 @@ struct Promoter {
                 LoopCandidate& c = pf.cands[id];
                 Value wv;
                 if (pf.kindOf(id) == 'd') {
-                    Op* bx = pf.make("xyo.box.f",
-                                     {loop->result(roff)}, {Type::value()});
-                    bx->parent = fThenB;
-                    fThenB->ops.push_back(bx);
-                    wv = bx->result(0);
+                    if (c.written) {
+                        Op* bx = pf.make("xyo.box.f",
+                                         {loop->result(roff)}, {Type::value()});
+                        bx->parent = fThenB;
+                        fThenB->ops.push_back(bx);
+                        wv = bx->result(0);
+                    }
                     ++roff;
+                    if (!c.written) continue;
                 } else {
-                    wv = loop->result(roff);
+                    if (c.written) wv = loop->result(roff);
                     roff += 2;
+                    if (!c.written) continue;
                 }
                 Op* st = pf.make("xyo.setvar", {wv}, {},
                                  {{"id", Attr::str(c.id)},
@@ -5814,38 +5847,43 @@ struct Promoter {
                 LoopCandidate& c = cands[id];
                 Value wv;
                 if (c.isInt) {
-                    Op* fx = make("xyo.from_int", {intVals[roff]},
-                                  {Type::value()});
-                    fx->parent = fElseB;
-                    fElseB->ops.push_back(fx);
-                    // 0 回反復では from_int ではなく元の実体を書く。
-                    Op* sel = make("xyo.select",
-                                   {wbRan->result(0), fx->result(0),
-                                    gv.at(id)},
-                                   {Type::value()});
-                    sel->parent = fElseB;
-                    fElseB->ops.push_back(sel);
-                    wv = sel->result(0);
+                    if (c.written) {
+                        Op* fx = make("xyo.from_int", {intVals[roff]},
+                                      {Type::value()});
+                        fx->parent = fElseB;
+                        fElseB->ops.push_back(fx);
+                        // 0 回反復では from_int ではなく元の実体を書く。
+                        Op* sel = make("xyo.select",
+                                       {wbRan->result(0), fx->result(0),
+                                        gv.at(id)},
+                                       {Type::value()});
+                        sel->parent = fElseB;
+                        fElseB->ops.push_back(sel);
+                        wv = sel->result(0);
+                    }
                     ++roff;
                 } else if (kindOf(id) == 'd') {
-                    Op* bx = make("xyo.box.f", {intVals[roff]},
-                                  {Type::value()});
-                    bx->parent = fElseB;
-                    fElseB->ops.push_back(bx);
-                    // 0 回反復では f64 影ではなく元の実体を書く
-                    // （文字列リテラルの型を失わない）。
-                    Op* sel = make("xyo.select",
-                                   {wbRan->result(0), bx->result(0),
-                                    gv.at(id)},
-                                   {Type::value()});
-                    sel->parent = fElseB;
-                    fElseB->ops.push_back(sel);
-                    wv = sel->result(0);
+                    if (c.written) {
+                        Op* bx = make("xyo.box.f", {intVals[roff]},
+                                      {Type::value()});
+                        bx->parent = fElseB;
+                        fElseB->ops.push_back(bx);
+                        // 0 回反復では f64 影ではなく元の実体を書く
+                        // （文字列リテラルの型を失わない）。
+                        Op* sel = make("xyo.select",
+                                       {wbRan->result(0), bx->result(0),
+                                        gv.at(id)},
+                                       {Type::value()});
+                        sel->parent = fElseB;
+                        fElseB->ops.push_back(sel);
+                        wv = sel->result(0);
+                    }
                     ++roff;
                 } else {
-                    wv = intVals[roff];
+                    if (c.written) wv = intVals[roff];
                     roff += 2;
                 }
+                if (!c.written) continue;
                 Op* st = make("xyo.setvar", {wv}, {},
                               {{"id", Attr::str(c.id)},
                                {"name", Attr::str(c.name)}});
@@ -5893,6 +5931,15 @@ struct Promoter {
             size_t roff = 0;
             for (size_t i = 0; i < order.size(); ++i) {
                 LoopCandidate& c = cands[order[i]];
+                if (!c.written) {
+                    // 読取専用で運搬した変数は実メモリへ書き戻さない
+                    // （他スクリプトが更新した値を古い運搬値で潰さない）。
+                    // 結果列の消費だけは全変数分そろえて進める。
+                    if (directInt && intLoop && c.isInt) ++roff;
+                    else if (kindOf(c.id) == 'd') ++roff;
+                    else roff += 2;
+                    continue;
+                }
                 Value resBits;
                 if (directInt && intLoop && c.isInt) {
                     Op* fx = m.create("xyo.from_int", {resOp->result(roff)},
