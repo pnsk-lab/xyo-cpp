@@ -928,7 +928,7 @@ if(XYO_BUILD_SHELL)
         -sMODULARIZE=1
         -sEXPORT_NAME=createXyo
         -sMAXIMUM_MEMORY=2147483648
-        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_selftest,_xyo_full_aot_g,_xyo_webgpu_warmup)
+        -sEXPORTED_FUNCTIONS=_main,_xyo_wasm_h,_xyo_wasm_now,_xyo_wasm_mod,_xyo_wasm_mathop,_xyo_wasm_selftest,_xyo_full_aot_g,_xyo_webgpu_warmup)
     endif()
     if(XYO_WASM_ASYNCIFY)
       target_link_options(xyo-cli PRIVATE -sASYNCIFY)

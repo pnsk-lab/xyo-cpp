@@ -56,6 +56,9 @@ EM_JS(int, xyo___instantiate, (const void* ptr, int len, int optimize), {
       env: {
         memory: mem,
         h: Module['_xyo_wasm_h'],
+        now: Module['_xyo_wasm_now'],
+        mod: Module['_xyo_wasm_mod'],
+        mathop: Module['_xyo_wasm_mathop'],
         g: Module['_xyo_full_aot_g'],
       },
     });

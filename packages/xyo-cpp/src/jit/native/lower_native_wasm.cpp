@@ -60,6 +60,9 @@ struct Scan {
     std::set<uint32_t> written;
     uint32_t procedureArgCount = 0;
     bool procedureReporter = false;
+    bool usesDays2000 = false;
+    bool usesMod = false;
+    bool usesMathop = false;
 
     void variable(const Op& op, bool write) {
         const std::string id(op.attrStr("id"));
@@ -92,6 +95,11 @@ struct Scan {
             // xyo.setvar op in the loop body.
             else if (op->name == "xyo.for_each") variable(*op, true);
             else if (op->name == "xyo.list.ptr") list(*op);
+            else if (op->name == "xyo.days2000") usesDays2000 = true;
+            else if (op->name == "xyo.mod" || op->name == "xyo.mod.f")
+                usesMod = true;
+            else if (op->name == "xyo.mathop" || op->name == "xyo.mathop.f")
+                usesMathop = true;
             else if (op->name == "xyo.hostarg") {
                 procedureArgCount = std::max(procedureArgCount,
                     static_cast<uint32_t>(op->attrInt("index") + 1));
@@ -117,11 +125,13 @@ public:
     Gen(mlir::Module& source, mlir::Module::Function& fn,
         std::vector<std::string> slots, const std::set<uint32_t>& written,
         std::vector<std::string> lists,
-        uint32_t procedureArgs, bool procedureReporter)
+        uint32_t procedureArgs, bool procedureReporter, bool useDaysNow,
+        bool useMod, bool useMathop)
         : source_(source), fn_(fn), slotIds_(std::move(slots)),
           listIds_(std::move(lists)),
           procedureArgCount_(procedureArgs),
-          procedureReporter_(procedureReporter) {
+          procedureReporter_(procedureReporter),
+          useDaysNow_(useDaysNow), useMod_(useMod), useMathop_(useMathop) {
         for (uint32_t i = 0; i < slotIds_.size(); ++i)
             slotIndex_[slotIds_[i]] = i;
         for (uint32_t i = 0; i < listIds_.size(); ++i)
@@ -135,6 +145,20 @@ public:
             {wasm::ValType::I32});
         out_.importMemory("env", "memory", 1);
         hostHelper_ = out_.importFunc("env", "h", helperType);
+        if (useDaysNow_) {
+            nowHelper_ = out_.importFunc("env", "now",
+                out_.type({}, {wasm::ValType::F64}));
+        }
+        if (useMod_) {
+            modHelper_ = out_.importFunc("env", "mod",
+                out_.type({wasm::ValType::F64, wasm::ValType::F64},
+                          {wasm::ValType::F64}));
+        }
+        if (useMathop_) {
+            mathopHelper_ = out_.importFunc("env", "mathop",
+                out_.type({wasm::ValType::I32, wasm::ValType::F64},
+                          {wasm::ValType::F64}));
+        }
         // loop/recursion fuel は全関数で共有する。個別関数 local だと
         // 再帰呼出しごとに上限が復活し、atomic warp の boundedness が失われる。
         fuelGlobal_ = out_.addGlobalI32(maxWarpIterations(), true);
@@ -209,6 +233,9 @@ private:
     wasm::Module out_;
     wasm::Code* code_ = nullptr;
     uint32_t hostHelper_ = 0;
+    uint32_t nowHelper_ = 0;
+    uint32_t modHelper_ = 0;
+    uint32_t mathopHelper_ = 0;
     uint32_t entryFunc_ = 0;
     uint32_t nextLocalIndex_ = 1;
     uint32_t bitsLocal_ = 0;
@@ -221,6 +248,9 @@ private:
     FuncInfo* current_ = nullptr;
     uint32_t procedureArgCount_ = 0;
     bool procedureReporter_ = false;
+    bool useDaysNow_ = false;
+    bool useMod_ = false;
+    bool useMathop_ = false;
     std::vector<std::string> slotIds_;
     std::unordered_map<std::string, uint32_t> slotIndex_;
     std::vector<std::string> listIds_;
@@ -585,6 +615,7 @@ private:
                n == "xyo.div" || n == "xyo.mod" || n == "xyo.round" ||
                n == "xyo.mathop" || n == "xyo.random" ||
                n == "xyo.timer" || n == "xyo.days2000" ||
+               n == "xyo.from_num" || n == "xyo.box.f" ||
                n == "xyo.strlen" || n == "xyo.list.length" ||
                n == "xyo.list.len" || n == "xyo.list.itemnum" ||
                n == "xyo.list.itemnum.i" || n == "xyo.list.item.num" ||
@@ -630,6 +661,15 @@ private:
         if (constBits(v, &bits)) {
             const xyo::Value constant{bits};
             c().f64Const(cast::toNumber(constant));
+            return;
+        }
+        if (v.op && (v.op->name == "xyo.from_num" ||
+                     v.op->name == "xyo.box.f") &&
+            !v.op->operands.empty()) {
+            // Numeric boxing round-trips through tagged bits. Keep the raw
+            // f64 in a register and only preserve the box's NaN canonicalization.
+            emitNumber(v.op->operands[0]);
+            nanToZero();
             return;
         }
         if (guaranteedNumericValue(v)) {
@@ -811,16 +851,9 @@ private:
         c().localSet(left);
         emitNumber(op.operands[1]);
         c().localSet(right);
-        const uint32_t scratch = scratchOffset();
-        c().localGet(0);
         c().localGet(left);
-        c().f64Store(3, scratch);
-        c().localGet(0);
         c().localGet(right);
-        c().f64Store(3, scratch + 8);
-        hostCall(3);
-        c().localGet(0);
-        c().f64Load(3, scratch);
+        c().call(modHelper_);
         canonicalBoxedFromF64();
     }
 
@@ -841,13 +874,9 @@ private:
         const uint32_t input = nextLocal(wasm::ValType::F64);
         emitNumber(op.operands[0]);
         c().localSet(input);
-        const uint32_t scratch = scratchOffset();
-        c().localGet(0);
+        c().i32Const(static_cast<int32_t>(fn));
         c().localGet(input);
-        c().f64Store(3, scratch);
-        hostCall(4, static_cast<int32_t>(fn));
-        c().localGet(0);
-        c().f64Load(3, scratch);
+        c().call(mathopHelper_);
         if (boxed) canonicalBoxedFromF64();
         else canonicalF64();
     }
@@ -917,13 +946,86 @@ private:
         c().localGet(out);
     }
 
+    // Leave Value::isNumber(bitsLocal) on the wasm stack.
+    void emitIsNumberBits(uint32_t bitsLocal) {
+        c().localGet(bitsLocal);
+        c().i64Const(48);
+        c().i64ShrU();
+        c().i64Const(0xFFF8);
+        c().i64And();
+        c().i64Const(0x7FF8);
+        c().i64Eq();
+        c().i32Eqz();
+        c().localGet(bitsLocal);
+        c().i64Const(static_cast<int64_t>(val::kNan));
+        c().i64Eq();
+        c().i32Or();
+    }
+
     void emitCompare(const Op& op) {
         int32_t mode = 0;
         if (op.name == "xyo.gt") mode = 1;
         else if (op.name == "xyo.eq") mode = 2;
-        emitTaggedBinaryHost(op, 17, mode, true);
+        if (op.operands.size() < 2) {
+            fail(op, "comparison needs two operands");
+            c().i32Const(0);
+            return;
+        }
+        const uint32_t leftBits = nextLocal(wasm::ValType::I64);
+        const uint32_t rightBits = nextLocal(wasm::ValType::I64);
+        const uint32_t leftNum = nextLocal(wasm::ValType::F64);
+        const uint32_t rightNum = nextLocal(wasm::ValType::F64);
+        const uint32_t possible = nextLocal(wasm::ValType::I32);
+        const uint32_t result = nextLocal(wasm::ValType::I32);
+        emitTagged(op.operands[0]);
+        c().localSet(leftBits);
+        emitTagged(op.operands[1]);
+        c().localSet(rightBits);
+        c().localGet(leftBits);
+        c().f64ReinterpretI64();
+        c().localSet(leftNum);
+        c().localGet(rightBits);
+        c().f64ReinterpretI64();
+        c().localSet(rightNum);
+
+        emitIsNumberBits(leftBits);
+        emitIsNumberBits(rightBits);
+        c().i32And();
+        // compareLessThan fast path rejects NaN on the right, greaterThan on
+        // the left, and equality on both. NaN inputs use the exact string/
+        // coercion host path instead of wasm's always-false f64 comparison.
+        if (mode == 0 || mode == 2) {
+            c().localGet(rightNum);
+            c().localGet(rightNum);
+            c().f64Eq();
+            c().i32And();
+        }
+        if (mode == 1 || mode == 2) {
+            c().localGet(leftNum);
+            c().localGet(leftNum);
+            c().f64Eq();
+            c().i32And();
+        }
+        c().localSet(possible);
+
+        c().localGet(possible);
+        c().if_();
+        c().localGet(leftNum);
+        c().localGet(rightNum);
+        if (mode == 0) c().f64Lt();
+        else if (mode == 1) c().f64Gt();
+        else c().f64Eq();
+        c().localSet(result);
+        c().else_();
+        storeScratchBits(0, leftBits);
+        storeScratchBits(1, rightBits);
+        hostCall(17, mode);
+        loadScratchF64();
         c().f64Const(0.0);
         c().f64Ne();
+        c().localSet(result);
+        c().end();
+        c().localGet(result);
     }
 
     void emitExactComparePred(const Op& op, int64_t pred) {
@@ -2264,16 +2366,9 @@ private:
                 c().localSet(left);
                 emitNumber(op.operands[1]);
                 c().localSet(right);
-                const uint32_t scratch = scratchOffset();
-                c().localGet(0);
                 c().localGet(left);
-                c().f64Store(3, scratch);
-                c().localGet(0);
                 c().localGet(right);
-                c().f64Store(3, scratch + 8);
-                hostCall(3);
-                c().localGet(0);
-                c().f64Load(3, scratch);
+                c().call(modHelper_);
                 canonicalF64();
             }
             storeResult(op.result(0));
@@ -2585,9 +2680,13 @@ private:
         }
         if (n == "xyo.timer" || n == "xyo.days2000") {
             const uint32_t scratch = scratchOffset();
-            hostCall(n == "xyo.timer" ? 27 : 15);
-            c().localGet(0);
-            c().f64Load(3, scratch);
+            if (n == "xyo.days2000") {
+                c().call(nowHelper_);
+            } else {
+                hostCall(27);
+                c().localGet(0);
+                c().f64Load(3, scratch);
+            }
             canonicalBoxedFromF64();
             storeResult(op.result(0));
             return;
@@ -2755,7 +2854,8 @@ NativeWasmLowered lowerNativeWasm(mlir::Module& source,
         return missing;
     }
     Gen gen(source, *fn, scan.slotIds, scan.written, scan.listIds,
-            scan.procedureArgCount, scan.procedureReporter);
+            scan.procedureArgCount, scan.procedureReporter,
+            scan.usesDays2000, scan.usesMod, scan.usesMathop);
     return gen.run();
 }
 

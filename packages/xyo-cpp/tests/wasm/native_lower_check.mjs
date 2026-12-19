@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 21) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>');
+if (process.argv.length !== 23) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm>');
   process.exit(2);
 }
 
@@ -231,7 +231,17 @@ function host(id, address, mode) {
 async function instantiate(path) {
   const bytes = readFileSync(path);
   const { instance } = await WebAssembly.instantiate(bytes, {
-    env: { memory, h: host },
+    env: {
+      memory,
+      h: host,
+      now: () => 123,
+      mod: (lhs, rhs) => {
+        let r = lhs % rhs;
+        if (r / rhs < 0) r += rhs;
+        return r;
+      },
+      mathop: (op, value) => op === 3 ? Math.sqrt(value) : NaN,
+    },
   });
   return { instance, bytes };
 }
@@ -260,7 +270,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath, listSearchPath, listSearchDynamicPath, listReplacePath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, mathopPath, intPath, stringPath, letterPath, containsPath, timerPath, daysPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath, listSearchPath, listSearchDynamicPath, listReplacePath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -278,6 +288,9 @@ expectRun('round positive half', round.instance, 2.5, 0, 3);
 expectRun('round negative half', round.instance, -2.5, 0, -2);
 expectRun('round just below half', round.instance, 0.49999999999999994, 0, 0);
 
+const mathop = await instantiate(mathopPath);
+expectRun('mathop direct host import', mathop.instance, 4, 0, 2);
+
 const integer = await instantiate(intPath);
 expectRun('integer floor modulo', integer.instance, 0, 0, 3);
 
@@ -292,6 +305,9 @@ expectRun('string contains branch', contains.instance, 123, 0, 1);
 
 const timer = await instantiate(timerPath);
 expectRun('timer host read', timer.instance, 0, 0, 42);
+
+const days = await instantiate(daysPath);
+expectRun('days2000 direct host import', days.instance, 0, 0, 123);
 
 const optimizedRepeat = await instantiate(optimizedRepeatPath);
 expectRun('optimized integer repeat', optimizedRepeat.instance, 0, 0, 15);

@@ -44,6 +44,15 @@ static xyo::Target* wasmTarget() {
 // This helper contains no LLVM dependency and uses Scratch's exact math
 // implementation from the JIT runtime (also linked by backend_wasm).
 extern "C" double xyo_mathop(xyo::JitCtx*, int32_t, double);
+extern "C" double xyo_wasm_now() {
+    return xyo::rt::daysSince2000();
+}
+extern "C" double xyo_wasm_mod(double lhs, double rhs) {
+    return xyo::rt::mod(lhs, rhs);
+}
+extern "C" double xyo_wasm_mathop(int32_t op, double value) {
+    return xyo_mathop(nullptr, op, value);
+}
 extern "C" int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg);
 
 extern "C" int xyo_wasm_h(int id, int a, int b) {

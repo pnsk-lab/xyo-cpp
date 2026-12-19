@@ -76,6 +76,15 @@ void buildDivZeroModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+void buildDaysModule(mlir::Module& m) {
+    auto* fn = m.createFunction("days_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* days = b.create("xyo.days2000", {}, {mlir::Type::value()});
+    b.setVar("vx", "x", days->result(0));
+    b.createTerminator("func.return", {});
+}
+
 void buildStringModule(mlir::Module& m) {
     auto* fn = m.createFunction("string_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -147,6 +156,16 @@ void buildIntModule(mlir::Module& m) {
     mlir::Op* boxed = b.create("xyo.from_int", {rem->result(0)},
         {mlir::Type::value()});
     b.setVar("vx", "x", boxed->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildMathOpModule(mlir::Module& m) {
+    auto* fn = m.createFunction("mathop_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* sqrt = b.create("xyo.mathop", {b.getVar("vx", "x")},
+        {mlir::Type::value()}, {{"op", mlir::Attr::integer(3)}});
+    b.setVar("vx", "x", sqrt->result(0));
     b.createTerminator("func.return", {});
 }
 
@@ -414,11 +433,13 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "mod_fn", buildModModule) && ok;
     ok = emitOne(dir, "divzero_fn", buildDivZeroModule) && ok;
     ok = emitOne(dir, "round_fn", buildRoundModule) && ok;
+    ok = emitOne(dir, "mathop_fn", buildMathOpModule) && ok;
     ok = emitOne(dir, "int_fn", buildIntModule) && ok;
     ok = emitOne(dir, "string_fn", buildStringModule) && ok;
     ok = emitOne(dir, "letter_fn", buildLetterModule) && ok;
     ok = emitOne(dir, "contains_fn", buildContainsModule) && ok;
     ok = emitOne(dir, "timer_fn", buildTimerModule) && ok;
+    ok = emitOne(dir, "days_fn", buildDaysModule) && ok;
     ok = emitOne(dir, "procedure_fn", buildProcedureModule, false) && ok;
     ok = emitOne(dir, "procedure_default_fn", buildProcedureDefaultModule, false) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
