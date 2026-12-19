@@ -13,11 +13,114 @@
 #include <mutex>
 #include <new>
 #include <limits>
+#include <cstdint>
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__)
+#  include <immintrin.h>
+#  define XYO_STRING_X86_AVX2 1
+#endif
 
 namespace xyo {
 
 struct CasePropRange { uint32_t lo, hi; };
 #include "case_props.inc"
+
+namespace {
+#ifdef XYO_STRING_X86_AVX2
+// Runtime-dispatched AVX2: release binaries stay portable to baseline x86-64.
+// XYO_STRING_AVX2=0 is kept as an A/B escape hatch for string benchmarks.
+bool avx2Enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("XYO_STRING_AVX2");
+        return (!env || env[0] != '0') && __builtin_cpu_supports("avx2");
+    }();
+    return enabled;
+}
+
+__attribute__((target("avx2"))) bool asciiUnitsAvx2(
+    const char16_t* data, size_t n) {
+    const __m256i nonAscii = _mm256_set1_epi16(static_cast<short>(0xff80));
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(data + i));
+        const __m256i high = _mm256_and_si256(v, nonAscii);
+        if (!_mm256_testz_si256(high, high)) return false;
+    }
+    for (; i < n; ++i)
+        if (data[i] >= 0x80) return false;
+    return true;
+}
+
+__attribute__((target("avx2"))) bool asciiBytesAvx2(
+    const uint8_t* data, size_t n) {
+    const __m256i nonAscii = _mm256_set1_epi8(static_cast<char>(0x80));
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(data + i));
+        const __m256i high = _mm256_and_si256(v, nonAscii);
+        if (!_mm256_testz_si256(high, high)) return false;
+    }
+    for (; i < n; ++i)
+        if (data[i] >= 0x80) return false;
+    return true;
+}
+
+// Values outside A-Z must pass through unchanged. Signed compares are exact
+// here: units above 0x7fff are negative in epi16/epi8 lanes and can never
+// satisfy the unsigned-looking A-Z range test.
+__attribute__((target("avx2"))) inline __m256i foldAsciiU16Avx2(__m256i v) {
+    const __m256i beforeA = _mm256_set1_epi16('A' - 1);
+    const __m256i afterZ = _mm256_set1_epi16('Z' + 1);
+    const __m256i upper = _mm256_and_si256(
+        _mm256_cmpgt_epi16(v, beforeA),
+        _mm256_cmpgt_epi16(afterZ, v));
+    return _mm256_add_epi16(
+        v, _mm256_and_si256(upper, _mm256_set1_epi16(32)));
+}
+
+__attribute__((target("avx2"))) inline __m256i foldAsciiU8Avx2(__m256i v) {
+    const __m256i beforeA = _mm256_set1_epi8('A' - 1);
+    const __m256i afterZ = _mm256_set1_epi8('Z' + 1);
+    const __m256i upper = _mm256_and_si256(
+        _mm256_cmpgt_epi8(v, beforeA),
+        _mm256_cmpgt_epi8(afterZ, v));
+    return _mm256_add_epi8(
+        v, _mm256_and_si256(upper, _mm256_set1_epi8(32)));
+}
+#endif
+
+bool asciiUnitsScalar(const char16_t* data, size_t n, size_t from = 0) {
+    for (size_t i = from; i < n; ++i)
+        if (data[i] >= 0x80) return false;
+    return true;
+}
+
+bool asciiBytesScalar(const uint8_t* data, size_t n, size_t from = 0) {
+    for (size_t i = from; i < n; ++i)
+        if (data[i] >= 0x80) return false;
+    return true;
+}
+
+bool asciiUnits(const char16_t* data, size_t n) {
+#ifdef XYO_STRING_X86_AVX2
+    if (n >= 32 && avx2Enabled()) return asciiUnitsAvx2(data, n);
+#endif
+    return asciiUnitsScalar(data, n);
+}
+
+bool asciiBytes(const uint8_t* data, size_t n) {
+#ifdef XYO_STRING_X86_AVX2
+    if (n >= 32 && avx2Enabled()) return asciiBytesAvx2(data, n);
+#endif
+    return asciiBytesScalar(data, n);
+}
+
+bool isAsciiOnly(std::u16string_view s) {
+    return asciiUnits(s.data(), s.size());
+}
+} // namespace
 
 // 診断（XYO_STR_DEBUG=1）: cons 生成数と flatten 回数を終了時に stderr へ。
 namespace {
@@ -295,9 +398,7 @@ struct AppendLog {
             const char16_t* src = text.data() + pos;
             std::memcpy(segment.raw.get() + segment.size, src,
                         n * sizeof(char16_t));
-            if (ascii)
-                for (size_t i = 0; i < n; ++i)
-                    if (src[i] >= 128) { ascii = false; break; }
+            if (ascii && !asciiUnits(src, n)) ascii = false;
             segment.size += static_cast<uint32_t>(n);
             length += static_cast<uint32_t>(n);
             segment.end = length;
@@ -1138,18 +1239,9 @@ bool SStr::isAscii() const {
         if (f & kAsciiKnown) {
             pending.pop_back();
         } else if (!(f & kConsFlag)) {
-            bool ascii = true;
-            if (node->isLatin1()) {
-                const uint8_t* d = node->latin1Bytes();
-                for (uint32_t i = 0; i < node->len; ++i) {
-                    if (d[i] >= 0x80) { ascii = false; break; }
-                }
-            } else {
-                const char16_t* d = node->inlineBody();
-                for (uint32_t i = 0; i < node->len; ++i) {
-                    if (d[i] >= 0x80) { ascii = false; break; }
-                }
-            }
+            const bool ascii = node->isLatin1()
+                ? asciiBytes(node->latin1Bytes(), node->len)
+                : asciiUnits(node->inlineBody(), node->len);
             publish(node, ascii);
             pending.pop_back();
         } else {
@@ -1226,11 +1318,6 @@ bool SStr::isAsciiFoldCompatible() const {
     return (flags & kAsciiFoldValue) != 0;
 }
 
-static bool isAsciiOnly(std::u16string_view s) {
-    for (char16_t c : s) if (c >= 0x80) return false;
-    return true;
-}
-
 // A/B switch for real Scratch workloads. The faster path is enabled by
 // default; disabling it retains the legacy Unicode search/compare behavior.
 static bool unicodeFastEnabled() {
@@ -1245,13 +1332,39 @@ static int compareLoweredViews(std::u16string_view a, std::u16string_view b);
 static int compareAsciiCaseInsensitive(std::u16string_view a,
                                        std::u16string_view b);
 
-int compareStrings(std::u16string_view a, std::u16string_view b) {
-    size_t n = a.size() < b.size() ? a.size() : b.size();
-    for (size_t i = 0; i < n; ++i) {
+static int compareStringsScalar(std::u16string_view a, std::u16string_view b,
+                                size_t from) {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = from; i < n; ++i) {
         if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
     }
     if (a.size() == b.size()) return 0;
     return a.size() < b.size() ? -1 : 1;
+}
+
+#ifdef XYO_STRING_X86_AVX2
+__attribute__((target("avx2"))) int compareStringsAvx2(
+    std::u16string_view a, std::u16string_view b) {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i x = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(a.data() + i));
+        const __m256i y = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(b.data() + i));
+        const int eq = _mm256_movemask_epi8(_mm256_cmpeq_epi16(x, y));
+        if (eq != -1) return compareStringsScalar(a, b, i);
+    }
+    return compareStringsScalar(a, b, i);
+}
+#endif
+
+int compareStrings(std::u16string_view a, std::u16string_view b) {
+#ifdef XYO_STRING_X86_AVX2
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    if (n >= 32 && avx2Enabled()) return compareStringsAvx2(a, b);
+#endif
+    return compareStringsScalar(a, b, 0);
 }
 
 int compareStringsCaseInsensitive(std::u16string_view a, std::u16string_view b) {
@@ -1264,17 +1377,44 @@ int compareStringsCaseInsensitive(std::u16string_view a, std::u16string_view b) 
 
 // Exact ASCII case-insensitive comparison on compact bytes. No UTF-16
 // materialization or temporary buffers; non-ASCII keeps the Unicode path.
-static int compareLatin1Ascii(const SStr* a, const SStr* b) {
+static int compareLatin1AsciiScalar(const SStr* a, const SStr* b, size_t from) {
     const auto* lhs = a->latin1Bytes();
     const auto* rhs = b->latin1Bytes();
     const size_t end = std::min<size_t>(a->len, b->len);
-    for (size_t i = 0; i < end; ++i) {
+    for (size_t i = from; i < end; ++i) {
         uint8_t x = lhs[i], y = rhs[i];
         if (x >= 'A' && x <= 'Z') x = static_cast<uint8_t>(x + 32);
         if (y >= 'A' && y <= 'Z') y = static_cast<uint8_t>(y + 32);
         if (x != y) return x < y ? -1 : 1;
     }
     return a->len == b->len ? 0 : (a->len < b->len ? -1 : 1);
+}
+
+#ifdef XYO_STRING_X86_AVX2
+__attribute__((target("avx2"))) int compareLatin1AsciiAvx2(
+    const SStr* a, const SStr* b) {
+    const auto* lhs = a->latin1Bytes();
+    const auto* rhs = b->latin1Bytes();
+    const size_t end = std::min<size_t>(a->len, b->len);
+    size_t i = 0;
+    for (; i + 32 <= end; i += 32) {
+        const __m256i x = foldAsciiU8Avx2(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(lhs + i)));
+        const __m256i y = foldAsciiU8Avx2(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(rhs + i)));
+        const int eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y));
+        if (eq != -1) return compareLatin1AsciiScalar(a, b, i);
+    }
+    return compareLatin1AsciiScalar(a, b, i);
+}
+#endif
+
+static int compareLatin1Ascii(const SStr* a, const SStr* b) {
+#ifdef XYO_STRING_X86_AVX2
+    if (std::min<size_t>(a->len, b->len) >= 32 && avx2Enabled())
+        return compareLatin1AsciiAvx2(a, b);
+#endif
+    return compareLatin1AsciiScalar(a, b, 0);
 }
 
 int compareStringsCaseInsensitive(const SStr* a, const SStr* b) {
@@ -1308,6 +1448,24 @@ static constexpr char16_t foldAscii(char16_t c) {
     return (c >= u'A' && c <= u'Z') ? char16_t(c + 32) : c;
 }
 
+#ifdef XYO_STRING_X86_AVX2
+__attribute__((target("avx2"))) bool containsFoldedUnitAvx2(
+    std::u16string_view hay, char16_t wanted) {
+    const __m256i needlev = _mm256_set1_epi16(static_cast<short>(wanted));
+    const char16_t* p = hay.data();
+    size_t i = 0;
+    for (; i + 16 <= hay.size(); i += 16) {
+        const __m256i v = foldAsciiU16Avx2(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(p + i)));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(v, needlev)))
+            return true;
+    }
+    for (; i < hay.size(); ++i)
+        if (foldAscii(p[i]) == wanted) return true;
+    return false;
+}
+#endif
+
 // Boyer-Moore-Horspool over case-folded ASCII. Scratch contains checks often
 // search a short word near the end of a long string; skipping by the needle
 // length avoids comparing every candidate position in that workload.
@@ -1316,6 +1474,10 @@ static bool containsAscii(std::u16string_view hay, std::u16string_view needle) {
     if (n == 0) return true;
     if (n == 1) {
         const char16_t wanted = foldAscii(needle[0]);
+#ifdef XYO_STRING_X86_AVX2
+        if (hay.size() >= 32 && avx2Enabled())
+            return containsFoldedUnitAvx2(hay, wanted);
+#endif
         const char16_t* p = hay.data();
         const char16_t* end = p + hay.size();
         while (p < end) if (foldAscii(*p++) == wanted) return true;
@@ -1420,15 +1582,43 @@ static int compareLoweredViews(std::u16string_view a, std::u16string_view b) {
     }
 }
 
-static int compareAsciiCaseInsensitive(std::u16string_view a,
-                                       std::u16string_view b) {
-    size_t n = a.size() < b.size() ? a.size() : b.size();
-    for (size_t i = 0; i < n; ++i) {
+static int compareAsciiCaseInsensitiveScalar(std::u16string_view a,
+                                             std::u16string_view b,
+                                             size_t from) {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = from; i < n; ++i) {
         char16_t ca = foldAscii(a[i]), cb = foldAscii(b[i]);
         if (ca != cb) return ca < cb ? -1 : 1;
     }
     if (a.size() == b.size()) return 0;
     return a.size() < b.size() ? -1 : 1;
+}
+
+#ifdef XYO_STRING_X86_AVX2
+__attribute__((target("avx2"))) int compareAsciiCaseInsensitiveAvx2(
+    std::u16string_view a, std::u16string_view b) {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i x = foldAsciiU16Avx2(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(a.data() + i)));
+        const __m256i y = foldAsciiU16Avx2(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(b.data() + i)));
+        const int eq = _mm256_movemask_epi8(_mm256_cmpeq_epi16(x, y));
+        if (eq != -1) return compareAsciiCaseInsensitiveScalar(a, b, i);
+    }
+    return compareAsciiCaseInsensitiveScalar(a, b, i);
+}
+#endif
+
+static int compareAsciiCaseInsensitive(std::u16string_view a,
+                                       std::u16string_view b) {
+#ifdef XYO_STRING_X86_AVX2
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    if (n >= 32 && avx2Enabled())
+        return compareAsciiCaseInsensitiveAvx2(a, b);
+#endif
+    return compareAsciiCaseInsensitiveScalar(a, b, 0);
 }
 
 // Search mixed Japanese/ASCII text without copying either operand. Only
@@ -1458,10 +1648,7 @@ bool sstrContains(std::u16string_view hay, std::u16string_view needle) {
     // ASCII だけなら小文字化用の u16string を 2 本作らず、その場で
     // 畳みながら走査する（`contains(長い文字列, 短い語)` はループ内で
     // 呼ばれやすく、毎回 2 本のコピーは無駄 — TurboWarp の 3 倍差の主因）。
-    bool ascii = true;
-    for (char16_t c : hay) if (c >= 0x80) { ascii = false; break; }
-    if (ascii)
-        for (char16_t c : needle) if (c >= 0x80) { ascii = false; break; }
+    const bool ascii = isAsciiOnly(hay) && isAsciiOnly(needle);
     if (ascii) {
         if (needle.size() > hay.size()) return false;
         return containsAscii(hay, needle);

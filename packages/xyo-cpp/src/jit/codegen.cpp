@@ -43,6 +43,7 @@
 #include <bit>
 #include <cstddef>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>

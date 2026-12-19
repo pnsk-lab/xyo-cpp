@@ -10,10 +10,12 @@
 namespace xyo {
 class Thread;
 class Runtime;
+class Blocks;
 struct Block;
 struct CompiledScript;
 struct MegaDispatchCode;
 namespace ir { struct ScratchNumericKernel; struct ScratchCompilationUnit; }
+namespace wasm { struct HotCode; }
 
 // Callable shared-CFG numeric kernel. The backend owns executable code for
 // the JitEngine lifetime; a thread owns only its independent continuation.
@@ -48,6 +50,14 @@ public:
 
     // Optional synchronous, opt-in shared-CFG compilation. Ordinary JIT
     // compilation remains available when this returns nullptr.
+    // Optional atomic procedure compilation used by the browser-WASM native
+    // backend. This is intentionally separate from top-level script compile:
+    // a warp procedure can execute synchronously even when its caller needs
+    // ordinary scheduler yields. Unsupported backends return nullptr.
+    virtual std::shared_ptr<wasm::HotCode> compileProcedure(
+        Thread&, Runtime&, Blocks&, const std::string& proccode,
+        uint64_t serial) { return {}; }
+
     virtual std::shared_ptr<NumericJitCode> compileNumeric(
         std::shared_ptr<const ir::ScratchNumericKernel>,
         uint64_t) { return {}; }

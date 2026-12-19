@@ -9,6 +9,7 @@
 
 namespace xyo {
 class Thread;
+struct Value;
 namespace wasm {
 struct HotCode {
     int handle = -1;
@@ -41,6 +42,10 @@ struct HotCode {
     // three helper words, so the invocation buffer must reserve them even
     // though they are not Scratch variable slots.
     uint32_t recursionFrameWords = 0;
+    // procedure-level entry ABI: arguments live after scalar slots and the
+    // three helper words. Zero for ordinary script/hybrid code.
+    uint32_t procedureArgCount = 0;
+    bool procedureReporter = false;
     bool fullAot = false;
     JsonValue fullRecord;
     struct Loop {
@@ -83,5 +88,11 @@ HotResult executeHybridRegion(const HotCode& region, Thread& thread);
 // Interpreter-owned nested body fast path for scalar numeric statements.
 // Uses private scratch slots, then publishes only after all guards succeed.
 HotResult executeNestedNumeric(const HotCode& region, Thread& thread);
+// Execute a compiled warp procedure atomically. Arguments are exact Scratch
+// Values owned by the caller. Fallback means nothing was committed and the
+// interpreter must run the original procedure frame from its first block.
+HotResult executeWarpProcedure(const HotCode& code, Thread& thread,
+                               const std::vector<Value>& args,
+                               Value* result);
 } // namespace wasm
 } // namespace xyo

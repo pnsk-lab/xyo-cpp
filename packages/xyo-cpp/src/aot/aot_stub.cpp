@@ -21,7 +21,7 @@
 #endif
 #include <windows.h>
 #include <cwchar>
-#elif defined(__linux__) || defined(__APPLE__)
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif

@@ -1,5 +1,6 @@
 // xyo-cpp: native lowering — parfor（callsite ゲート・本体関数・pfctr/pfwrite）.
 // lower_native.cpp からの機械的分割（意味論は変更しない）。
+#include <cstdlib>
 #include "lower_native_internal.hpp"
 
 namespace xyo::native {

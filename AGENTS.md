@@ -48,7 +48,7 @@ Scratch/TurboWarp 完全互換の LLVM JIT 対応高速ランタイム（C++20�
   - **danger での最適化実測（採用 1・不採用 1）**: interp が時計を読まない分だけ 1M `change` warp ループ 204→199ms（約2%）。**JIT の yield 点除去は不採用** — `xyo_loop_yield` を IR から落とす変種は 200M `change` で 696–711→743–755ms と悪化。`dangerCache_` と codegen 特殊化は撤回、`XYO_DANGER_NOYIELD` も無し。
 - **AOT コンパイル（実験的、`src/aot/`）**: `xyo aot <project.sb3> -o <app>` が全スクリプトをオブジェクト化し、自己 exe 末尾へ `[sb3][object][footer]` を追記した単体実行ファイルを作る（`./app` で再生、`./app run` でヘッドレス）。アドレスは `xyo_aot_slot_N` グローバル経由で `JitEngine::loadAot` が束縛する（GPU 並列ループも `GpuProgram` slot で再コンパイル）。sb3 ハッシュ不一致や AOT 不能な script は JIT/interp へ回す。`--obj <file>`・`--aot <obj>` も可。検証: execute 115/116・mandelbrot byte 一致・3D2（56 scripts/275 slots）・TFG・parity。
 - **ランチャー GUI（Qt Quick: `src/shell/gui_qt.cpp` + `qml/Launcher.qml`）**: 引数なしの `xyo` または `xyo gui [dir]` で Qt6 Quick ランチャーが開く。`.sb3`/`.sb2`/dir を一覧して実行でき、[AOT 実行]/[AOT 書き出し]（`<名前>-aot`、非対応は JIT）を備える。サムネイルは `~/.cache/xyo/thumbs`、起動フォルダは `XYO_PROJECT_DIR`。自動検証は `XYO_GUI_ACTIONS`（`XYO_GUI_DEBUG`/`XYO_GUI_SHOT`/`XYO_GUI_EXIT_FRAMES`）。Qt は `slots` をマクロ定義するため `gui_qt.cpp` は `#undef slots` してから xyo ヘッダを読む。
-- **WASM ビルド（Emscripten、Phase A）**: `cmake/emscripten.cmake`。**interp のみ**（ブラウザ WASM に ORC JIT 無し）。Node headless CLI とブラウザ `play`（SDL2 canvas + Asyncify → `xyo.html`+`xyo.js`+`xyo.wasm`）。検証: execute **116/116**、headless Chrome で実機確認（`docs/wasm-browser.png`）。JIT/GPU は CPU フォールバック、SVG はビットマップのみ、並列無効。詳細は `docs/wasm.md`。
+- **WASM ビルド（Emscripten、Phase A）**: `cmake/emscripten.cmake`。ORC JIT は使えないが、`-DXYO_JIT_BACKEND=wasm|native` 指定時は実行時生成 WebAssembly backend を利用できる（native は xyo dialect direct lowering の subset）。Node headless CLI とブラウザ `play`（SDL2 canvas + Asyncify → `xyo.html`+`xyo.js`+`xyo.wasm`）。検証: execute **116/116**、headless Chrome で実機確認（`docs/wasm-browser.png`）。JIT/GPU は CPU フォールバック、SVG はビットマップのみ、並列無効。詳細は `docs/wasm.md`。
 - **WASM JIT（Phase C、土台 + JS ブリッジ完成）**: `src/wasm/wasm_emit.hpp`（wasm バイナリエンコーダ）、`host_bridge.*`（生成モジュールは `env.memory`+`env.h` import）、`wasm_compile.*`（ABI `f(i32 slots)->i32`、変数直接 load/store、非数値は bail）。`-DXYO_WASM_JIT=ON` で selftest/execute 116/116 検証済み。yield しないスクリプト限定。残は JitEngine/Sequencer 組込（`docs/wasm.md` §5）。
 - **Scratch 互換の修正（差分ハーネス）**: `tests/differential/` に repro 19 件（`run_repros.py`）。修正 16 件: NaN インデックス SIGSEGV・2^53 超 `String(x)`・JIT `mod`/`sin/cos`/逆三角を V8 fdlibm・`jsRound` 統一・非 BMP `toLowerCase`・`jsLog`・Final_Sigma・Unicode 17 新小文字・`data_listcontents` 型判定・`sensing_timer` 整数 ms・JIT 変数キーを `(id,name,list)` へ。検証 `run_repros.py` 19/19・`test_scratch_compat` 90 checks・execute 116/116・ctest 6/6。詳細は `docs/bench/scratch-divergences.md`。
 - **リスト長上限（`--list-limit N` / `XYO_LIST_LIMIT=N`、既定 0 = 無制限）**: `xyo::xyo_list_limit` を `SList::push`/`insert0` が見る（超過で push drop・`insert "last"` no-op）。JIT inline 経路・AOT も同シンボル経由で効く。`--list-limit 200000` で Scratch/Mistwarp と同じ挙動。テスト `tests/unit/test_list_limit.cpp`。
@@ -130,15 +130,16 @@ cmake --build build-asan -j 4
 - デバッグ用環境変数: `XYO_JIT_DUMP=1`/`XYO_JIT_DUMP2=1`（生成/O2 後 IR）、`XYO_JIT_DISABLE=1`（interp のみ）、`XYO_JIT_MODE=hotspot|eager|off`、`XYO_HOT_INVOCATIONS|BLOCKS|SIZE=<n>`・`XYO_HOT_LOOP=0`・`XYO_HOT_STATS=1`、`XYO_JIT_VERBOSE=1`（コンパイルログ）、`XYO_PROF=1`（内訳）、`XYO_PAR=0`（並列無効）、`XYO_DEPGRAPH=<dir|->`（衝突グラフ DOT）、`XYO_SEED=<n>`（`Rng::global` 固定 — `XYO_PAR=0` 併用）、`XYO_DUMPVARS=1`、`XYO_LISTSTATS=1`、`XYO_AOT_VERBOSE=1`、`XYO_DANGER=1`（`--danger` 同義）、`XYO_GUI_ACTIONS|DEBUG`、`XYO_PROJECT_DIR=<dir>`。
 - `xyo play` 用: `XYO_FONT=<path>`、`XYO_EXIT_FRAMES=N`、`XYO_SHOT=path.ppm`、`XYO_INJECT="F:op:args|..."`（`md/mu/mm:x,y`、`txt:utf8`、`key:name`）、`XYO_DEBUG=1`、`XYO_PENLOG=1`（ストローク詳細）、`XYO_PEN_NOCACHE=1`/`XYO_PEN_FENCE_OLD=1`（A/B 用）、`XYO_PENPROF=1`、`XYO_PENSKIP=1`、`XYO_PEN_CPU=1`、`XYO_SET="name=value;..."`（緑旗直後セット）。`SDL_VIDEODRIVER=dummy`/`SDL_AUDIODRIVER=dummy` でヘッドレス検証。デモ `tests/fixtures/gen_play_demo.py`、全機能は `gen_fx_demo.py`。
 
-### WASM（Emscripten、interp のみ）
+### WASM（Emscripten）
 
 ```sh
 source "$HOME/.emsdk/emsdk_env.sh"
 # 1) Node の headless CLI（run/dump/test）
 emcmake cmake -B build-wasm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/emscripten.cmake \
-  -DCMAKE_BUILD_TYPE=Release -DXYO_SDL2=OFF -DXYO_BUILD_TESTS=OFF
+  -DCMAKE_BUILD_TYPE=Release -DXYO_SDL2=OFF -DXYO_BUILD_TESTS=OFF \
+  -DXYO_JIT_BACKEND=native   # または wasm。省略時は interpreter only
 cmake --build build-wasm            # → build-wasm/xyo.js + xyo.wasm
-node build-wasm/xyo.js test refs/scratch-vm/test/fixtures/execute
+node web/xyo-node.mjs build-wasm/xyo.js test refs/scratch-vm/test/fixtures/execute
 # 2) ブラウザ play（SDL2 canvas + Asyncify）
 emcmake cmake -B build-wasm-web -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/emscripten.cmake \
   -DCMAKE_BUILD_TYPE=Release -DXYO_SDL2=ON \
@@ -147,7 +148,7 @@ cmake --build build-wasm-web        # → xyo.html + xyo.js + xyo.wasm
 python3 -m http.server -d build-wasm-web 8000   # → /xyo.html に sb3 をドロップ
 ```
 
-- `-DXYO_JIT=OFF` 強制（`cmake/emscripten.cmake`）。zlib は `-sUSE_ZLIB=1`、SDL2 は `-sUSE_SDL=2`。Vulkan GPU executor は無効。
+- `-DXYO_JIT_BACKEND=wasm|native` 以外では `-DXYO_JIT=OFF` 強制（`cmake/emscripten.cmake`）。zlib は `-sUSE_ZLIB=1`、SDL2 は `-sUSE_SDL=2`。Vulkan GPU executor は無効。
 - CLI は `-sNODERAWFS`+`-sEXIT_RUNTIME`、ブラウザは `-sASYNCIFY`+`-sINVOKE_RUN=0`+`web/shell.html`。
 - interp は fiber を使わないため wasm の `Fiber` は abort スタブ。**GC のスタック走査だけは必須**（`src/core/gc.cpp` の `__EMSCRIPTEN__` 分岐）。`rtprof.hpp` の `__rdtsc` は非 x86 で `steady_clock` へ。
 - 詳細・制約・Phase B(WebGPU)/C(WASM モジュール化 JIT) は `docs/wasm.md`。

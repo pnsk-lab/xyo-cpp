@@ -108,6 +108,12 @@ struct ExportEntry {
     uint32_t index = 0;
 };
 
+struct GlobalEntry {
+    ValType type = ValType::I32;
+    bool mutable_ = false;
+    int32_t initI32 = 0;
+};
+
 class Module;
 
 /// 1 関数分のボディ（命令列）エミッタ。
@@ -202,6 +208,7 @@ public:
     void i32DivS() { op(0x6d); }
     void i32DivU() { op(0x6e); }
     void i32RemS() { op(0x6f); }
+    void i32RemU() { op(0x70); }
     void i32And() { op(0x71); }
     void i32Or() { op(0x72); }
     void i32Xor() { op(0x73); }
@@ -303,6 +310,12 @@ public:
         return codes_[funcIdx - importedFuncs_];
     }
 
+    /// i32 mutable global を追加し、global index を返す（init 式は i32.const）。
+    uint32_t addGlobalI32(int32_t init, bool mutable_ = true) {
+        globals_.push_back(GlobalEntry{ValType::I32, mutable_, init});
+        return uint32_t(globals_.size() - 1);
+    }
+
     void exportFunc(const std::string& name, uint32_t funcIdx) {
         exports_.push_back(ExportEntry{name, 0x00, funcIdx});
     }
@@ -356,6 +369,20 @@ public:
             section(out, 3, s.b);
         }
 
+        // --- 6: global ---
+        if (!globals_.empty()) {
+            Writer s;
+            s.uleb(globals_.size());
+            for (const auto& g : globals_) {
+                s.u8(uint8_t(g.type));
+                s.u8(g.mutable_ ? 1 : 0);
+                s.u8(0x41);  // i32.const
+                s.sleb(g.initI32);
+                s.u8(0x0b);  // end
+            }
+            section(out, 6, s.b);
+        }
+
         // --- 7: export ---
         if (!exports_.empty()) {
             Writer s;
@@ -404,6 +431,7 @@ private:
     std::vector<ImportEntry> imports_;
     std::vector<uint32_t> funcTypes_;
     std::vector<ExportEntry> exports_;
+    std::vector<GlobalEntry> globals_;
     std::vector<Code> codes_;
     uint32_t importedFuncs_ = 0;
 };

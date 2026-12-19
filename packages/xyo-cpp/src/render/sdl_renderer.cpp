@@ -5186,10 +5186,7 @@ void SdlRenderer::penFlushGpu() {}
 void SdlRenderer::penSyncCpu(bool) {}
 void SdlRenderer::penStrokeGpu(const float[4], float, float, float,
                                float, float, float) {}
-// XYO_PEN_GL 無し（Windows 等）では GL コンテキスト自体が無いので
-// ソフトウェア GL 判定は行えない — gpuSwState_ は常に 0 のまま。
-bool SdlRenderer::gpuComputeAllowed() { return gpuSwState_ != 2; }
-
+bool SdlRenderer::gpuComputeAllowed() { return true; }
 bool SdlRenderer::initGlCompute() { return false; }
 bool SdlRenderer::penUploadGpu() { return false; }
 

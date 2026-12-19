@@ -432,12 +432,14 @@ bool webgpuExecParallel(ExecRequest& req, Runtime* runtime) {
     }
 
     req.nRecords = uint32_t(std::min<uint64_t>(totalRecords, UINT32_MAX));
-    req.laneOut = laneOut.data();
+    // WGSL compute uses f32 lanes, while the backend-neutral GPU ABI exposes
+    // laneOut as double. Convert after readback instead of publishing the
+    // float buffer through an incompatible pointer type.
     // laneOut is consumed synchronously by xyo_gpu_repeat immediately after
     // this call. Keep the backing store alive until the next dispatch, just
     // like the GL executor's retained gpuLaneOut_ vector.
-    static thread_local std::vector<float> retained;
-    retained = std::move(laneOut);
+    static thread_local std::vector<double> retained;
+    retained.assign(laneOut.begin(), laneOut.end());
     req.laneOut = retained.data();
     req.executed = true;
     return true;

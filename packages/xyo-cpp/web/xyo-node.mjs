@@ -8,6 +8,7 @@
 //   node web/xyo-node.mjs build-wasm-jit/xyo.js run project.sb3 --frames 60
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 
@@ -24,6 +25,16 @@ const createXyo = require(resolve(process.cwd(), jsPath));
 const memory = new WebAssembly.Memory({ initial: 256, maximum: 32768 });
 
 const options = { wasmMemory: memory, arguments: args };
+
+if (process.env.XYO_CAPTURE_WASM_DIR) {
+  mkdirSync(process.env.XYO_CAPTURE_WASM_DIR, { recursive: true });
+  let captureIndex = 0;
+  options.xyoCaptureWasm = bytes => {
+    const name = String(captureIndex++).padStart(4, '0') + '.wasm';
+    writeFileSync(resolve(process.env.XYO_CAPTURE_WASM_DIR, name),
+      Buffer.from(bytes));
+  };
+}
 
 // Optional Binaryen optimization for generated HotSpot WASM.
 // Use either Binaryen's npm module or the local N-API adapter built from

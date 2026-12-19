@@ -161,8 +161,11 @@ AOTは別のコンパイル方式のため、この設定の対象外。
 
 ## WASM / WebAssembly（Emscripten）
 
-`xyo` を WebAssembly へクロスコンパイルできます（**interp のみ**。ネイティブ
-LLVM JIT はブラウザでは動きません）。詳細は [docs/wasm.md](docs/wasm.md)。
+`xyo` を WebAssembly へクロスコンパイルできます。LLVM ORC JIT はブラウザでは
+動きませんが、`-DXYO_JIT_BACKEND=wasm`（専用 HotSpot backend）または
+`-DXYO_JIT_BACKEND=native`（xyo dialect の直接 WASM lowering）を指定すると
+対応範囲のスクリプトを実行時生成 WebAssembly で実行できます。どちらも
+未対応形は interpreter fallback です。
 
 事前準備: emsdk を入れて `source $HOME/.emsdk/emsdk_env.sh`。
 
@@ -171,12 +174,13 @@ LLVM JIT はブラウザでは動きません）。詳細は [docs/wasm.md](docs
 ```sh
 emcmake cmake -B build-wasm -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=cmake/emscripten.cmake \
-  -DCMAKE_BUILD_TYPE=Release -DXYO_SDL2=OFF -DXYO_BUILD_TESTS=OFF
+  -DCMAKE_BUILD_TYPE=Release -DXYO_SDL2=OFF -DXYO_BUILD_TESTS=OFF \
+  -DXYO_JIT_BACKEND=native   # または wasm。省略時は interpreter only
 cmake --build build-wasm                    # → build-wasm/xyo.js + xyo.wasm
 
-node build-wasm/xyo.js run  <project.sb3> --frames N
-node build-wasm/xyo.js dump <project.sb3>
-node build-wasm/xyo.js test <fixture.sb3|dir>
+node web/xyo-node.mjs build-wasm/xyo.js run  <project.sb3> --frames N
+node web/xyo-node.mjs build-wasm/xyo.js dump <project.sb3>
+node web/xyo-node.mjs build-wasm/xyo.js test <fixture.sb3|dir>
 ```
 
 ### 2. ブラウザで `play`（SDL2 canvas）
@@ -249,6 +253,15 @@ GC object. JIT paths that directly load inline UTF-16 now fall back to helpers
 for compact leaves. Compact storage can reduce GC bytes but may increase
 latency if code frequently requests `view()`; compare workloads before
 changing the default.
+
+
+### x86 SIMD string kernels
+
+On AVX2-capable x86-64 hosts, long string ASCII detection, exact and
+case-insensitive comparisons, and single-character ASCII `contains` scans use
+runtime-dispatched 256-bit SIMD kernels. Binaries still run on baseline
+x86-64 through the scalar fallback. Set `XYO_STRING_AVX2=0` to disable the
+kernels for paired A/B benchmarks.
 
 
 ### Experimental short-string interning

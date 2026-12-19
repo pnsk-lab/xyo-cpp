@@ -248,9 +248,9 @@ if(XYO_JIT)
            ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_wasm.cpp)
     endif()
     if(XYO_JIT_BACKEND STREQUAL "native")
-      # LLVM を一切リンクしない x86-64 直接 lowering 構成。
-      # backend_none.cpp の NullJitBackend は使わず、createJitBackend は
-      # backend_native.cpp 側が提供する。
+      # LLVM を一切リンクしない直接 lowering 構成（ネイティブ x86-64 /
+      # Emscripten WASM）。backend_none.cpp の NullJitBackend は使わず、
+      # createJitBackend は backend_native.cpp 側が提供する。
       list(REMOVE_ITEM XYO_JIT_SOURCES
            ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/backend_none.cpp)
     endif()
@@ -912,7 +912,10 @@ if(XYO_BUILD_SHELL)
     #   -sMODULARIZE で createXyo(options) 形式にし、生成モジュールへ
     #   memory とヘルパ（_xyo_wasm_h）を渡せるようにする。
     option(XYO_WASM_JIT "Emscripten: enable the runtime wasm-module JIT bridge" OFF)
-    if(XYO_JIT AND XYO_JIT_BACKEND STREQUAL "wasm")
+    if(XYO_JIT AND (XYO_JIT_BACKEND STREQUAL "wasm" OR
+                    XYO_JIT_BACKEND STREQUAL "native"))
+      # wasm backend は専用 AST lowering、native backend は xyo dialect
+      # lowering を使うが、実行時に必要な動的 module bridge は共通。
       set(XYO_WASM_JIT ON CACHE BOOL "Enable browser WASM module bridge" FORCE)
       target_compile_definitions(xyo PRIVATE XYO_WASM_HOTSPOT=1)
     endif()

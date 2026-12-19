@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -595,6 +597,11 @@ public:
     // Opt-in path for the validated, resumable numeric CFG. Called only
     // after decideCompile, before falling back to legacy code generation.
     bool tryAttachNumeric(Thread& thread, const Block* top);
+    // Browser-WASM native backend: compile an atomic warp procedure independently
+    // of its yielding caller. Returns null while cold or unsupported.
+    std::shared_ptr<wasm::HotCode> compileWarpProcedure(
+        Thread& thread, Runtime& runtime, Blocks& blocks,
+        const std::string& proccode);
     // Publish worker results on the runtime thread, never from the worker.
     void pollAsync();
     // Experimental: precompile a small number of expensive broadcast hats
@@ -730,6 +737,16 @@ private:
         accessCache_;
     uint32_t accessGen_ = 1;
     uint64_t scriptCounter_ = 0;
+    struct ProcedureEntry {
+        uint64_t revision = 0;
+        uint64_t visits = 0;
+        bool attempted = false;
+        bool failed = false;
+        std::shared_ptr<wasm::HotCode> code;
+    };
+    std::map<std::pair<const void*, std::string>, ProcedureEntry>
+        procedureCache_;
+    std::mutex procedureMutex_;
 };
 
 } // namespace xyo

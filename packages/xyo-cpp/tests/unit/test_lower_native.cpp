@@ -33,6 +33,7 @@ using xyo::native::lowerNative;
 // ラッパ。rbx/rbp/r12-r15 に判別可能な値を入れて entry を呼び、戻り値
 // として破壊の有無を返す。
 extern "C" uint64_t invokeAndCheckRegs(void (*entry)(JitCtx*), JitCtx* ctx);
+#if defined(__x86_64__) || defined(_M_X64)
 asm(R"(
 .globl invokeAndCheckRegs
 invokeAndCheckRegs:
@@ -84,6 +85,11 @@ invokeAndCheckRegs:
     pop %rbp
     ret
 )");
+#else
+extern "C" uint64_t invokeAndCheckRegs(void (*)(JitCtx*), JitCtx*) {
+    return 0;
+}
+#endif
 
 struct Fixture {
     Runtime runtime;
@@ -156,6 +162,10 @@ struct ScopedEnv {
 } // namespace
 
 int test_lower_native_main() {
+#if !defined(__x86_64__) && !defined(_M_X64)
+    std::printf("test_lower_native: skipped (x86-64 only)\n");
+    return 0;
+#endif
     // モジュール: setvar(x, 1.5); setvar(x, add(getvar x, 2.5)) ; return
     mlir::Module m;
     auto* fn = m.createFunction("test_fn", {mlir::Type::ctx()});

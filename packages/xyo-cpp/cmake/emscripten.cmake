@@ -15,8 +15,9 @@ endif()
 include("$ENV{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake")
 
 # Native LLVM ORC cannot run inside WASM. Use the dedicated browser
-# WebAssembly HotSpot backend or retain the interpreter-only build.
-if(XYO_JIT_BACKEND STREQUAL "wasm")
+# WebAssembly HotSpot backend, or the native backend's xyo-dialect WASM
+# lowering; other backends retain the interpreter-only build.
+if(XYO_JIT_BACKEND STREQUAL "wasm" OR XYO_JIT_BACKEND STREQUAL "native")
   set(XYO_JIT ON CACHE BOOL "" FORCE)
 else()
   set(XYO_JIT OFF CACHE BOOL "" FORCE)

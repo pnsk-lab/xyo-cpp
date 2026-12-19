@@ -1,5 +1,6 @@
 // xyo-cpp: native lowering — 構造化制御フロー（if/while/repeat/forever）.
 // lower_native.cpp からの機械的分割（意味論は変更しない）。
+#include <cstdlib>
 #include "lower_native_internal.hpp"
 
 namespace xyo::native {

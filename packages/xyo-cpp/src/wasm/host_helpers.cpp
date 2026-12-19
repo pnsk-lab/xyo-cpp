@@ -44,6 +44,7 @@ static xyo::Target* wasmTarget() {
 // This helper contains no LLVM dependency and uses Scratch's exact math
 // implementation from the JIT runtime (also linked by backend_wasm).
 extern "C" double xyo_mathop(xyo::JitCtx*, int32_t, double);
+extern "C" int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg);
 
 extern "C" int xyo_wasm_h(int id, int a, int b) {
     switch (id) {
@@ -124,6 +125,19 @@ extern "C" int xyo_wasm_h(int id, int a, int b) {
         const uint64_t bits = runtime->ioDevices.mouse.getIsDown()
             ? xyo::val::kTrue : xyo::val::kFalse;
         std::memcpy(scratch, &bits, sizeof(bits));
+        return 0;
+    }
+    case 41: {
+        // Exact integer-loop entry predicate. Input is one tagged Value;
+        // output is f64 0/1 because generated WASM consumes numeric helper
+        // results through the shared scratch word.
+        auto* scratch = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(static_cast<uint32_t>(a)));
+        if (!scratch) return -1;
+        uint64_t bits = 0;
+        std::memcpy(&bits, scratch, sizeof(bits));
+        const double result = xyo_int_exact_ok(bits, b) ? 1.0 : 0.0;
+        std::memcpy(scratch, &result, sizeof(result));
         return 0;
     }
     case 40: {
