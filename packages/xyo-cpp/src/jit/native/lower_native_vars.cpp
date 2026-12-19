@@ -68,9 +68,13 @@ bool Lowerer::emitVarOp(mlir::Op& op) {
         ldI(op.operands[0], Reg::rax);
         e().movRM(Reg::r8, static_cast<int32_t>(offsetof(Variable, value)),
                   Reg::rax);
-        // 書いた値は型が value のときだけ転送可能（i32/i64 は箱化
-        // されてから書く必要があるので ldI した bits と一致しない
-        // ことがある — ldI は bits 正規化済みを返すので value は安全）。
+        // 実行時の変数解決は id 不在時に name へフォールバックするため、
+        // 別スロットが同じ Variable を指し得る（例: ("g","local") と
+        // ("vl","local") が同一の local 変数へ解決される）。転送キャッシュ
+        // はスロットではなく実 Variable に束縛されるので、この書込みで
+        // 他スロットの転送は全て破棄する。同一スロットへの書戻し転送だけ
+        // 残す（value 型オペランドのみ safe: i32/i64 は ldI が箱化する）。
+        varFw.clear();
         if (!op.operands.empty() &&
             op.operands[0].type == mlir::Type::value()) {
             varFw[idx] = op.operands[0];
@@ -79,7 +83,6 @@ bool Lowerer::emitVarOp(mlir::Op& op) {
                              static_cast<int>(op.attrStr("name").size()),
                              op.attrStr("name").data());
         } else {
-            varFw.erase(idx);
             if (vfwDebugEnv())
                 std::fprintf(stderr, "[vfw] setvar %.*s (non-value type)\n",
                              static_cast<int>(op.attrStr("name").size()),

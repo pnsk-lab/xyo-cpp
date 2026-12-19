@@ -26,6 +26,13 @@ struct NativeLowered {
     bool mayYield = false;
     /// 意味論的 yield（協調的 warp 予算点ではない）が存在するか。
     bool voluntaryYield = false;
+    /// Native stackless coroutine (entry function eligible): entry is the
+    /// first activation and resume entry; these wrappers implement the
+    /// CompiledScript coroutine contract (void (*)(void*) handle).
+    bool coro = false;
+    void* coroResume = nullptr;
+    void* coroDone = nullptr;
+    void* coroDestroy = nullptr;
     std::string error;
     /// 生成コードが参照する文字列リソース（id は NUL 終端 UTF-8、
     /// name は NUL 終端 UTF-16）。entry 実行時まで生存させる必要がある。

@@ -170,28 +170,46 @@ extern "C" {
 
 uint64_t xyo_join(uint64_t a, uint64_t b) {
     XYO_RT_PROF(kStr);
-    // Hot rope cons path: both operands are non-empty strings and the
-    // default storage mode is rope. Avoid the generic host-effect/rt::join
-    // dispatch layers and allocate the immutable cons node directly.
-    if ((a >> 48) == (val::kTagStr >> 48) &&
-        (b >> 48) == (val::kTagStr >> 48) &&
-        stringStorageMode() == StringStorageMode::Rope) {
-        SStr* s1 = reinterpret_cast<SStr*>(a & val::kPtrMask);
-        SStr* s2 = reinterpret_cast<SStr*>(b & val::kPtrMask);
-        if (s1 && s2 && s1->len && s2->len) {
-            const size_t totalLen = size_t(s1->len) + s2->len;
-            if (totalLen >= 16 && totalLen <= UINT32_MAX) {
-                auto* s = static_cast<SStr*>(
-                    Gc::get().alloc(GcType::Str, sizeof(SStr)));
-                s->len = static_cast<uint32_t>(totalLen);
-                s->hash = 0;
-                s->initCaches();
-                s->flags = SStr::kConsFlag;
-                s->left = s1;
-                s->right = s2;
-                return toB(Value::string(s));
-            }
+    // Hot string/string path: handle empty/short strings directly and build
+    // the default rope cons node without the generic host-effect dispatch
+    // layers. Non-string operands retain the full Scratch join semantics.
+    auto asString = [](uint64_t bits, SStr*& out) -> bool {
+        if ((bits >> 48) == (val::kTagStr >> 48)) {
+            out = reinterpret_cast<SStr*>(bits & val::kPtrMask);
+            return true;
         }
+        if (bits == val::kEmptyStr) {
+            out = nullptr;
+            return true;
+        }
+        return false;
+    };
+    SStr* s1 = nullptr;
+    SStr* s2 = nullptr;
+    if (asString(a, s1) && asString(b, s2)) {
+        if (!s1 || s1->len == 0) return b;
+        if (!s2 || s2->len == 0) return a;
+        const size_t totalLen = size_t(s1->len) + s2->len;
+        if (totalLen < 16)
+            return toB(Value::string(sstrConcatStrings(s1, s2)));
+        if (stringStorageMode() == StringStorageMode::Rope &&
+            totalLen <= UINT32_MAX) {
+            auto* s = static_cast<SStr*>(
+                Gc::get().alloc(GcType::Str, sizeof(SStr)));
+            s->len = static_cast<uint32_t>(totalLen);
+            s->hash = 0;
+            s->initCaches();
+            s->flags = SStr::kConsFlag;
+            const uint32_t af = std::atomic_ref<uint32_t>(s1->flags)
+                                    .load(std::memory_order_acquire);
+            if ((af & (SStr::kNumDeadKnown | SStr::kNumDeadValue)) ==
+                (SStr::kNumDeadKnown | SStr::kNumDeadValue))
+                s->flags |= SStr::kNumDeadKnown | SStr::kNumDeadValue;
+            s->left = s1;
+            s->right = s2;
+            return toB(Value::string(s));
+        }
+        return toB(Value::string(sstrConsOrAppend(s1, s2)));
     }
     uint64_t result = 0;
     if (!ir::invokeHostEffect(ir::HostEffectOp::Join, a, b, 0, result))

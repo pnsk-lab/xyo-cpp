@@ -302,56 +302,99 @@ void xyo_loop_yield(JitCtx* c);
 // preserves the v2 <=1-quantum stop bound (xyo_loop_yield alone cannot
 // observe stops); on mismatch we hand off, sync the epoch, and continue
 // without skipping or duplicating iterations.
-void xyo_empty_repeat_warp(JitCtx* c, double repetitions) {
-    uint64_t left = static_cast<uint64_t>(repetitions);
-    uint64_t counter = c->yieldCheckN;
-    const LayqMode mode = layqMode();
-    // The helper is a standalone scheduler (own chunk loop): apply the LAYQ
-    // policy directly instead of inheriting a stale ctx quantum. An empty
-    // body performs no calls and no allocation, so the pure cap is sound
-    // (mirrors the body-class rule without needing the scope).
+// Split empty warp repeat for stackless coroutines: begin records the loop
+// state in JitCtx, step runs chunks until the next suspension point (1) or
+// completion (0).  xyo_empty_repeat_warp is the Fiber wrapper (yield on 1).
+void xyo_empty_repeat_begin(JitCtx* c, double repetitions) {
+    c->emptyRepeatLeft = static_cast<uint64_t>(repetitions);
+    c->emptyRepeatCounter = c->yieldCheckN;
+    c->emptyRepeatObserved = c->stopEpochPtr->load(std::memory_order_relaxed);
+    c->emptyRepeatEpoch = 0;
+    c->emptyRepeatPending = 0;
+    c->emptyRepeatMode = static_cast<int32_t>(layqMode());
+}
+
+int32_t xyo_empty_repeat_step(JitCtx* c) {
+    uint64_t left = c->emptyRepeatLeft;
+    uint64_t counter = c->emptyRepeatCounter;
+    uint64_t observed = c->emptyRepeatObserved;
+    const LayqMode mode = static_cast<LayqMode>(c->emptyRepeatMode);
     const uint64_t pureCap =
         mode == LayqMode::Off ? 64 : layqConfig().qmaxPure;
-    uint64_t observed = c->observedStopEpoch;
-    while (left) {
-        uint64_t q = 64;
-        if (mode == LayqMode::Fixed) {
-            const uint64_t pinned = layqConfig().qfixed;
-            q = pinned < pureCap ? pinned : pureCap;
-            if (q < layqConfig().qmin) q = layqConfig().qmin;
-        } else if (mode == LayqMode::Adaptive) {
-            const uint64_t hint = c->quantumHintPtr->load(
-                std::memory_order_relaxed);
-            q = hint < pureCap ? hint : pureCap;
-        }
-        // Belt-and-braces: quantum is always a power of two by
-        // construction (entry/adaptation preserve it); fall back to 64
-        // rather than breaking the phase math if it ever is not.
-        if (q < 1 || (q & (q - 1)) != 0) q = 64;
-        const uint64_t qmask = q - 1;
-        const uint64_t untilCheck = q - (counter & qmask);
-        if (left < untilCheck) {
-            counter += left;
-            break;
-        }
-        counter += untilCheck;
-        left -= untilCheck;
+    auto finish = [&]() -> int32_t {
+        c->emptyRepeatLeft = 0;
+        c->emptyRepeatCounter = counter;
+        c->emptyRepeatObserved = observed;
+        c->emptyRepeatPending = 0;
         c->yieldCheckN = counter;
-        if (mode != LayqMode::Off) {
-            const uint64_t epoch = c->stopEpochPtr->load(
-                std::memory_order_relaxed);
-            // The epoch is global; only the killed thread hands off so
-            // unrelated warp loops stay atomic (codegen emits the same
-            // gate in emitLayqPollAdaptation).
-            if (epoch != observed && c->stopped) {
-                xyo_yield(c);
-                observed = epoch;
-                c->observedStopEpoch = epoch;
+        return 0;
+    };
+    bool skipToLoopYield = false;
+    if (c->emptyRepeatPending == 1) {
+        // Resumed from the epoch-kill yield: original helper updates the
+        // observed epoch and then runs the loop_yield check for this chunk.
+        c->emptyRepeatPending = 0;
+        observed = c->emptyRepeatEpoch;
+        c->observedStopEpoch = observed;
+        skipToLoopYield = true;
+    } else if (c->emptyRepeatPending == 2) {
+        c->emptyRepeatPending = 0;
+        if (left == 0) return finish();
+    } else if (left == 0) {
+        return finish();
+    }
+    for (;;) {
+        if (!skipToLoopYield) {
+            uint64_t q = 64;
+            if (mode == LayqMode::Fixed) {
+                const uint64_t pinned = layqConfig().qfixed;
+                q = pinned < pureCap ? pinned : pureCap;
+                if (q < layqConfig().qmin) q = layqConfig().qmin;
+            } else if (mode == LayqMode::Adaptive) {
+                const uint64_t hint = c->quantumHintPtr->load(
+                    std::memory_order_relaxed);
+                q = hint < pureCap ? hint : pureCap;
+            }
+            // Quantum is always a power of two by construction; fall back
+            // to 64 rather than breaking the phase math if it ever is not.
+            if (q < 1 || (q & (q - 1)) != 0) q = 64;
+            const uint64_t qmask = q - 1;
+            const uint64_t untilCheck = q - (counter & qmask);
+            if (left < untilCheck) {
+                counter += left;
+                return finish();
+            }
+            counter += untilCheck;
+            left -= untilCheck;
+            c->yieldCheckN = counter;
+            c->emptyRepeatLeft = left;
+            c->emptyRepeatCounter = counter;
+            c->emptyRepeatObserved = observed;
+            if (mode != LayqMode::Off) {
+                const uint64_t epoch =
+                    c->stopEpochPtr->load(std::memory_order_relaxed);
+                if (epoch != observed && c->stopped) {
+                    c->emptyRepeatEpoch = epoch;
+                    c->emptyRepeatPending = 1;
+                    return 1;
+                }
             }
         }
-        xyo_loop_yield(c);
+        skipToLoopYield = false;
+        c->emptyRepeatLeft = left;
+        c->emptyRepeatCounter = counter;
+        c->emptyRepeatObserved = observed;
+        if (!c->isWarp || nativeGcSoftBudgetDue(c) || isStuck(c)) {
+            c->emptyRepeatPending = 2;
+            return 1;
+        }
+        if (left == 0) return finish();
     }
-    c->yieldCheckN = counter;
+}
+
+void xyo_empty_repeat_warp(JitCtx* c, double repetitions) {
+    xyo_empty_repeat_begin(c, repetitions);
+    while (xyo_empty_repeat_step(c) != 0) xyo_yield(c);
 }
 
 /// loop 末尾の yield 点 — non-warp なら常に、warp なら stuck 時のみ

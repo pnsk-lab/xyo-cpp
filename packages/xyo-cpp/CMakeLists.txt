@@ -336,32 +336,35 @@ if(XYO_WASM_EXT)
   target_include_directories(xyo PRIVATE third_party/wasm3/source)
 endif()
 
-# --- Project SAIKYO 解析ライブラリ（vendored: third_party/saikyo）---
+# --- Project SAIKYO FP 解析ライブラリ（submodule: third_party/saikyo-fp）---
 # ヘッダオンリーだが例外を多用するため、-fno-exceptions の xyo 本体とは別に
 # -fexceptions 付きの静的ライブラリへ切り出す。呼び出しは
 # src/jit/saikyo_bridge.hpp の no-exception API を通す。
-option(XYO_SAIKYO "Enable vendored Project SAIKYO analysis library" ON)
+option(XYO_SAIKYO "Enable Project SAIKYO FP analysis library" ON)
 set(XYO_SAIKYO_ENABLED OFF)
-if(XYO_SAIKYO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/saikyo/include/saikyo_api.hpp")
+if(XYO_SAIKYO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/saikyo-fp/include/saikyo_api.hpp")
   include(CheckCXXSourceCompiles)
   check_cxx_source_compiles("__int128 x = 0; int main(){return (int)x;}"
                             XYO_HAVE_INT128)
   if(XYO_HAVE_INT128)
     if(NOT EMSCRIPTEN)
+      set(SAIKYO_FP_BUILD_TESTS OFF CACHE BOOL "Build SAIKYO-FP tests" FORCE)
+      add_subdirectory(third_party/saikyo-fp)
       add_library(saikyo_bridge STATIC src/jit/saikyo_bridge.cpp)
       # ライブラリ名の衝突回避のため xyo_ 接頭辞付きで実装する。
       set_target_properties(saikyo_bridge PROPERTIES OUTPUT_NAME xyo_saikyo_bridge)
-      target_include_directories(saikyo_bridge PRIVATE src third_party/saikyo/include)
+      target_include_directories(saikyo_bridge PRIVATE src)
       target_compile_features(saikyo_bridge PRIVATE cxx_std_20)
       # SAIKYO の健全性契約と同じ浮動小数点設定（上流 CMakeLists 準拠）。
       target_compile_options(saikyo_bridge PRIVATE -fexceptions -ffp-contract=off)
       if(NOT MSVC)
         target_compile_options(saikyo_bridge PRIVATE -fno-fast-math)
       endif()
+      target_link_libraries(saikyo_bridge PRIVATE saikyo_fp)
       target_link_libraries(xyo PRIVATE saikyo_bridge)
       target_compile_definitions(xyo PUBLIC XYO_SAIKYO=1)
       set(XYO_SAIKYO_ENABLED ON)
-      message(STATUS "saikyo: vendored analysis library enabled")
+      message(STATUS "saikyo: FP analysis library enabled (third_party/saikyo-fp)")
     else()
       message(STATUS "saikyo: disabled under Emscripten")
     endif()
