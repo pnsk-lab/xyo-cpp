@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <tuple>
@@ -29,7 +30,16 @@ namespace xyo::native {
 namespace {
 
 constexpr uint32_t kSlotBytes = 8;
-constexpr int32_t kMaxWarpIterations = 4096;
+int32_t maxWarpIterations() {
+    static const int32_t value = [] {
+        const char* env = std::getenv("XYO_NATIVE_WASM_FUEL");
+        if (!env || !*env) return 100000000;
+        const long long parsed = std::strtoll(env, nullptr, 10);
+        if (parsed < 1) return 1;
+        return parsed > INT32_MAX ? INT32_MAX : static_cast<int32_t>(parsed);
+    }();
+    return value;
+}
 
 using mlir::Block;
 using mlir::Op;
@@ -44,7 +54,11 @@ std::string valueTypeName(const Value& v) {
 struct Scan {
     std::vector<std::string> slotIds;
     std::unordered_map<std::string, uint32_t> index;
+    std::vector<std::string> listIds;
+    std::unordered_map<std::string, uint32_t> listIndex;
     std::set<uint32_t> written;
+    uint32_t procedureArgCount = 0;
+    bool procedureReporter = false;
 
     void variable(const Op& op, bool write) {
         const std::string id(op.attrStr("id"));
@@ -61,11 +75,25 @@ struct Scan {
         if (write) written.insert(slot);
     }
 
+    void list(const Op& op) {
+        const std::string id(op.attrStr("id"));
+        if (id.empty() || listIndex.count(id)) return;
+        listIndex[id] = static_cast<uint32_t>(listIds.size());
+        listIds.push_back(id);
+    }
+
     void block(Block* b) {
         if (!b) return;
         for (Op* op : b->ops) {
             if (op->name == "xyo.getvar") variable(*op, false);
             else if (op->name == "xyo.setvar") variable(*op, true);
+            else if (op->name == "xyo.list.ptr") list(*op);
+            else if (op->name == "xyo.hostarg") {
+                procedureArgCount = std::max(procedureArgCount,
+                    static_cast<uint32_t>(op->attrInt("index") + 1));
+            } else if (op->name == "xyo.hostret") {
+                procedureReporter = true;
+            }
             for (const auto& r : op->regions)
                 if (r) block(r->entry());
         }
@@ -74,11 +102,26 @@ struct Scan {
 
 class Gen {
 public:
+    struct FuncInfo {
+        mlir::Module::Function* ir = nullptr;
+        uint32_t wasmIndex = 0;
+        bool entry = false;
+        bool reporter = false;
+        uint32_t argCount = 0;
+    };
+
     Gen(mlir::Module& source, mlir::Module::Function& fn,
-        std::vector<std::string> slots, const std::set<uint32_t>& written)
-        : source_(source), fn_(fn), slotIds_(std::move(slots)) {
+        std::vector<std::string> slots, const std::set<uint32_t>& written,
+        std::vector<std::string> lists,
+        uint32_t procedureArgs, bool procedureReporter)
+        : source_(source), fn_(fn), slotIds_(std::move(slots)),
+          listIds_(std::move(lists)),
+          procedureArgCount_(procedureArgs),
+          procedureReporter_(procedureReporter) {
         for (uint32_t i = 0; i < slotIds_.size(); ++i)
             slotIndex_[slotIds_[i]] = i;
+        for (uint32_t i = 0; i < listIds_.size(); ++i)
+            listIndex_[listIds_[i]] = i;
         writableSlots_.assign(slotIds_.size(), 0);
         for (uint32_t slot : written)
             if (slot < writableSlots_.size()) writableSlots_[slot] = 2;
@@ -88,35 +131,68 @@ public:
             {wasm::ValType::I32});
         out_.importMemory("env", "memory", 1);
         hostHelper_ = out_.importFunc("env", "h", helperType);
-        const uint32_t entryType = out_.type(
-            {wasm::ValType::I32}, {wasm::ValType::I32});
-        entryFunc_ = out_.addFunc(entryType);
-        out_.exportFunc("f", entryFunc_);
-        code_ = &out_.code(entryFunc_);
+        // loop/recursion fuel は全関数で共有する。個別関数 local だと
+        // 再帰呼出しごとに上限が復活し、atomic warp の boundedness が失われる。
+        fuelGlobal_ = out_.addGlobalI32(maxWarpIterations(), true);
+        statusGlobal_ = out_.addGlobalI32(0, true);
 
-        // wasm 引数 0 = slots。以後のローカルは 1 から。
-        bitsLocal_ = nextLocal(wasm::ValType::I64);
-        numLocal_ = nextLocal(wasm::ValType::F64);
-        tmpLocal_ = nextLocal(wasm::ValType::F64);
-        fuelLocal_ = nextLocal(wasm::ValType::I32);
-        c().i32Const(kMaxWarpIterations);
-        c().localSet(fuelLocal_);
+        // 先に全関数を登録する。Scratch 手続きは相互/自己再帰し得るため、
+        // body の lowering 前に callee の function index が必要。
+        for (auto& f : source.functions()) {
+            const bool entry = f.name == fn_.name;
+            const bool proc = f.op && f.op->attrInt("proc") != 0;
+            if (!entry && !proc) continue;
+            FuncInfo info;
+            info.ir = &f;
+            info.entry = entry;
+            info.reporter = !entry && f.op && f.op->attrInt("ret") != 0;
+            if (!entry) {
+                const size_t base = info.reporter ? 2 : 1;
+                if (f.argTypes.size() < base ||
+                    f.argTypes.size() - base > 32) {
+                    error_ = "procedure ABI arity is unsupported";
+                    return;
+                }
+                info.argCount = static_cast<uint32_t>(f.argTypes.size() - base);
+            }
+            std::vector<wasm::ValType> params{wasm::ValType::I32};
+            for (uint32_t i = 0; i < info.argCount; ++i)
+                params.push_back(wasm::ValType::I64);
+            std::vector<wasm::ValType> results;
+            if (entry) results.push_back(wasm::ValType::I32);
+            else if (info.reporter) results.push_back(wasm::ValType::I64);
+            const uint32_t type = out_.type(params, results);
+            info.wasmIndex = out_.addFunc(type);
+            if (entry) {
+                entryFunc_ = info.wasmIndex;
+                out_.exportFunc("f", entryFunc_);
+            }
+            funcs_.push_back(info);
+            funcIndex_[f.name] = funcs_.size() - 1;
+        }
+        if (!entryFunc_) error_ = "entry function was not registered";
     }
 
     NativeWasmLowered run() {
         NativeWasmLowered out;
-        lowerBlock(*fn_.body);
+        if (error_.empty()) {
+            for (FuncInfo& info : funcs_) {
+                emitFunction(info);
+                if (!error_.empty()) break;
+            }
+        }
         if (!error_.empty()) {
             out.error = std::move(error_);
             return out;
         }
-        c().i32Const(0);
-        c().end();
         out.ok = true;
         out.bytes = out_.finish();
         out.slotIds = slotIds_;
+        out.listIds = listIds_;
         out.writableSlots = std::move(writableSlots_);
         out.usesStringHost = usedHost_;
+        out.procedureArgCount = procedureArgCount_;
+        out.procedureReporter = procedureReporter_;
         return out;
     }
 
@@ -133,9 +209,17 @@ private:
     uint32_t bitsLocal_ = 0;
     uint32_t numLocal_ = 0;
     uint32_t tmpLocal_ = 0;
-    uint32_t fuelLocal_ = 0;
+    uint32_t fuelGlobal_ = 0;
+    uint32_t statusGlobal_ = 0;
+    std::vector<FuncInfo> funcs_;
+    std::unordered_map<std::string, size_t> funcIndex_;
+    FuncInfo* current_ = nullptr;
+    uint32_t procedureArgCount_ = 0;
+    bool procedureReporter_ = false;
     std::vector<std::string> slotIds_;
     std::unordered_map<std::string, uint32_t> slotIndex_;
+    std::vector<std::string> listIds_;
+    std::unordered_map<std::string, uint32_t> listIndex_;
     std::vector<uint8_t> writableSlots_;
     std::map<Key, uint32_t> locals_;
     std::map<Key, wasm::ValType> localTypes_;
@@ -163,8 +247,74 @@ private:
     }
 
     void bail() {
-        c().i32Const(1);
+        // entry の ABI だけが i32 status を返す。手続き内部では status
+        // global を立てて早期 return し、caller が呼出し直後に伝播させる。
+        if (!current_ || current_->entry) {
+            c().i32Const(1);
+        } else {
+            c().i32Const(1);
+            c().globalSet(statusGlobal_);
+            if (current_->reporter)
+                c().i64Const(static_cast<int64_t>(val::kUndefined));
+        }
         c().return_();
+    }
+
+    void propagateCallBail() {
+        c().globalGet(statusGlobal_);
+        c().if_();
+        bail();
+        c().end();
+    }
+
+    void consumeFuel() {
+        c().globalGet(fuelGlobal_);
+        c().i32Eqz();
+        c().if_();
+        bail();
+        c().end();
+        c().globalGet(fuelGlobal_);
+        c().i32Const(1);
+        c().i32Sub();
+        c().globalSet(fuelGlobal_);
+    }
+
+    void emitFunction(FuncInfo& info) {
+        current_ = &info;
+        code_ = &out_.code(info.wasmIndex);
+        // ローカル index は wasm parameter 数から始まる。SSA ローカルと
+        // copy temp は関数ごとに独立なので lowering state も全て破棄する。
+        locals_.clear();
+        localTypes_.clear();
+        repeatRemaining_.clear();
+        copyTempsI64_.clear();
+        copyTempsF64_.clear();
+        copyTempsI32_.clear();
+        nextLocalIndex_ = 1 + info.argCount;
+        bitsLocal_ = nextLocal(wasm::ValType::I64);
+        numLocal_ = nextLocal(wasm::ValType::F64);
+        tmpLocal_ = nextLocal(wasm::ValType::F64);
+
+        if (info.entry) {
+            c().i32Const(maxWarpIterations());
+            c().globalSet(fuelGlobal_);
+            c().i32Const(0);
+            c().globalSet(statusGlobal_);
+        } else {
+            // 手続き entry でも 1 消費し、無限/深い直接再帰を rollback で
+            // interpreter へ戻す。warp 再帰の意味論は変えず、上限超過だけを
+            // transactional bailout とする。
+            consumeFuel();
+        }
+        lowerBlock(*info.ir->body);
+        if (!error_.empty()) return;
+        if (info.entry) {
+            c().globalGet(statusGlobal_);
+        } else if (info.reporter) {
+            c().i64Const(static_cast<int64_t>(val::kUndefined));
+        }
+        c().end();
+        current_ = nullptr;
     }
 
     static Key keyOf(const Value& v) {
@@ -201,7 +351,8 @@ private:
             fail("invalid SSA value");
             return true;
         }
-        if (v.isBlockArg() && v.block == fn_.body) {
+        if (v.isBlockArg() && current_ && v.block == current_->ir->body &&
+            current_->entry) {
             fail("JitCtx argument is not available in the WASM slot ABI");
             return true;
         }
@@ -213,6 +364,15 @@ private:
         if (unsupportedValue(v)) {
             neutralValue(v.type);
             return;
+        }
+        if (v.isBlockArg() && current_ && !current_->entry &&
+            v.block == current_->ir->body) {
+            const uint32_t base = current_->reporter ? 2 : 1;
+            if (v.argIndex >= base &&
+                v.argIndex - base < current_->argCount) {
+                c().localGet(1 + (v.argIndex - base));
+                return;
+            }
         }
         c().localGet(localFor(v));
     }
@@ -395,8 +555,10 @@ private:
             return;
         }
         if (v.type == Type::f64()) {
+            // f64 SSA is already in numeric domain. Scratch's NaN→0 rule is
+            // part of the tagged Value→number conversion, not something to
+            // reapply to every raw arithmetic/loop-carried f64 use.
             emitValue(v);
-            nanToZero();
             return;
         }
         if (v.type == Type::boolean()) {
@@ -925,6 +1087,312 @@ private:
         parallelCopy(term->operands, dsts);
     }
 
+    bool listBinding(const Value& ptr, uint32_t& binding) {
+        if (!ptr.valid() || !ptr.op || ptr.op->name != "xyo.list.ptr")
+            return false;
+        const std::string id(ptr.op->attrStr("id"));
+        const auto it = listIndex_.find(id);
+        if (it == listIndex_.end()) return false;
+        binding = it->second;
+        return true;
+    }
+
+    void storeScratchF64(unsigned index) {
+        const uint32_t scratch = scratchOffset() + index * kSlotBytes;
+        c().localGet(0);
+        c().localGet(numLocal_);
+        c().f64Store(3, scratch);
+    }
+
+    // tagged bits をひとつ生成して scratch[index] へ書く。
+    void storeScratchTagged(unsigned index, const Value& v) {
+        const uint32_t scratch = scratchOffset() + index * kSlotBytes;
+        emitTagged(v);
+        c().localSet(bitsLocal_);
+        c().localGet(0);
+        c().localGet(bitsLocal_);
+        c().i64Store(3, scratch);
+    }
+
+    void loadScratchI64(unsigned index = 0) {
+        const uint32_t scratch = scratchOffset() + index * kSlotBytes;
+        c().localGet(0);
+        c().i64Load(3, scratch);
+    }
+
+    void loadScratchF64(unsigned index = 0) {
+        const uint32_t scratch = scratchOffset() + index * kSlotBytes;
+        c().localGet(0);
+        c().f64Load(3, scratch);
+    }
+
+    void boxCurrentF64ForResult(Type type) {
+        if (type == Type::value()) canonicalBoxedFromF64();
+    }
+
+    bool emitListRead(Op& op) {
+        const std::string& n = op.name;
+        if (op.operands.empty()) {
+            fail(op, "list op without ptr operand");
+            return true;
+        }
+        uint32_t binding = 0;
+        if (!listBinding(op.operands[0], binding)) {
+            fail(op, "list operand is not a static xyo.list.ptr");
+            return true;
+        }
+        const Type resultType = op.resultTypes.empty()
+            ? Type::value() : op.resultTypes[0];
+
+        if (n == "xyo.list.length" || n == "xyo.list.len" ||
+            n == "xyo.list.len.i") {
+            // queryBoundNumericList op 0 (length) は mixed-type list でも
+            // 正確。入力は使わないが ABI 上 scratch[0] を 0 にしておく。
+            c().f64Const(0.0);
+            c().localSet(numLocal_);
+            storeScratchF64(0);
+            hostCall(10, static_cast<int32_t>(binding));
+            loadScratchF64();
+            if (resultType == Type::i32()) {
+                c().i32TruncF64U();
+            } else if (resultType == Type::value()) {
+                canonicalBoxedFromF64();
+            }
+            storeResult(op.result(0));
+            return true;
+        }
+        if (n == "xyo.list.contents") {
+            hostCall(26, static_cast<int32_t>(binding));
+            loadScratchI64();
+            storeResult(op.result(0));
+            return true;
+        }
+        if (op.operands.size() < 2) {
+            fail(op, "list reporter needs an index/item operand");
+            neutralValue(resultType);
+            storeResult(op.result(0));
+            return true;
+        }
+
+        const bool item = n == "xyo.list.item" || n == "xyo.list.item.i";
+        const bool numericItem = n == "xyo.list.item.num" ||
+            n == "xyo.list.item.num.i";
+        const bool indexOf = n == "xyo.list.itemnum" ||
+            n == "xyo.list.itemnum.i";
+        const bool contains = n == "xyo.list.contains";
+        if (!item && !numericItem && !indexOf && !contains) return false;
+
+        storeScratchTagged(0, op.operands[1]);
+        if (item || numericItem) {
+            // tagged item load。index は cast::listIndex の full semantics を
+            // host transaction 側で使う。random/OOB は failure ではなく
+            // rollback → interpreter で同じ意味論を実行する。
+            hostCall(23, static_cast<int32_t>(binding));
+            loadScratchI64();
+            if (numericItem) {
+                c().localSet(bitsLocal_);
+                emitImmediateToNumber();
+                if (resultType == Type::value()) canonicalBoxedFromF64();
+            }
+        } else {
+            // contains / item-number-of は tagged needle を入れ、f64 bool /
+            // 1-based index を受け取る。
+            hostCall(contains ? 24 : 25, static_cast<int32_t>(binding));
+            loadScratchF64();
+            if (resultType == Type::boolean()) {
+                c().f64Const(0.0);
+                c().f64Ne();
+            } else if (contains) {
+                // base IR は tagged Scratch boolean を期待する。
+                c().localSet(numLocal_);
+                c().localGet(numLocal_);
+                c().f64Const(0.0);
+                c().f64Ne();
+                c().if_();
+                c().i64Const(static_cast<int64_t>(val::kTrue));
+                c().localSet(bitsLocal_);
+                c().else_();
+                c().i64Const(static_cast<int64_t>(val::kFalse));
+                c().localSet(bitsLocal_);
+                c().end();
+                c().localGet(bitsLocal_);
+            } else if (resultType == Type::value()) {
+                canonicalBoxedFromF64();
+            } else if (resultType == Type::i32()) {
+                c().i32TruncF64S();
+            }
+        }
+        storeResult(op.result(0));
+        return true;
+    }
+
+    bool emitListWrite(Op& op) {
+        const std::string& n = op.name;
+        if (n != "xyo.list.add" && n != "xyo.list.replace" &&
+            n != "xyo.list.replace.i" && n != "xyo.list.delete" &&
+            n != "xyo.list.deleteall" && n != "xyo.list.insert")
+            return false;
+        if (op.operands.empty()) {
+            fail(op, "list write without ptr operand");
+            return true;
+        }
+        uint32_t binding = 0;
+        if (!listBinding(op.operands[0], binding)) {
+            fail(op, "list write operand is not a static xyo.list.ptr");
+            return true;
+        }
+        int32_t helper = 13;
+        bool hasIndex = false;
+        bool hasValue = false;
+        size_t indexOperand = 1;
+        size_t valueOperand = 2;
+        if (n == "xyo.list.add") {
+            helper = 7;
+            hasValue = true;
+            valueOperand = 1;
+        } else if (n == "xyo.list.replace" || n == "xyo.list.replace.i") {
+            helper = 8;
+            hasIndex = true;
+            hasValue = true;
+        } else if (n == "xyo.list.delete") {
+            helper = 9;
+            hasIndex = true;
+        } else if (n == "xyo.list.insert") {
+            helper = 14;
+            hasIndex = true;
+            hasValue = true;
+        }
+        if ((hasIndex && op.operands.size() <= indexOperand) ||
+            (hasValue && op.operands.size() <= valueOperand)) {
+            fail(op, "list write arity mismatch");
+            return true;
+        }
+        // edit ABI: scratch[0]=tagged index / scratch[1]=tagged value。
+        // append/deleteall は index 不使用だが ABI 語は 0 埋めする。
+        if (hasIndex) storeScratchTagged(0, op.operands[indexOperand]);
+        else {
+            c().localGet(0);
+            c().i64Const(0);
+            c().i64Store(3, scratchOffset());
+        }
+        if (hasValue) storeScratchTagged(1, op.operands[valueOperand]);
+        else {
+            c().localGet(0);
+            c().i64Const(0);
+            c().i64Store(3, scratchOffset() + kSlotBytes);
+        }
+        hostCall(helper, static_cast<int32_t>(binding));
+        return true;
+    }
+
+    bool directParamLocal(const Value& v, uint32_t& local) {
+        if (!v.isBlockArg() || !current_ || current_->entry ||
+            v.block != current_->ir->body)
+            return false;
+        const uint32_t base = current_->reporter ? 2 : 1;
+        if (v.argIndex < base || v.argIndex - base >= current_->argCount)
+            return false;
+        local = 1 + (v.argIndex - base);
+        return true;
+    }
+
+    void emitArg(Op& op) {
+        const uint32_t ai = static_cast<uint32_t>(op.attrInt("index"));
+        if (!current_ || current_->entry || ai >= current_->argCount) {
+            fail(op, "arg index out of range");
+            c().i64Const(static_cast<int64_t>(val::kUndefined));
+        } else {
+            c().localGet(1 + ai);
+        }
+        storeResult(op.result(0));
+    }
+
+    void emitProcRet(Op& op) {
+        if (!current_ || current_->entry) {
+            fail(op, "procret outside a procedure");
+            return;
+        }
+        if (current_->reporter) {
+            if (!op.operands.empty()) emitTagged(op.operands[0]);
+            else c().i64Const(static_cast<int64_t>(val::kUndefined));
+        }
+        c().return_();
+    }
+
+    void emitCall(Op& op) {
+        const std::string calleeName(op.attrStr("callee"));
+        const auto it = funcIndex_.find(calleeName);
+        if (it == funcIndex_.end()) {
+            fail(op, "call to unknown function");
+            return;
+        }
+        FuncInfo& callee = funcs_[it->second];
+        // coro builder は非 warp 再帰を interpreter スタック依存で yield する
+        // 必要があることを rec/defwarp で示す。atomic WASM call ではその
+        // 意味論を再現できないので compile failure（warp 再帰は直接 call でよい）。
+        if (op.attrInt("rec") != 0 && op.attrInt("defwarp") == 0) {
+            fail(op, "non-warp recursive procedure requires scheduler yields");
+            return;
+        }
+        if (op.operands.size() != callee.argCount) {
+            fail(op, "procedure call arity mismatch");
+            return;
+        }
+        // 実引数は左→右で確定させてから積む。host helper 呼出しや分枝を
+        // 含む式でも wasm operand stack に途中値を挟まない。
+        std::vector<uint32_t> temps(op.operands.size());
+        for (size_t i = 0; i < op.operands.size(); ++i) {
+            temps[i] = nextLocal(wasm::ValType::I64);
+            emitTagged(op.operands[i]);
+            c().localSet(temps[i]);
+        }
+        c().localGet(0);
+        for (uint32_t temp : temps) c().localGet(temp);
+        c().call(callee.wasmIndex);
+
+        const bool wantsValue = !op.resultTypes.empty();
+        uint32_t retTemp = 0;
+        if (callee.reporter) {
+            retTemp = nextLocal(wasm::ValType::I64);
+            c().localSet(retTemp);
+        }
+        propagateCallBail();
+        if (callee.reporter) {
+            if (wantsValue) {
+                c().localGet(retTemp);
+                storeResult(op.result(0));
+            }
+        } else if (wantsValue) {
+            c().i64Const(static_cast<int64_t>(val::kUndefined));
+            storeResult(op.result(0));
+        }
+    }
+
+    bool emitListOp(Op& op) {
+        if (op.name == "xyo.list.ptr") {
+            uint32_t binding = 0;
+            if (!listBinding(op.result(0), binding)) {
+                // list.ptr 自身は result を見ず attr から引く（上の通常経路は
+                // result op が自分自身なのでここには来ない）。
+                const std::string id(op.attrStr("id"));
+                const auto it = listIndex_.find(id);
+                if (it == listIndex_.end()) {
+                    fail(op, "list id was not present in the pre-scan");
+                    c().i64Const(0);
+                } else {
+                    binding = it->second;
+                    c().i64Const(binding);
+                }
+            } else {
+                c().i64Const(binding);
+            }
+            storeResult(op.result(0));
+            return true;
+        }
+        if (emitListWrite(op)) return true;
+        return emitListRead(op);
+    }
+
     void emitIf(Op& op) {
         if (op.operands.empty() || op.regions.size() != 2 ||
             !op.region(0)->entry() || !op.region(1)->entry()) {
@@ -948,7 +1416,7 @@ private:
             return;
         }
         // WASM は fiber/yield できない。warp repeat だけを bounded atomic
-        // region として実行し、4096 反復を超えたら rollback → interpreter。
+        // region として実行し、fuel を使い切ったら rollback → interpreter。
         if (op.attrInt("warp") == 0) {
             fail(op, "non-warp repeat requires scheduler yields");
             return;
@@ -982,15 +1450,7 @@ private:
         c().f64Lt();
         c().brIf(1);
 
-        c().localGet(fuelLocal_);
-        c().i32Eqz();
-        c().if_();
-        bail();
-        c().end();
-        c().localGet(fuelLocal_);
-        c().i32Const(1);
-        c().i32Sub();
-        c().localSet(fuelLocal_);
+        consumeFuel();
 
         lowerBlock(*body);
         Op* term = body->lastOp();
@@ -1016,11 +1476,149 @@ private:
         parallelCopy(body->args, results);
     }
 
+    void emitForEach(Op& op) {
+        if (op.operands.size() != 1 || op.regions.size() != 1 ||
+            !op.region(0)->entry()) {
+            fail(op, "malformed xyo.for_each");
+            return;
+        }
+        Block* body = op.region(0)->entry();
+        Op* term = body->lastOp();
+        if (!term || term->name != "xyo.yield" || !body->args.empty()) {
+            fail(op, "for_each body must end with xyo.yield");
+            return;
+        }
+        bool warp = false;
+        for (Op* inner : body->ops)
+            if (inner->name == "xyo.loop_yield" && inner->attrInt("warp") != 0)
+                warp = true;
+        if (!warp) {
+            fail(op, "non-warp for_each requires scheduler yields");
+            return;
+        }
+        const uint32_t count = nextLocal(wasm::ValType::F64);
+        const uint32_t index = nextLocal(wasm::ValType::F64);
+        emitNumber(op.operands[0]);
+        c().localSet(count);
+        c().f64Const(1.0);
+        c().localSet(index);
+        const uint32_t variable = slotFor(op);
+        c().block();
+        c().loop();
+        // Scratch/native と同じく (index - 1) < count。
+        c().localGet(index);
+        c().f64Const(1.0);
+        c().f64Sub();
+        c().localGet(count);
+        c().f64Ge();
+        c().brIf(1);
+        consumeFuel();
+        // index は有限正整数なので raw f64 bits が exact tagged number。
+        c().localGet(index);
+        c().i64ReinterpretF64();
+        c().localSet(bitsLocal_);
+        emitRawSlotStore(variable);
+        lowerBlock(*body);
+        if (!error_.empty()) {
+            c().end();
+            c().end();
+            return;
+        }
+        c().localGet(index);
+        c().f64Const(1.0);
+        c().f64Add();
+        c().localSet(index);
+        c().br(0);
+        c().end();
+        c().end();
+    }
+
+    void lowerNonTerminatorOps(Block& block) {
+        const size_t count = block.ops.empty() ? 0 : block.ops.size() - 1;
+        for (size_t i = 0; i < count; ++i) {
+            if (!error_.empty()) return;
+            emitOp(*block.ops[i]);
+        }
+    }
+
+    void emitWhile(Op& op) {
+        if (op.attrInt("warp") == 0) {
+            fail(op, "non-warp while requires scheduler yields");
+            return;
+        }
+        if (op.regions.size() != 2 || !op.region(0)->entry() ||
+            !op.region(1)->entry()) {
+            fail(op, "malformed xyo.while");
+            return;
+        }
+        Block* before = op.region(0)->entry();
+        Block* body = op.region(1)->entry();
+        Op* condTerm = before->lastOp();
+        Op* bodyTerm = body->lastOp();
+        if (!condTerm || condTerm->name != "xyo.condition" ||
+            !bodyTerm || bodyTerm->name != "xyo.yield") {
+            fail(op, "while regions must end with condition/yield");
+            return;
+        }
+        if (before->args.size() != op.operands.size() ||
+            body->args.size() + 1 != condTerm->operands.size() ||
+            before->args.size() != bodyTerm->operands.size()) {
+            fail(op, "while phi arity mismatch");
+            return;
+        }
+
+        parallelCopy(op.operands, before->args);
+        c().block();
+        c().loop();
+        lowerNonTerminatorOps(*before);
+        if (!error_.empty()) {
+            c().end();
+            c().end();
+            return;
+        }
+        if (condTerm->operands.empty()) {
+            fail(op, "while condition is empty");
+            c().end();
+            c().end();
+            return;
+        }
+        emitBool(condTerm->operands[0]);
+        c().i32Eqz();
+        c().brIf(1);
+
+        // 1 回の body 実行だけを atomic に進める。fuel を超える total
+        // loop/call work は rollback し、interpreter が正確にやり直す。
+        consumeFuel();
+        std::vector<Value> forwarded;
+        for (size_t i = 1; i < condTerm->operands.size(); ++i)
+            forwarded.push_back(condTerm->operands[i]);
+        parallelCopy(forwarded, body->args);
+        lowerNonTerminatorOps(*body);
+        if (!error_.empty()) {
+            c().end();
+            c().end();
+            return;
+        }
+        parallelCopy(bodyTerm->operands, before->args);
+        c().br(0);
+        c().end();
+        c().end();
+
+        std::vector<Value> results;
+        for (size_t i = 0; i < op.resultTypes.size(); ++i)
+            results.push_back(op.result(static_cast<uint32_t>(i)));
+        parallelCopy(before->args, results);
+    }
+
     void lowerBlock(Block& block) {
         for (Op* op : block.ops) {
             if (!error_.empty()) return;
-            if (op->name == "xyo.yield" || op->name == "func.return")
+            if (op->name == "xyo.yield")
                 continue;
+            if (op->name == "func.return") {
+                if (current_ && !current_->entry) c().return_();
+                continue;
+            }
             emitOp(*op);
         }
     }
@@ -1074,6 +1672,46 @@ private:
             emitTagged(op.operands[0]);
             c().localSet(bitsLocal_);
             emitRawSlotStore(slotFor(op));
+            return;
+        }
+        if (n == "xyo.hostarg") {
+            const uint32_t index = static_cast<uint32_t>(op.attrInt("index"));
+            if (!current_ || !current_->entry || index >= procedureArgCount_) {
+                fail(op, "hostarg outside the procedure entry ABI");
+                c().i64Const(static_cast<int64_t>(val::kUndefined));
+            } else {
+                // [0,n): scalar / [n]: capture / [n+1,n+2]: helper scratch /
+                // [n+3,...): procedure arguments. hot_jit が同じ layout で書く。
+                const uint32_t offset =
+                    (static_cast<uint32_t>(slotIds_.size()) + 3 + index) *
+                    kSlotBytes;
+                c().localGet(0);
+                c().i64Load(3, offset);
+            }
+            storeResult(op.result(0));
+            return;
+        }
+        if (n == "xyo.hostret") {
+            if (!current_ || !current_->entry || op.operands.empty()) {
+                fail(op, "hostret outside the procedure entry ABI");
+                return;
+            }
+            emitTagged(op.operands[0]);
+            c().localSet(bitsLocal_);
+            // capture slot slots[n] は repeat count と同じ host ABI 語を使う。
+            emitRawSlotStore(static_cast<uint32_t>(slotIds_.size()));
+            return;
+        }
+        if (n == "xyo.arg") {
+            emitArg(op);
+            return;
+        }
+        if (n == "xyo.procret") {
+            emitProcRet(op);
+            return;
+        }
+        if (n == "xyo.call") {
+            emitCall(op);
             return;
         }
         if (n == "xyo.add" || n == "xyo.sub" || n == "xyo.mul" ||
@@ -1459,12 +2097,50 @@ private:
             storeResult(op.result(0));
             return;
         }
+        if (n.rfind("xyo.list.", 0) == 0) {
+            emitListOp(op);
+            return;
+        }
         if (n == "xyo.if") {
             emitIf(op);
             return;
         }
+        if (n == "xyo.empty_repeat") {
+            if (op.operands.empty()) {
+                fail(op, "empty_repeat needs a count");
+                return;
+            }
+            const uint32_t remaining = nextLocal(wasm::ValType::F64);
+            emitNumber(op.operands[0]);
+            c().localSet(remaining);
+            c().block();
+            c().loop();
+            c().localGet(remaining);
+            c().f64Const(0.5);
+            c().f64Lt();
+            c().brIf(1);
+            // empty_repeat has no Scratch state effects. It is a timing-only
+            // tight loop (same role as the x86 helper), so procedure fuel is
+            // charged by outer loops/calls rather than by every empty tick.
+            c().localGet(remaining);
+            c().f64Const(1.0);
+            c().f64Sub();
+            c().localSet(remaining);
+            c().br(0);
+            c().end();
+            c().end();
+            return;
+        }
         if (n == "xyo.repeat") {
             emitRepeat(op);
+            return;
+        }
+        if (n == "xyo.while") {
+            emitWhile(op);
+            return;
+        }
+        if (n == "xyo.for_each") {
+            emitForEach(op);
             return;
         }
         if (n == "xyo.all_at_once") {
@@ -1484,7 +2160,7 @@ private:
         }
         if (n == "xyo.warp_yield") {
             // x86 lowering では warp budget を確認して scheduler へ譲るが、
-            // WASM lowering は loop fuel 4096 で bounded atomic region に
+            // WASM lowering は loop fuel で bounded atomic region に
             // 限定している。上限内で完走する限り budget yield は観測不能な
             // ので、ここでは loop-carried SSA をそのまま通過させればよい。
             // 上限を超える場合は yield ではなく rollback → interpreter で
@@ -1538,17 +2214,27 @@ NativeWasmLowered lowerNativeWasm(mlir::Module& source,
         missing.error = "missing function " + entryName;
         return missing;
     }
-    if (!singleBlockRegions(fn->body)) {
-        missing.error = "multi-block structured regions are not supported";
-        return missing;
+    for (const auto& f : source.functions()) {
+        const bool use = f.name == entryName ||
+            (f.op && f.op->attrInt("proc") != 0);
+        if (!use) continue;
+        if (!singleBlockRegions(f.body)) {
+            missing.error = "multi-block structured regions are not supported";
+            return missing;
+        }
     }
     Scan scan;
-    scanRegions(fn->body, scan);
+    for (const auto& f : source.functions()) {
+        const bool use = f.name == entryName ||
+            (f.op && f.op->attrInt("proc") != 0);
+        if (use) scanRegions(f.body, scan);
+    }
     if (scan.slotIds.size() > 4096) {
         missing.error = "too many scalar variable slots";
         return missing;
     }
-    Gen gen(source, *fn, scan.slotIds, scan.written);
+    Gen gen(source, *fn, scan.slotIds, scan.written, scan.listIds,
+            scan.procedureArgCount, scan.procedureReporter);
     return gen.run();
 }
 

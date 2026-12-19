@@ -180,6 +180,7 @@ public:
         auto hot = std::make_shared<wasm::HotCode>(handle,
                                                    wasmLowered.slotIds);
         hot->writableSlots = std::move(wasmLowered.writableSlots);
+        hot->listIds = std::move(wasmLowered.listIds);
         hot->usesStringHost = wasmLowered.usesStringHost;
         auto wasmCompiled = std::make_unique<CompiledScript>();
         wasmCompiled->wasm = std::move(hot);
@@ -236,6 +237,93 @@ public:
             std::fprintf(stderr, "[native-addr] %s %p\n", topId.c_str(),
                          (void*)lowered.entry);
         return cs;
+    }
+
+    std::shared_ptr<wasm::HotCode> compileProcedure(
+        Thread& thread, Runtime& runtime, Blocks& blocks,
+        const std::string& proccode, uint64_t serial) override {
+#if !defined(__EMSCRIPTEN__)
+        (void)thread; (void)runtime; (void)blocks; (void)proccode; (void)serial;
+        return {};
+#else
+        if (!thread.target || runtime.blockCountEnabled) return {};
+        mlir::Module m;
+        mlir::computeIntEligibilityForBackend(runtime, thread.target, &blocks, m);
+        mlir::BuildOptions buildOpts;
+        buildOpts.coroMode = true;
+        buildOpts.target = thread.target;
+        const mlir::StringPinner pin = [&](const xyo::Value& lit) -> uint64_t {
+            if (lit.isString()) {
+                SStr* s = lit.asStrPtr();
+                if (s) {
+                    pinned.strings.push_back(s);
+                    return lit.bits;
+                }
+            }
+            return lit.bits;
+        };
+        const std::string entryName =
+            "xyo_native_proc_" + std::to_string(serial);
+        const mlir::BuildOutcome built = mlir::buildProcedureFromBlocks(
+            m, blocks, proccode, entryName, pin, &buildOpts);
+        if (!built.ok || !built.procedureWarp) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native-wasm-proc] build-fail %s: %s\n",
+                             proccode.c_str(), built.reason.c_str());
+            return {};
+        }
+        mlir::computeNumericTypesForBackend(runtime, thread.target, &blocks, m);
+        std::vector<mlir::Diagnostic> errors;
+        if (!mlir::verify(m, &errors)) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native-wasm-proc] verify-fail %s: %s\n",
+                             proccode.c_str(),
+                             errors.empty() ? "?" : errors.front().message.c_str());
+            return {};
+        }
+        native::NativeWasmLowered unoptimized =
+            native::lowerNativeWasm(m, entryName);
+        mlir::PassStats stats;
+        mlir::runStandardPipeline(m, &stats);
+        if (!mlir::verify(m, &errors)) return {};
+        for (SStr* s : m.pinnedStrings) pinned.strings.push_back(s);
+        native::NativeWasmLowered optimized =
+            native::lowerNativeWasm(m, entryName);
+        native::NativeWasmLowered lowered =
+            optimized.ok ? std::move(optimized) : std::move(unoptimized);
+        if (!lowered.ok || lowered.bytes.empty()) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr, "[native-wasm-proc] fallback %s: %s\n",
+                             proccode.c_str(), lowered.error.c_str());
+            return {};
+        }
+        const int handle = wasm::instantiate(
+            lowered.bytes.data(), static_cast<int>(lowered.bytes.size()), false);
+        if (handle < 0) {
+            if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+                dbg && dbg[0] == '1')
+                std::fprintf(stderr,
+                             "[native-wasm-proc] instantiate failed %s\n",
+                             proccode.c_str());
+            return {};
+        }
+        auto hot = std::make_shared<wasm::HotCode>(handle, lowered.slotIds);
+        hot->writableSlots = std::move(lowered.writableSlots);
+        hot->listIds = std::move(lowered.listIds);
+        hot->usesStringHost = lowered.usesStringHost;
+        hot->procedureArgCount = lowered.procedureArgCount;
+        hot->procedureReporter = lowered.procedureReporter;
+        if (const char* dbg = std::getenv("XYO_NATIVE_VERBOSE");
+            dbg && dbg[0] == '1')
+            std::fprintf(stderr,
+                         "[native-wasm-proc] compiled %s bytes=%zu args=%u opt=%d\n",
+                         proccode.c_str(), lowered.bytes.size(),
+                         lowered.procedureArgCount, optimized.ok ? 1 : 0);
+        return hot;
+#endif
     }
 
     bool addObjectFile(const void* object, size_t size) override {

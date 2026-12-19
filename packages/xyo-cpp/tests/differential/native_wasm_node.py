@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build native-WASM lowering fixtures and execute them in Node."""
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,10 @@ def main() -> int:
     out = Path(args.out)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
-    emitter = subprocess.run([args.emitter, str(out)])
+    emit_env = os.environ.copy()
+    # Keep the rollback fixture small; production uses a much larger warp budget.
+    emit_env.setdefault("XYO_NATIVE_WASM_FUEL", "4096")
+    emitter = subprocess.run([args.emitter, str(out)], env=emit_env)
     if emitter.returncode:
         return emitter.returncode
     return subprocess.call([
@@ -36,6 +40,8 @@ def main() -> int:
         str(out / "optimized_repeat_fn.wasm"),
         str(out / "repeat_fn.wasm"),
         str(out / "repeat_bail_fn.wasm"),
+        str(out / "procedure_fn.wasm"),
+        str(out / "divzero_fn.wasm"),
     ])
 
 

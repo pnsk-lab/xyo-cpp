@@ -61,6 +61,20 @@ void buildModModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+
+void buildDivZeroModule(mlir::Module& m) {
+    auto* fn = m.createFunction("divzero_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* z = b.create("xyo.div.f", {b.cstF64(0.0), b.cstF64(0.0)},
+        {mlir::Type::f64()});
+    mlir::Op* v = b.create("xyo.add.f", {z->result(0), z->result(0)},
+        {mlir::Type::f64()});
+    b.create("xyo.setvar", {v->result(0)}, {},
+        {{"name", mlir::Attr::str("x")}, {"id", mlir::Attr::str("vx")}});
+    b.createTerminator("func.return", {});
+}
+
 void buildStringModule(mlir::Module& m) {
     auto* fn = m.createFunction("string_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -142,6 +156,53 @@ void buildRoundModule(mlir::Module& m) {
     mlir::Value cur = b.getVar("vx", "x");
     mlir::Op* rounded = b.create("xyo.round", {cur}, {mlir::Type::value()});
     b.setVar("vx", "x", rounded->result(0));
+    b.createTerminator("func.return", {});
+}
+
+
+void buildProcedureModule(mlir::Module& m) {
+    mlir::AttrMap procAttrs{
+        {"proc", mlir::Attr::integer(1)},
+        {"warp", mlir::Attr::integer(1)},
+        {"ret", mlir::Attr::integer(1)}};
+    auto* proc = m.createFunction("procedure_fn_p0",
+        {mlir::Type::ctx(), mlir::Type::ptr(), mlir::Type::i64()},
+        std::move(procAttrs));
+    {
+        mlir::Builder pb(m);
+        pb.setBlock(proc->body);
+        mlir::Op* arg = pb.create("xyo.arg", {}, {mlir::Type::value()},
+            {{"index", mlir::Attr::integer(0)}});
+        mlir::Value done = pb.lt(arg->result(0), pb.cstNum(1.0));
+        mlir::Op* branch = pb.create("xyo.if", {done}, {});
+        for (int arm = 0; arm < 2; ++arm) {
+            mlir::Region* region = branch->addRegion();
+            mlir::Block* body = region->addBlock();
+            mlir::Builder nb(m);
+            nb.setBlock(body);
+            if (arm == 0)
+                nb.create("xyo.procret", {nb.cstNum(0.0)}, {});
+            nb.createTerminator("xyo.yield", {});
+        }
+        mlir::Value less = pb.sub(arg->result(0), pb.cstNum(1.0));
+        mlir::Op* nested = pb.create("xyo.call", {less},
+            {mlir::Type::value()},
+            {{"callee", mlir::Attr::str("procedure_fn_p0")},
+             {"ret", mlir::Attr::integer(1)},
+             {"rec", mlir::Attr::integer(1)},
+             {"defwarp", mlir::Attr::integer(1)}});
+        mlir::Value plus = pb.add(nested->result(0), pb.cstNum(1.0));
+        pb.create("xyo.procret", {plus}, {});
+        pb.createTerminator("func.return", {});
+    }
+    auto* fn = m.createFunction("procedure_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* call = b.create("xyo.call", {b.cstNum(5.0)},
+        {mlir::Type::value()},
+        {{"callee", mlir::Attr::str("procedure_fn_p0")},
+         {"ret", mlir::Attr::integer(1)}});
+    b.setVar("vx", "x", call->result(0));
     b.createTerminator("func.return", {});
 }
 
@@ -266,12 +327,14 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "add_fn", buildAddModule) && ok;
     ok = emitOne(dir, "if_fn", buildIfModule) && ok;
     ok = emitOne(dir, "mod_fn", buildModModule) && ok;
+    ok = emitOne(dir, "divzero_fn", buildDivZeroModule) && ok;
     ok = emitOne(dir, "round_fn", buildRoundModule) && ok;
     ok = emitOne(dir, "int_fn", buildIntModule) && ok;
     ok = emitOne(dir, "string_fn", buildStringModule) && ok;
     ok = emitOne(dir, "letter_fn", buildLetterModule) && ok;
     ok = emitOne(dir, "contains_fn", buildContainsModule) && ok;
     ok = emitOne(dir, "timer_fn", buildTimerModule) && ok;
+    ok = emitOne(dir, "procedure_fn", buildProcedureModule) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;

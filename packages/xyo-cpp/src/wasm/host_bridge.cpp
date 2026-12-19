@@ -49,6 +49,8 @@ EM_JS(int, xyo___instantiate, (const void* ptr, int len, int optimize), {
         bytes = new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
       else throw new TypeError('xyoOptimizeWasm must return binary bytes');
     }
+    if (typeof Module['xyoCaptureWasm'] === 'function')
+      Module['xyoCaptureWasm'](bytes);
     var mod = new WebAssembly.Module(bytes);
     var inst = new WebAssembly.Instance(mod, {
       env: {

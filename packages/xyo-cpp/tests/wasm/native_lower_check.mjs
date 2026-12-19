@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <divzero.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 14) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>');
+if (process.argv.length !== 16) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <divzero.wasm>');
   process.exit(2);
 }
 
@@ -190,7 +190,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, divzeroPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -236,6 +236,12 @@ check('repeat fuel rollback status', bail.status === 1, `got ${bail.status}`);
 // slots は host 側 commit 前の speculative buffer なので、失敗時に中身が
 // 初期値へ戻る必要はない。実際の rollback は authoritative Target variable
 // を読む executeHot 側が行う。ここでは status のみを検査する。
+
+const procedure = await instantiate(procedurePath);
+expectRun('direct recursive warp procedure call', procedure.instance, 0, 0, 5);
+
+const divzero = await instantiate(divzeroPath);
+expectRun('zero division preserves NaN', divzero.instance, 0, 0, NaN);
 
 console.log(`native_lower_check: ${failures} failures`);
 process.exit(failures ? 1 : 0);

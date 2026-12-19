@@ -1,7 +1,7 @@
 ---
 id: NATIVE-003
 title: native backend WebAssembly lowering
-status: review
+status: in_progress
 owner: agent-devin-wasm
 priority: P1
 updated: 2026-12-19

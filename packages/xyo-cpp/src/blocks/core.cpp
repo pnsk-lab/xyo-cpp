@@ -33,6 +33,9 @@
 #include "../gpu/gpu_compile.hpp"
 #endif
 #include "../jit/jit.hpp"
+#ifdef __EMSCRIPTEN__
+#include "../wasm/hot_jit.hpp"
+#endif
 #include "../model/target.hpp"
 #include "../rt/runtime_helpers.hpp"
 
@@ -1521,6 +1524,38 @@ Value procCall(const ArgValues& a, BlockUtility& u) {
     const auto& names = prototype->argumentNames;
     const auto& ids = prototype->argumentIds;
     const auto& defaults = prototype->argumentDefaults;
+
+#ifdef __EMSCRIPTEN__
+    // Warp procedures are atomic Scratch units even when the caller is an
+    // ordinary yielding script. Execute a hot compiled copy directly instead
+    // of forcing the whole non-warp caller into one unrepresentable WASM
+    // continuation. On any compile/execution guard failure nothing is
+    // committed and the exact interpreter path below runs unchanged.
+    if (prototype->warp() && u.runtime() && u.runtime()->jit &&
+        u.thread && u.thread->target && u.thread->target->blocks) {
+        std::vector<Value> args;
+        args.reserve(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (a.has(ids[i])) args.push_back(a.get(ids[i]));
+            else if (i < defaults.size()) args.push_back(defaults[i]);
+            else args.push_back(Value::num(0));
+        }
+        if (auto code = u.runtime()->jit->compileWarpProcedure(
+                *u.thread, *u.runtime(), *u.thread->target->blocks,
+                proccode)) {
+            Value result = Value::undefined();
+            if (wasm::executeWarpProcedure(
+                    *code, *u.thread, args,
+                    isReporter ? &result : nullptr) ==
+                wasm::HotResult::Completed) {
+                if (std::getenv("XYO_NATIVE_WASM_PROC_TRACE"))
+                    std::fprintf(stderr,
+                        "[native-wasm-proc] executed %s\n", proccode.c_str());
+                return isReporter ? result : Value::undefined();
+            }
+        }
+    }
+#endif
 
     u.initParams();
     for (size_t i = 0; i < ids.size(); ++i) {

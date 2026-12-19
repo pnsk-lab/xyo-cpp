@@ -421,6 +421,48 @@ bool JitEngine::decideCompile(Thread& thread, const Block* top) {
     return true;
 }
 
+std::shared_ptr<wasm::HotCode> JitEngine::compileWarpProcedure(
+    Thread& thread, Runtime& runtime, Blocks& blocks,
+    const std::string& proccode) {
+#if !defined(__EMSCRIPTEN__)
+    (void)thread; (void)runtime; (void)blocks; (void)proccode;
+    return {};
+#else
+    static const bool enabled = [] {
+        const char* e = std::getenv("XYO_NATIVE_WASM_PROC");
+        return !e || e[0] != '0';
+    }();
+    if (!enabled || proccode.empty() || !impl_ || !impl_->backend)
+        return {};
+    static const uint64_t warmup = [] {
+        const char* e = std::getenv("XYO_NATIVE_WASM_PROC_WARMUP");
+        if (!e || !*e) return uint64_t(1);
+        return std::max<uint64_t>(1, std::strtoull(e, nullptr, 10));
+    }();
+    const auto key = std::make_pair(
+        static_cast<const void*>(&blocks), proccode);
+    auto& entry = procedureCache_[key];
+    const uint64_t revision = blocks.revision();
+    if (entry.revision != revision) {
+        entry = ProcedureEntry{};
+        entry.revision = revision;
+    }
+    ++entry.visits;
+    if (entry.failed) return {};
+    if (!entry.attempted) {
+        if (entry.visits < warmup) return {};
+        entry.attempted = true;
+        entry.code = impl_->backend->compileProcedure(
+            thread, runtime, blocks, proccode, ++scriptCounter_);
+        if (!entry.code) {
+            entry.failed = true;
+            return {};
+        }
+    }
+    return entry.code;
+#endif
+}
+
 void JitEngine::noteInterpBlocks(const void* top, uint64_t blocks) {
     if (!top || !blocks) return;
     profiles_[top].interpBlocks += blocks;
@@ -1780,6 +1822,7 @@ void JitEngine::invalidate() {
     megaBatchCache_.clear();
     numericCache_.clear();
     numericRejected_.clear();
+    procedureCache_.clear();
     profiles_.clear();
     foreverScanCache_.clear();
     failed_.clear();
