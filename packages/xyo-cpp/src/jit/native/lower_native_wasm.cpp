@@ -837,18 +837,22 @@ private:
         emitValue(op.operands[1]);
         c().localSet(right);
         // WASM traps are process-visible exceptions, not HotCode rollback
-        // statuses. Division by zero / INT_MIN / -1 is therefore a guard
-        // failure and the interpreter retries exactly.
+        // statuses. Division by zero / signed INT_MIN / -1 is therefore a
+        // guard failure and the interpreter retries exactly.
+        const bool unsignedMod = op.name == "xyo.mod.i" &&
+            op.attrInt("subk", -1) == -2;
         c().localGet(right);
         c().i32Eqz();
-        c().localGet(left);
-        c().i32Const(static_cast<int32_t>(0x80000000u));
-        c().i32Eq();
-        c().localGet(right);
-        c().i32Const(-1);
-        c().i32Eq();
-        c().i32And();
-        c().i32Or();
+        if (!unsignedMod) {
+            c().localGet(left);
+            c().i32Const(static_cast<int32_t>(0x80000000u));
+            c().i32Eq();
+            c().localGet(right);
+            c().i32Const(-1);
+            c().i32Eq();
+            c().i32And();
+            c().i32Or();
+        }
         c().if_();
         bail();
         c().end();
@@ -856,6 +860,11 @@ private:
         c().localGet(right);
         if (op.name == "xyo.div.i") {
             c().i32DivS();
+            return;
+        }
+        if (unsignedMod) {
+            // promoter の区間証明付き unsigned remainder（LLVM URem と同じ）。
+            c().i32RemU();
             return;
         }
         c().i32RemS();
@@ -1502,6 +1511,19 @@ private:
     }
 };
 
+
+bool singleBlockRegions(Block* block) {
+    if (!block) return false;
+    for (Op* op : block->ops) {
+        for (const auto& region : op->regions) {
+            if (!region || region->blocks.size() != 1 ||
+                !singleBlockRegions(region->entry()))
+                return false;
+        }
+    }
+    return true;
+}
+
 void scanRegions(Block* block, Scan& scan) {
     scan.block(block);
 }
@@ -1514,6 +1536,10 @@ NativeWasmLowered lowerNativeWasm(mlir::Module& source,
     mlir::Module::Function* fn = source.function(entryName);
     if (!fn || !fn->body) {
         missing.error = "missing function " + entryName;
+        return missing;
+    }
+    if (!singleBlockRegions(fn->body)) {
+        missing.error = "multi-block structured regions are not supported";
         return missing;
     }
     Scan scan;

@@ -202,6 +202,7 @@ public:
     void i32DivS() { op(0x6d); }
     void i32DivU() { op(0x6e); }
     void i32RemS() { op(0x6f); }
+    void i32RemU() { op(0x70); }
     void i32And() { op(0x71); }
     void i32Or() { op(0x72); }
     void i32Xor() { op(0x73); }
