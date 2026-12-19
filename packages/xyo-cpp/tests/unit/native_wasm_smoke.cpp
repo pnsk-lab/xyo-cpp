@@ -61,6 +61,55 @@ void buildModModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+void buildStringModule(mlir::Module& m) {
+    auto* fn = m.createFunction("string_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value cur = b.getVar("vx", "x");
+    mlir::Op* joined = b.create("xyo.join",
+        {cur, b.cst(xyo::Value::emptyStr().bits)}, {mlir::Type::value()});
+    mlir::Op* len = b.create("xyo.strlen", {joined->result(0)},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", len->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildLetterModule(mlir::Module& m) {
+    auto* fn = m.createFunction("letter_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value cur = b.getVar("vx", "x");
+    mlir::Op* joined = b.create("xyo.join",
+        {cur, b.cst(xyo::Value::emptyStr().bits)}, {mlir::Type::value()});
+    mlir::Op* letter = b.create("xyo.letterof",
+        {b.cstNum(2.0), joined->result(0)}, {mlir::Type::value()});
+    mlir::Op* len = b.create("xyo.strlen", {letter->result(0)},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", len->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildContainsModule(mlir::Module& m) {
+    auto* fn = m.createFunction("contains_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value cur = b.getVar("vx", "x");
+    mlir::Op* joined = b.create("xyo.join",
+        {cur, b.cst(xyo::Value::emptyStr().bits)}, {mlir::Type::value()});
+    mlir::Op* contains = b.create("xyo.strcontains",
+        {joined->result(0), cur}, {mlir::Type::value()});
+    mlir::Op* branch = b.create("xyo.if", {contains->result(0)}, {});
+    for (int arm = 0; arm < 2; ++arm) {
+        mlir::Region* region = branch->addRegion();
+        mlir::Block* body = region->addBlock();
+        mlir::Builder nb(m);
+        nb.setBlock(body);
+        nb.setVar("vx", "x", nb.cstNum(arm == 0 ? 1.0 : 0.0));
+        nb.createTerminator("xyo.yield", {});
+    }
+    b.createTerminator("func.return", {});
+}
+
 void buildTimerModule(mlir::Module& m) {
     auto* fn = m.createFunction("timer_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -219,6 +268,9 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "mod_fn", buildModModule) && ok;
     ok = emitOne(dir, "round_fn", buildRoundModule) && ok;
     ok = emitOne(dir, "int_fn", buildIntModule) && ok;
+    ok = emitOne(dir, "string_fn", buildStringModule) && ok;
+    ok = emitOne(dir, "letter_fn", buildLetterModule) && ok;
+    ok = emitOne(dir, "contains_fn", buildContainsModule) && ok;
     ok = emitOne(dir, "timer_fn", buildTimerModule) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;

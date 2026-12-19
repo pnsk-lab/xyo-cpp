@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 11) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>');
+if (process.argv.length !== 14) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm>');
   process.exit(2);
 }
 
@@ -40,6 +40,27 @@ function bitsToF64(bits) {
   d.setBigUint64(0, BigInt(bits), true);
   return d.getFloat64(0, true);
 }
+const mockStrings = new Map();
+let nextMockString = 1;
+function makeMockString(text) {
+  const bits = 0x7ffa000000000000n + BigInt(nextMockString++);
+  mockStrings.set(bits, text);
+  return bits;
+}
+function taggedNumberBits(bits) {
+  if (bits === K_NAN) return NaN;
+  if (bits === K_TRUE) return 1;
+  if (bits === K_FALSE || bits === K_EMPTY || bits === K_UNDEFINED) return 0;
+  const high = (bits >> 48n) & 0xfff8n;
+  if (high !== 0x7ff8n) return bitsToF64(bits);
+  throw new Error(`unsupported tagged value in Node harness: ${bits.toString(16)}`);
+}
+function mockText(bits) {
+  if (bits === K_EMPTY) return '';
+  if (mockStrings.has(bits)) return mockStrings.get(bits);
+  return String(taggedNumberBits(bits));
+}
+
 function taggedNumberAt(address) {
   const bits = view.getBigUint64(Number(address), true);
   if (bits === K_NAN) return NaN;
@@ -88,6 +109,31 @@ function host(id, address, mode) {
       const order = lhs < rhs ? -1 : lhs > rhs ? 1 : lhs === rhs ? 0 : NaN;
       const out = mode === 0 ? order < 0 : mode === 1 ? order > 0 : order === 0;
       view.setFloat64(a, out ? 1 : 0, true);
+      return 0;
+    }
+    if (id === 18) {
+      const text = mockText(view.getBigUint64(a, true)) +
+        mockText(view.getBigUint64(a + 8, true));
+      view.setBigUint64(a, makeMockString(text), true);
+      return 0;
+    }
+    if (id === 19) {
+      const index = taggedNumberAt(a);
+      const text = mockText(view.getBigUint64(a + 8, true));
+      const i = Math.floor(index) - 1;
+      const out = i >= 0 && i < text.length ? text[i] : '';
+      view.setBigUint64(a, out ? makeMockString(out) : K_EMPTY, true);
+      return 0;
+    }
+    if (id === 16) {
+      const text = mockText(view.getBigUint64(a, true));
+      view.setFloat64(a, text.length, true);
+      return 0;
+    }
+    if (id === 20) {
+      const haystack = mockText(view.getBigUint64(a, true));
+      const needle = mockText(view.getBigUint64(a + 8, true));
+      view.setFloat64(a, haystack.includes(needle) ? 1 : 0, true);
       return 0;
     }
     if (id === 22) {
@@ -144,7 +190,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -164,6 +210,15 @@ expectRun('round just below half', round.instance, 0.49999999999999994, 0, 0);
 
 const integer = await instantiate(intPath);
 expectRun('integer floor modulo', integer.instance, 0, 0, 3);
+
+const string = await instantiate(stringPath);
+expectRun('string join length', string.instance, 12, 0, 2);
+
+const letter = await instantiate(letterPath);
+expectRun('letterof host ordering', letter.instance, 123, 0, 1);
+
+const contains = await instantiate(containsPath);
+expectRun('string contains branch', contains.instance, 123, 0, 1);
 
 const timer = await instantiate(timerPath);
 expectRun('timer host read', timer.instance, 0, 0, 42);

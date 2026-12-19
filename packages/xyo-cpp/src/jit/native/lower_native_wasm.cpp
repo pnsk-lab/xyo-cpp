@@ -476,9 +476,18 @@ private:
             return;
         }
         if (v.type == Type::f64()) {
+            // JS Boolean(number): 0/-0/NaN は false。f64Ne だけだと
+            // NaN != 0 が true になるため、ordered 検査も必要。
+            const uint32_t number = nextLocal(wasm::ValType::F64);
             emitValue(v);
+            c().localSet(number);
+            c().localGet(number);
             c().f64Const(0.0);
             c().f64Ne();
+            c().localGet(number);
+            c().localGet(number);
+            c().f64Eq();
+            c().i32And();
             return;
         }
         uint64_t bits = 0;
@@ -1475,10 +1484,10 @@ private:
                 fail(op, "warp_yield arity mismatch");
                 return;
             }
-            for (size_t i = 0; i < op.resultTypes.size(); ++i) {
-                emitValue(op.operands[i]);
-                storeResult(op.result(static_cast<uint32_t>(i)));
-            }
+            std::vector<Value> results;
+            for (size_t i = 0; i < op.resultTypes.size(); ++i)
+                results.push_back(op.result(static_cast<uint32_t>(i)));
+            parallelCopy(op.operands, results);
             return;
         }
         if (n == "xyo.condition") {
