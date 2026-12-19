@@ -11,6 +11,7 @@
 #include "jit/native/lower_native_wasm.hpp"
 #include "mlir/ir.hpp"
 #include "core/value.hpp"
+#include "core/sstr.hpp"
 
 namespace {
 
@@ -72,6 +73,15 @@ void buildDivZeroModule(mlir::Module& m) {
         {mlir::Type::f64()});
     b.create("xyo.setvar", {v->result(0)}, {},
         {{"name", mlir::Attr::str("x")}, {"id", mlir::Attr::str("vx")}});
+    b.createTerminator("func.return", {});
+}
+
+void buildDaysModule(mlir::Module& m) {
+    auto* fn = m.createFunction("days_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* days = b.create("xyo.days2000", {}, {mlir::Type::value()});
+    b.setVar("vx", "x", days->result(0));
     b.createTerminator("func.return", {});
 }
 
@@ -146,6 +156,16 @@ void buildIntModule(mlir::Module& m) {
     mlir::Op* boxed = b.create("xyo.from_int", {rem->result(0)},
         {mlir::Type::value()});
     b.setVar("vx", "x", boxed->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildMathOpModule(mlir::Module& m) {
+    auto* fn = m.createFunction("mathop_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* sqrt = b.create("xyo.mathop", {b.getVar("vx", "x")},
+        {mlir::Type::value()}, {{"op", mlir::Attr::integer(3)}});
+    b.setVar("vx", "x", sqrt->result(0));
     b.createTerminator("func.return", {});
 }
 
@@ -282,6 +302,73 @@ void buildForEachModule(mlir::Module& m) {
     b.createTerminator("func.return", {});
 }
 
+mlir::Value testListPtr(mlir::Builder& b) {
+    return b.create("xyo.list.ptr", {}, {mlir::Type::ptr()},
+        {{"id", mlir::Attr::str("lt")},
+         {"name", mlir::Attr::str("l_t")}})->result(0);
+}
+
+void buildListSearchModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_search_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    static SStr* two = SStr::create(u"2");
+    mlir::Value list = testListPtr(b);
+    mlir::Value needle = b.cst(xyo::Value::string(two).bits);
+    mlir::Op* index = b.create("xyo.list.itemnum", {list, needle},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", index->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildListSearchDynamicModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_search_dynamic_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    mlir::Op* index = b.create("xyo.list.itemnum",
+        {list, b.getVar("vx", "x")}, {mlir::Type::value()});
+    b.setVar("vx", "x", index->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildListReplaceModule(mlir::Module& m) {
+    auto* fn = m.createFunction("list_replace_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    b.create("xyo.list.replace", {list, b.cstNum(2.0), b.cstNum(7.0)}, {});
+    mlir::Op* item = b.create("xyo.list.item", {list, b.cstNum(2.0)},
+        {mlir::Type::value()});
+    b.setVar("vx", "x", item->result(0));
+    b.createTerminator("func.return", {});
+}
+
+void buildParForModule(mlir::Module& m) {
+    auto* fn = m.createFunction("parfor_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Value list = testListPtr(b);
+    b.create("xyo.list.deleteall", {list}, {});
+    b.setVar("vx", "x", b.cstNum(0.0));
+    std::string encodedLists = std::string("lt") + '\x1e' + "l_t";
+    mlir::Op* par = b.create("xyo.parfor.try", {b.cstNum(1000.0)},
+        {mlir::Type::boolean()},
+        {{"counter", mlir::Attr::str("vx")},
+         {"cname", mlir::Attr::str("x")},
+         {"delta", mlir::Attr::real(1.0)},
+         {"lists", mlir::Attr::str(encodedLists)}});
+    mlir::Region* region = par->addRegion();
+    mlir::Block* body = region->addBlock();
+    mlir::Builder nb(m);
+    nb.setBlock(body);
+    mlir::Op* ctr = nb.create("xyo.pfctr", {}, {mlir::Type::value()});
+    nb.create("xyo.pfwrite", {ctr->result(0)}, {},
+        {{"slot", mlir::Attr::integer(0)}});
+    nb.createTerminator("xyo.yield", {});
+    b.createTerminator("func.return", {});
+}
+
 void buildNonWarpRepeatModule(mlir::Module& m) {
     auto* fn = m.createFunction("nonwarp_repeat_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
@@ -371,15 +458,21 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "mod_fn", buildModModule) && ok;
     ok = emitOne(dir, "divzero_fn", buildDivZeroModule) && ok;
     ok = emitOne(dir, "round_fn", buildRoundModule) && ok;
+    ok = emitOne(dir, "mathop_fn", buildMathOpModule) && ok;
     ok = emitOne(dir, "int_fn", buildIntModule) && ok;
     ok = emitOne(dir, "string_fn", buildStringModule) && ok;
     ok = emitOne(dir, "letter_fn", buildLetterModule) && ok;
     ok = emitOne(dir, "contains_fn", buildContainsModule) && ok;
     ok = emitOne(dir, "timer_fn", buildTimerModule) && ok;
+    ok = emitOne(dir, "days_fn", buildDaysModule) && ok;
     ok = emitOne(dir, "procedure_fn", buildProcedureModule, false) && ok;
     ok = emitOne(dir, "procedure_default_fn", buildProcedureDefaultModule, false) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
     ok = emitOne(dir, "foreach_fn", buildForEachModule) && ok;
+    ok = emitOne(dir, "list_search_fn", buildListSearchModule) && ok;
+    ok = emitOne(dir, "list_search_dynamic_fn", buildListSearchDynamicModule) && ok;
+    ok = emitOne(dir, "list_replace_fn", buildListReplaceModule) && ok;
+    ok = emitOne(dir, "parfor_fn", buildParForModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;
     {

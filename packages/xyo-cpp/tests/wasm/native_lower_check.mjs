@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm> <parfor.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 18) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm>');
+if (process.argv.length !== 24) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <mathop.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <days.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm> <foreach.wasm> <list-search.wasm> <list-search-dynamic.wasm> <list-replace.wasm> <parfor.wasm>');
   process.exit(2);
 }
 
@@ -71,12 +71,94 @@ function taggedNumberAt(address) {
   throw new Error(`unsupported tagged value in Node harness: ${bits.toString(16)}`);
 }
 
+// Minimal transactional-list mock used by the direct list-access fixtures.
+// The fixture has one scalar slot, so the four descriptor words start at
+// slot byte offset (1 + 3) * 8 = 32. Backing Values live at byte 4096.
+const LIST_BASE = 4096;
+const LIST_DESC = SLOT_BASE + 32;
+let mockListLength = 0;
+const mockListStrings = new Map();
+let nextMockListString = 1;
+function makeMockListString(text) {
+  const bits = 0x7ff9000000000000n + BigInt(nextMockListString++);
+  mockListStrings.set(bits, text);
+  return bits;
+}
+function listNumber(bits) {
+  const high = (bits >> 48n) & 0xfff8n;
+  if (high !== 0x7ff8n || bits === K_NAN) return bitsToF64(bits);
+  if (mockListStrings.has(bits)) return Number(mockListStrings.get(bits));
+  if (bits === K_TRUE) return 1;
+  if (bits === K_FALSE || bits === K_EMPTY || bits === K_UNDEFINED) return 0;
+  return NaN;
+}
+function writeMockList(entries, flags) {
+  mockListLength = entries.length;
+  for (let i = 0; i < entries.length; ++i) {
+    const v = entries[i];
+    writeBitsAbsolute(LIST_BASE + i * 8,
+      typeof v === 'bigint' ? v : f64Bits(v));
+  }
+  writeBitsAbsolute(LIST_DESC, BigInt(flags));
+  writeBitsAbsolute(LIST_DESC + 8, BigInt(entries.length));
+  writeBitsAbsolute(LIST_DESC + 16, BigInt(LIST_BASE));
+  writeBitsAbsolute(LIST_DESC + 24, 1n);
+}
+function writeBitsAbsolute(address, bits) {
+  view.setBigUint64(address, BigInt(bits), true);
+}
+function readBitsAbsolute(address) {
+  return view.getBigUint64(address, true);
+}
+
 // env.h の numeric subset互換。0=success。heap-string parser だけは C++ GC
 // オブジェクトを参照するため Node harness では再現しない（今回の fixture
 // では実行しない）。
 function host(id, address, mode) {
   const a = Number(address);
   try {
+    if (id === 23) {
+      const index = Math.floor(taggedNumberAt(a));
+      if (index < 1 || index > mockListLength) return -1;
+      const bits = readBitsAbsolute(LIST_BASE + (index - 1) * 8);
+      view.setBigUint64(a, bits, true);
+      return 0;
+    }
+    if (id === 24 || id === 25) {
+      const needle = view.getBigUint64(a, true);
+      const needleNumber = listNumber(needle);
+      let hit = 0;
+      for (let i = 0; i < mockListLength; ++i) {
+        const entry = readBitsAbsolute(LIST_BASE + i * 8);
+        const entryNumber = listNumber(entry);
+        if (!Number.isNaN(entryNumber) && !Number.isNaN(needleNumber) &&
+            entryNumber === needleNumber) {
+          hit = i + 1;
+          break;
+        }
+      }
+      view.setFloat64(a, id === 24 ? (hit ? 1 : 0) : hit, true);
+      return 0;
+    }
+    if (id === 8) {
+      const index = Math.floor(taggedNumberAt(a));
+      if (index < 1 || index > mockListLength) return -1;
+      const bits = view.getBigUint64(a + 8, true);
+      writeBitsAbsolute(LIST_BASE + (index - 1) * 8, bits);
+      return 0;
+    }
+    if (id === 13) {
+      mockListLength = 0;
+      return 0;
+    }
+    if (id === 43) {
+      const trip = Math.floor(view.getFloat64(a, true));
+      const base = mockListLength;
+      mockListLength = base + trip;
+      view.setBigUint64(a, BigInt(LIST_BASE), true);
+      view.setBigUint64(a + 8, BigInt(base), true);
+      return 0;
+    }
     if (id === 15 || id === 27) {
       view.setFloat64(a, id === 27 ? 42 : 123, true);
       return 0;
@@ -161,7 +243,17 @@ function host(id, address, mode) {
 async function instantiate(path) {
   const bytes = readFileSync(path);
   const { instance } = await WebAssembly.instantiate(bytes, {
-    env: { memory, h: host },
+    env: {
+      memory,
+      h: host,
+      now: () => 123,
+      mod: (lhs, rhs) => {
+        let r = lhs % rhs;
+        if (r / rhs < 0) r += rhs;
+        return r;
+      },
+      mathop: (op, value) => op === 3 ? Math.sqrt(value) : NaN,
+    },
   });
   return { instance, bytes };
 }
@@ -190,7 +282,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, mathopPath, intPath, stringPath, letterPath, containsPath, timerPath, daysPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath, foreachPath, listSearchPath, listSearchDynamicPath, listReplacePath, parforPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -202,11 +294,16 @@ expectRun('if then arm', branch.instance, 3, 0, 10);
 
 const mod = await instantiate(modPath);
 expectRun('scratch modulo', mod.instance, -7, 0, 3);
+expectRun('scratch modulo negative zero', mod.instance, -10, 0, -0);
+expectRun('scratch modulo positive zero', mod.instance, 10, 0, 0);
 
 const round = await instantiate(roundPath);
 expectRun('round positive half', round.instance, 2.5, 0, 3);
 expectRun('round negative half', round.instance, -2.5, 0, -2);
 expectRun('round just below half', round.instance, 0.49999999999999994, 0, 0);
+
+const mathop = await instantiate(mathopPath);
+expectRun('mathop direct host import', mathop.instance, 4, 0, 2);
 
 const integer = await instantiate(intPath);
 expectRun('integer floor modulo', integer.instance, 0, 0, 3);
@@ -222,6 +319,25 @@ expectRun('string contains branch', contains.instance, 123, 0, 1);
 
 const timer = await instantiate(timerPath);
 expectRun('timer host read', timer.instance, 0, 0, 42);
+
+const days = await instantiate(daysPath);
+expectRun('days2000 direct host import', days.instance, 0, 0, 123);
+
+const parfor = await instantiate(parforPath);
+writeMockList([], 3);
+writeF64(0, 0);
+{
+  const result = invoke(parfor.instance, f64Bits(0));
+  check('parfor indexed append status', result.status === 0,
+        `got ${result.status}`);
+  let ok = mockListLength === 1000;
+  for (let i = 0; ok && i < 1000; ++i)
+    ok = readBitsAbsolute(LIST_BASE + i * 8) === f64Bits(i);
+  check('parfor indexed append contents', ok,
+        `len=${mockListLength} first=${bitsToF64(readBitsAbsolute(LIST_BASE))}`);
+  check('parfor final counter', readF64(0) === 1000,
+        `got ${readF64(0)}`);
+}
 
 const optimizedRepeat = await instantiate(optimizedRepeatPath);
 expectRun('optimized integer repeat', optimizedRepeat.instance, 0, 0, 15);
@@ -258,6 +374,20 @@ expectRun('zero division preserves NaN', divzero.instance, 0, 0, NaN);
 
 const foreach = await instantiate(foreachPath);
 expectRun('for-each induction variable commits', foreach.instance, 0, 0, 3);
+
+const listSearch = await instantiate(listSearchPath);
+writeMockList([1, 2, 3], 1);
+expectRun('direct numeric list search', listSearch.instance, 0, 0, 2);
+const listSearchDynamic = await instantiate(listSearchDynamicPath);
+writeMockList([makeMockListString('1'), makeMockListString('2'), 3], 1);
+expectRun('tagged list search host fallback', listSearchDynamic.instance, 2, 0, 2);
+
+const listReplace = await instantiate(listReplacePath);
+writeMockList([1, 2, 3], 3);
+expectRun('direct speculative list replace readback', listReplace.instance, 0, 0, 7);
+check('direct speculative list replace backing',
+      readBitsAbsolute(LIST_BASE + 8) === f64Bits(7),
+      `bits=${readBitsAbsolute(LIST_BASE + 8).toString(16)}`);
 
 console.log(`native_lower_check: ${failures} failures`);
 process.exit(failures ? 1 : 0);

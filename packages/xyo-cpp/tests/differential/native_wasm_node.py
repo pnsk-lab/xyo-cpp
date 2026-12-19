@@ -32,11 +32,13 @@ def main() -> int:
         str(out / "if_fn.wasm"),
         str(out / "mod_fn.wasm"),
         str(out / "round_fn.wasm"),
+        str(out / "mathop_fn.wasm"),
         str(out / "int_fn.wasm"),
         str(out / "string_fn.wasm"),
         str(out / "letter_fn.wasm"),
         str(out / "contains_fn.wasm"),
         str(out / "timer_fn.wasm"),
+        str(out / "days_fn.wasm"),
         str(out / "optimized_repeat_fn.wasm"),
         str(out / "repeat_fn.wasm"),
         str(out / "repeat_bail_fn.wasm"),
@@ -44,6 +46,10 @@ def main() -> int:
         str(out / "procedure_default_fn.wasm"),
         str(out / "divzero_fn.wasm"),
         str(out / "foreach_fn.wasm"),
+        str(out / "list_search_fn.wasm"),
+        str(out / "list_search_dynamic_fn.wasm"),
+        str(out / "list_replace_fn.wasm"),
+        str(out / "parfor_fn.wasm"),
     ])
 
 

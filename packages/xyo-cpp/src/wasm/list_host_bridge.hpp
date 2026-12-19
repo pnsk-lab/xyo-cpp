@@ -1,15 +1,17 @@
 // Host-owned tagged Scratch list bridge for transactional WASM execution.
 //
-// Do not pass SList* or Value* into a generated module: those pointers are
-// neither safe GC roots nor stable across resize/collection. This temporary
-// invocation table holds Variable* borrowed from a live Target and is only
-// active while its synchronous segment executes on the owning thread.
+// Generated modules never retain SList/Value pointers across calls. During one
+// synchronous segment, however, the non-moving GC and the invocation-local
+// transaction can publish a contiguous data pointer through the slot ABI.
+// Every mutation republishes that descriptor before control returns to the
+// generated module; rollback still discards the whole transaction.
 #pragma once
 
 #include "../ir/list_access.hpp"
 #include "../model/variable.hpp"
 #include "../rt/runtime_helpers.hpp"
 #include "../core/cast.hpp"
+#include "list_direct_abi.hpp"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -17,6 +19,10 @@
 #include <utility>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace xyo::wasm {
 
@@ -46,6 +52,46 @@ struct NumericListTransaction {
     explicit NumericListTransaction(const std::vector<Variable*>& variables) {
         stages.reserve(variables.size());
         for (Variable* v : variables) stages.push_back({v});
+    }
+
+    // Optional generated-module direct-access table owned by the invocation's
+    // slot buffer. It is never valid after this transaction is destroyed.
+    uint64_t* directDescriptors = nullptr;
+    size_t directDescriptorCount = 0;
+    uint64_t directEpoch = 0;
+
+    void attachDirectDescriptors(uint64_t* descriptors, size_t count) {
+        directDescriptors = descriptors;
+        directDescriptorCount = count;
+        for (uint32_t i = 0; i < count; ++i) publishDirect(i);
+    }
+
+    void publishDirect(uint32_t binding) {
+        if (!directDescriptors || binding >= directDescriptorCount ||
+            binding >= stages.size()) return;
+        const Stage& s = stages[binding];
+        const Value* items = nullptr;
+        uint32_t length = 0;
+        bool contiguous = false;
+        if (s.materialized) {
+            items = s.items.data();
+            length = static_cast<uint32_t>(s.items.size());
+            contiguous = true;
+        } else if (s.replacements.empty() && s.appended.empty() &&
+                   s.owner && s.owner->list && s.owner->list->isContiguous()) {
+            items = s.owner->list->items;
+            length = s.owner->list->len;
+            contiguous = true;
+        }
+        uint64_t* d = directDescriptors +
+            size_t(binding) * list_direct::kWordsPerBinding;
+        d[list_direct::kFlagsWord] =
+            (contiguous ? list_direct::kFlagContiguous : 0) |
+            (s.materialized ? list_direct::kFlagSpeculative : 0);
+        d[list_direct::kLengthWord] = length;
+        d[list_direct::kItemsWord] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(items));
+        d[list_direct::kEpochWord] = ++directEpoch;
     }
     bool validList(uint32_t index) const {
         if (index >= stages.size()) return false;
@@ -165,6 +211,47 @@ struct NumericListTransaction {
             needleNumber != 0.0 && s.owner->list->numericOnly &&
             !s.everNonNumeric;
         auto scanContiguous = [&](const Value* items, uint32_t len) {
+#if defined(__wasm_simd128__)
+            if (fastNumericNeedle) {
+                // Same specialization as the interpreter's contiguous scan:
+                // compare numeric lanes as f64, but treat NaN-bitboxed tags
+                // as unordered and recheck that small block with full Scratch
+                // equality. This does not depend on the monotone numericOnly
+                // flag, which remains false even after a list is cleared and
+                // refilled with numbers.
+                const v128_t needleVec = wasm_f64x2_splat(needleNumber);
+                uint32_t index = 0;
+                auto recheck = [&](uint32_t from, uint32_t to) {
+                    for (uint32_t i = from; i < to; ++i)
+                        if (matches(items[i], i, result)) return true;
+                    return false;
+                };
+                auto eqOrUnordered = [&](uint32_t at) {
+                    const v128_t values = wasm_v128_load(items + at);
+                    const v128_t equal = wasm_f64x2_eq(values, needleVec);
+                    const v128_t unordered = wasm_f64x2_ne(values, values);
+                    return wasm_v128_or(equal, unordered);
+                };
+                for (; index + 8 <= len; index += 8) {
+                    const v128_t any = wasm_v128_or(
+                        wasm_v128_or(eqOrUnordered(index),
+                                     eqOrUnordered(index + 2)),
+                        wasm_v128_or(eqOrUnordered(index + 4),
+                                     eqOrUnordered(index + 6)));
+                    if (wasm_v128_any_true(any) &&
+                        recheck(index, index + 8))
+                        return true;
+                }
+                for (; index + 2 <= len; index += 2) {
+                    if (wasm_v128_any_true(eqOrUnordered(index)) &&
+                        recheck(index, index + 2))
+                        return true;
+                }
+                if (index < len && recheck(index, len)) return true;
+                result = 0.0;
+                return true;
+            }
+#endif
             if (exactNumericBits) {
                 // Nonzero finite doubles have one bit representation. In a
                 // numeric-only list, string-coercion equality cannot apply,
@@ -217,6 +304,7 @@ struct NumericListTransaction {
         s.appended.clear();
         s.replacements.clear();
         s.materialized = true;
+        publishDirect(binding);
         return true;
     }
     bool read(uint32_t binding, double index, uint64_t& result) const {
@@ -241,6 +329,7 @@ struct NumericListTransaction {
             s.replacements.clear();
             s.materialized = true;
             s.modified = true;
+            publishDirect(binding);
             return true;
         }
         if (!valid(binding)) return false;
@@ -282,6 +371,12 @@ struct NumericListTransaction {
             if (s.materialized) s.items.push_back(value);
             else s.appended.push_back(value);
         } else if (op == Edit::Replace) {
+            // Dense replace-heavy segments lose more time hashing every write
+            // than copying the backing store once. Keep isolated writes sparse,
+            // then materialize and serve later reads/writes from the vector.
+            if (!s.materialized && offset < s.owner->list->len &&
+                s.replacements.size() >= 64 && !materialize(binding))
+                return false;
             if (s.materialized) s.items[offset] = value;
             else if (offset >= s.owner->list->len)
                 s.appended[offset - s.owner->list->len] = value;
@@ -295,8 +390,33 @@ struct NumericListTransaction {
             s.items.erase(s.items.begin() + offset);
         }
         s.modified = true;
+        publishDirect(binding);
         return true;
     }
+    // Prepare a par-for append destination in the speculative vector.
+    // The generated module overwrites [base, base+trip) synchronously; if it
+    // bails out, the whole resized vector is discarded with the transaction.
+    bool prepareParFor(uint32_t binding, double tripValue,
+                       uint64_t& itemsPtr, uint64_t& baseIndex) {
+        if (!validList(binding) || !std::isfinite(tripValue) ||
+            tripValue < 0 || tripValue > double(kMaxItems)) return false;
+        const uint64_t trip = static_cast<uint64_t>(tripValue);
+        Stage& s = stages[binding];
+        const uint64_t base = s.length();
+        if (base + trip > kMaxItems || base + trip > 0xFFFFFFF0ull)
+            return false;
+        if (xyo_list_limit && base + trip > uint64_t(xyo_list_limit))
+            return false;
+        if (!materialize(binding)) return false;
+        s.items.resize(static_cast<size_t>(base + trip));
+        s.modified = true;
+        publishDirect(binding);
+        itemsPtr = static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(s.items.data()));
+        baseIndex = base;
+        return true;
+    }
+
     void commit() {
         // Reserve capacity for ALL touched lists before publishing writes.
         // A deferred-GC scope covers this commit; the journal may contain

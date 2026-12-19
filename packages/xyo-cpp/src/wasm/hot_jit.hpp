@@ -23,6 +23,10 @@ struct HotCode {
     // Host string conversion/concatenation may allocate GC-managed SStr
     // objects. Keep speculative roots alive until commit/rollback.
     bool usesStringHost = false;
+    // Whether generated code reads/writes the invocation-local direct list
+    // descriptors. Modules without direct list operations skip descriptor
+    // publication so append-only transactions do not pay for it.
+    bool usesDirectListAccess = false;
     // Restricted scalar-only, numeric-output statement ranges can bypass
     // the general list/GC/deopt journal: WASM edits only private slot bits,
     // and the host publishes those bits after a successful return.

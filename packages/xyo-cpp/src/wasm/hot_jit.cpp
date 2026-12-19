@@ -1,6 +1,7 @@
 #include "hot_jit.hpp"
 #include "host_bridge.hpp"
 #include "list_host_bridge.hpp"
+#include "list_direct_abi.hpp"
 #include "string_host_bridge.hpp"
 #include "../core/gc.hpp"
 #include "../ir/guard.hpp"
@@ -72,8 +73,15 @@ bool invokeSegment(const HotCode& code, int handle, Thread& thread,
     auto& slots = thread.wasmSlotBits;
     // [0,n): Scratch values; [n]: repeat/condition result;
     // [n+1,n+2]: exact fmod host-helper operands/results.
-    slots.resize(code.slotIds.size() + 3 + code.procedureArgCount +
-                 code.recursionFrameWords);
+    // The legacy recursive ABI owns its reserve words immediately after the
+    // scalar/capture/scratch/argument area. Native-generated list descriptors
+    // are appended after that reserve so the older layout does not move.
+    const size_t listDescriptorWords =
+        code.listIds.size() * list_direct::kWordsPerBinding;
+    const size_t listDescriptorStart =
+        code.slotIds.size() + 3 + code.procedureArgCount +
+        code.recursionFrameWords;
+    slots.resize(listDescriptorStart + listDescriptorWords);
     slots[code.slotIds.size()] = Value::num(0).bits;
     if (procedureArgs) {
         if (procedureArgs->size() != code.procedureArgCount)
@@ -109,6 +117,9 @@ bool invokeSegment(const HotCode& code, int handle, Thread& thread,
     // The target owns each list. Binding indices are invocation-local; no
     // SList pointer is cached by WASM or retained across scheduler yields.
     NumericListTransaction listTxn(listVariables);
+    if (!listVariables.empty() && code.usesDirectListAccess)
+        listTxn.attachDirectDescriptors(slots.data() + listDescriptorStart,
+                                        listVariables.size());
     ScopedListBindings activeLists(listTxn);
 
     // A string concatenation may produce an SStr that exists only in the

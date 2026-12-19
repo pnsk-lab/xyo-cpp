@@ -44,6 +44,15 @@ static xyo::Target* wasmTarget() {
 // This helper contains no LLVM dependency and uses Scratch's exact math
 // implementation from the JIT runtime (also linked by backend_wasm).
 extern "C" double xyo_mathop(xyo::JitCtx*, int32_t, double);
+extern "C" double xyo_wasm_now() {
+    return xyo::rt::daysSince2000();
+}
+extern "C" double xyo_wasm_mod(double lhs, double rhs) {
+    return xyo::rt::mod(lhs, rhs);
+}
+extern "C" double xyo_wasm_mathop(int32_t op, double value) {
+    return xyo_mathop(nullptr, op, value);
+}
 extern "C" int32_t xyo_int_exact_ok(uint64_t bits, int32_t nonneg);
 
 extern "C" int xyo_wasm_h(int id, int a, int b) {
@@ -125,6 +134,23 @@ extern "C" int xyo_wasm_h(int id, int a, int b) {
         const uint64_t bits = runtime->ioDevices.mouse.getIsDown()
             ? xyo::val::kTrue : xyo::val::kFalse;
         std::memcpy(scratch, &bits, sizeof(bits));
+        return 0;
+    }
+    case 43: {
+        // scratch[0]=trip f64 input; output scratch[0]=speculative items
+        // pointer bits and scratch[1]=base index. Resizing happens inside the
+        // transaction, so generated direct stores remain rollback-safe.
+        auto* scratch = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(static_cast<uint32_t>(a)));
+        auto* txn = xyo::wasm::activeListBindings.transaction;
+        if (!scratch || !txn) return -1;
+        double trip = 0;
+        std::memcpy(&trip, scratch, sizeof(trip));
+        uint64_t items = 0, base = 0;
+        if (!txn->prepareParFor(static_cast<uint32_t>(b), trip, items, base))
+            return -1;
+        std::memcpy(scratch, &items, sizeof(items));
+        std::memcpy(scratch + sizeof(items), &base, sizeof(base));
         return 0;
     }
     case 41: {

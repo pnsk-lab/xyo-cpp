@@ -36,6 +36,7 @@ enum class ValType : uint8_t {
     I64 = 0x7e,
     F32 = 0x7d,
     F64 = 0x7c,
+    V128 = 0x7b,
     FuncRef = 0x70,
     ExternRef = 0x6f,
 };
@@ -167,6 +168,19 @@ public:
     void i32Store8(uint32_t a, uint32_t o = 0) { memarg(0x3a, a, o); }
     void i32Store16(uint32_t a, uint32_t o = 0) { memarg(0x3b, a, o); }
     void memorySize() { op(0x3f); w.uleb(0); }
+
+    // --- SIMD (wasm fixed-width SIMD128, 0xfd prefix) ---
+    void simdOp(uint32_t opcode) { op(0xfd); w.uleb(opcode); }
+    void v128Load(uint32_t alignLog2, uint32_t offset = 0) {
+        simdOp(0x00);
+        w.uleb(alignLog2);
+        w.uleb(offset);
+    }
+    void f64x2Splat() { simdOp(0x14); }
+    void f64x2Eq() { simdOp(0x47); }
+    void f64x2Ne() { simdOp(0x48); }
+    void v128Or() { simdOp(0x50); }
+    void v128AnyTrue() { simdOp(0x53); }
     void memoryGrow() { op(0x40); w.uleb(0); }
 
     // --- 定数 ---
@@ -184,7 +198,9 @@ public:
     void i32GtS() { op(0x4a); }
     void i32GtU() { op(0x4b); }
     void i32LeS() { op(0x4c); }
+    void i32LeU() { op(0x4d); }
     void i32GeS() { op(0x4e); }
+    void i32GeU() { op(0x4f); }
     // --- i64 比較 ---
     void i64Eqz() { op(0x50); }
     void i64Eq() { op(0x51); }

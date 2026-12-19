@@ -24,6 +24,7 @@ struct NativeWasmLowered {
     std::vector<std::string> listIds;
     std::vector<uint8_t> writableSlots;
     bool usesStringHost = false;
+    bool usesDirectListAccess = false;
     // procedure-level entry ABI。0 のときは通常の script entry。
     uint32_t procedureArgCount = 0;
     bool procedureReporter = false;
