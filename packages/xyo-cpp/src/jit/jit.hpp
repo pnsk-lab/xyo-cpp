@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -728,6 +729,7 @@ private:
     };
     std::map<std::pair<const void*, std::string>, ProcedureEntry>
         procedureCache_;
+    std::mutex procedureMutex_;
 };
 
 } // namespace xyo

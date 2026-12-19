@@ -198,11 +198,35 @@ void buildProcedureModule(mlir::Module& m) {
     auto* fn = m.createFunction("procedure_fn", {mlir::Type::ctx()});
     mlir::Builder b(m);
     b.setBlock(fn->body);
-    mlir::Op* call = b.create("xyo.call", {b.cstNum(5.0)},
+    mlir::Op* hostArg = b.create("xyo.hostarg", {}, {mlir::Type::value()},
+        {{"index", mlir::Attr::integer(0)}});
+    mlir::Op* call = b.create("xyo.call", {hostArg->result(0)},
         {mlir::Type::value()},
         {{"callee", mlir::Attr::str("procedure_fn_p0")},
          {"ret", mlir::Attr::integer(1)}});
-    b.setVar("vx", "x", call->result(0));
+    b.create("xyo.hostret", {call->result(0)}, {});
+    b.createTerminator("func.return", {});
+}
+
+void buildProcedureDefaultModule(mlir::Module& m) {
+    mlir::AttrMap procAttrs{
+        {"proc", mlir::Attr::integer(1)},
+        {"warp", mlir::Attr::integer(1)},
+        {"ret", mlir::Attr::integer(1)}};
+    auto* proc = m.createFunction("procedure_default_fn_p0",
+        {mlir::Type::ctx(), mlir::Type::ptr()}, std::move(procAttrs));
+    {
+        mlir::Builder pb(m);
+        pb.setBlock(proc->body);
+        pb.createTerminator("func.return", {});
+    }
+    auto* fn = m.createFunction("procedure_default_fn", {mlir::Type::ctx()});
+    mlir::Builder b(m);
+    b.setBlock(fn->body);
+    mlir::Op* call = b.create("xyo.call", {}, {mlir::Type::value()},
+        {{"callee", mlir::Attr::str("procedure_default_fn_p0")},
+         {"ret", mlir::Attr::integer(1)}});
+    b.create("xyo.hostret", {call->result(0)}, {});
     b.createTerminator("func.return", {});
 }
 
@@ -263,7 +287,7 @@ void buildDynamicRepeatModule(mlir::Module& m) {
 }
 
 bool emitOne(const std::string& dir, const char* name,
-             void (*build)(mlir::Module&)) {
+             void (*build)(mlir::Module&), bool requireVariableSlot = true) {
     mlir::Module m;
     build(m);
     std::vector<mlir::Diagnostic> errors;
@@ -278,8 +302,9 @@ bool emitOne(const std::string& dir, const char* name,
                      lowered.error.c_str());
         return false;
     }
-    if (lowered.slotIds.size() != 1 || lowered.slotIds[0] != "vx" ||
-        lowered.writableSlots.size() != 1 || lowered.writableSlots[0] != 2) {
+    if (requireVariableSlot &&
+        (lowered.slotIds.size() != 1 || lowered.slotIds[0] != "vx" ||
+         lowered.writableSlots.size() != 1 || lowered.writableSlots[0] != 2)) {
         std::fprintf(stderr, "bad slot metadata for %s\n", name);
         return false;
     }
@@ -334,7 +359,8 @@ int main(int argc, char** argv) {
     ok = emitOne(dir, "letter_fn", buildLetterModule) && ok;
     ok = emitOne(dir, "contains_fn", buildContainsModule) && ok;
     ok = emitOne(dir, "timer_fn", buildTimerModule) && ok;
-    ok = emitOne(dir, "procedure_fn", buildProcedureModule) && ok;
+    ok = emitOne(dir, "procedure_fn", buildProcedureModule, false) && ok;
+    ok = emitOne(dir, "procedure_default_fn", buildProcedureDefaultModule, false) && ok;
     ok = emitOne(dir, "repeat_fn", buildRepeatModule) && ok;
     ok = emitOne(dir, "repeat_bail_fn", buildRepeatBailModule) && ok;
     ok = emitOptimizedRepeat(dir) && ok;

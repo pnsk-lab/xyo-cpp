@@ -158,18 +158,36 @@ struct NumericListTransaction {
             }
             return false;
         };
-        // Read-only searches dominate list_search. Scanning the backing store
-        // directly avoids a bounds conversion, journal lookup and vector branch
-        // for every element; mutation journals still use the exact slow path.
-        if (!s.materialized && s.replacements.empty() &&
-            s.appended.empty() && s.owner->list->isContiguous()) {
-            const uint32_t len = s.length();
-            const Value* items = s.owner->list->items;
+        // Read-heavy searches dominate list_search. Scanning contiguous backing
+        // storage directly avoids a bounds conversion, journal lookup and vector
+        // branch for every element; sparse journals still use the exact slow path.
+        const bool exactNumericBits = fastNumericNeedle &&
+            needleNumber != 0.0 && s.owner->list->numericOnly &&
+            !s.everNonNumeric;
+        auto scanContiguous = [&](const Value* items, uint32_t len) {
+            if (exactNumericBits) {
+                // Nonzero finite doubles have one bit representation. In a
+                // numeric-only list, string-coercion equality cannot apply,
+                // so the Scratch equality hit is exactly a tagged-bits hit.
+                for (uint32_t index = 0; index < len; ++index) {
+                    if (items[index].bits == needle.bits) {
+                        result = op == 1 ? 1.0 : double(index + 1);
+                        return true;
+                    }
+                }
+                result = 0.0;
+                return true;
+            }
             for (uint32_t index = 0; index < len; ++index)
                 if (matches(items[index], index, result)) return true;
             result = 0.0;
             return true;
-        }
+        };
+        if (s.materialized)
+            return scanContiguous(s.items.data(), uint32_t(s.items.size()));
+        if (s.replacements.empty() && s.appended.empty() &&
+            s.owner->list->isContiguous())
+            return scanContiguous(s.owner->list->items, s.length());
         for (uint32_t index = 0; index < s.length(); ++index) {
             Value entry;
             if (!readValue(binding, double(index) + 1, entry))

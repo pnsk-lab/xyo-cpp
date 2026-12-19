@@ -1,9 +1,9 @@
 // xyo-cpp: lowerNativeWasm が生成したモジュールを実 WASM runtime で検証。
-// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <divzero.wasm>
+// Usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm>
 import { readFileSync } from 'node:fs';
 
-if (process.argv.length !== 16) {
-  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <divzero.wasm>');
+if (process.argv.length !== 17) {
+  console.error('usage: node native_lower_check.mjs <add.wasm> <if.wasm> <mod.wasm> <round.wasm> <int.wasm> <string.wasm> <letter.wasm> <contains.wasm> <timer.wasm> <optimized-repeat.wasm> <repeat.wasm> <repeat-bail.wasm> <procedure.wasm> <procedure-default.wasm> <divzero.wasm>');
   process.exit(2);
 }
 
@@ -190,7 +190,7 @@ function expectRun(name, instance, initial, expectedStatus, expectedNumber) {
         `got ${result.number}`);
 }
 
-const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, divzeroPath] = process.argv.slice(2);
+const [addPath, ifPath, modPath, roundPath, intPath, stringPath, letterPath, containsPath, timerPath, optimizedRepeatPath, repeatPath, repeatBailPath, procedurePath, procedureDefaultPath, divzeroPath] = process.argv.slice(2);
 
 const add = await instantiate(addPath);
 expectRun('add negative scalar', add.instance, -2.5, 0, 0);
@@ -238,7 +238,20 @@ check('repeat fuel rollback status', bail.status === 1, `got ${bail.status}`);
 // を読む executeHot 側が行う。ここでは status のみを検査する。
 
 const procedure = await instantiate(procedurePath);
-expectRun('direct recursive warp procedure call', procedure.instance, 0, 0, 5);
+writeBits(3, f64Bits(5));
+{
+  const status = procedure.instance.exports.f(SLOT_BASE) | 0;
+  check('direct recursive warp procedure call status', status === 0, `status=${status}`);
+  check('direct recursive warp procedure call result', readF64(0) === 5, `result=${readF64(0)}`);
+}
+
+const procedureDefault = await instantiate(procedureDefaultPath);
+{
+  const status = procedureDefault.instance.exports.f(SLOT_BASE) | 0;
+  check('default procedure return status', status === 0, `status=${status}`);
+  check('default procedure return is empty string', readBits(0) === K_EMPTY,
+    `bits=${readBits(0).toString(16)}`);
+}
 
 const divzero = await instantiate(divzeroPath);
 expectRun('zero division preserves NaN', divzero.instance, 0, 0, NaN);

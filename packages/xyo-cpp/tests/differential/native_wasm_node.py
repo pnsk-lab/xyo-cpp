@@ -41,6 +41,7 @@ def main() -> int:
         str(out / "repeat_fn.wasm"),
         str(out / "repeat_bail_fn.wasm"),
         str(out / "procedure_fn.wasm"),
+        str(out / "procedure_default_fn.wasm"),
         str(out / "divzero_fn.wasm"),
     ])
 

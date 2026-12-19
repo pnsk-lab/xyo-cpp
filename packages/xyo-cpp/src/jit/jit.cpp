@@ -441,6 +441,11 @@ std::shared_ptr<wasm::HotCode> JitEngine::compileWarpProcedure(
     }();
     const auto key = std::make_pair(
         static_cast<const void*>(&blocks), proccode);
+    // compileProcedure enters the JS/WebAssembly host bridge synchronously.
+    // Unlike the ordinary script cache, procedure compilation is triggered
+    // from whichever scheduler thread reaches the call, so serialize both the
+    // cache and module instantiation.
+    std::lock_guard<std::mutex> procedureLock(procedureMutex_);
     auto& entry = procedureCache_[key];
     const uint64_t revision = blocks.revision();
     if (entry.revision != revision) {

@@ -311,7 +311,10 @@ private:
         if (info.entry) {
             c().globalGet(statusGlobal_);
         } else if (info.reporter) {
-            c().i64Const(static_cast<int64_t>(val::kUndefined));
+            // Scratch procedure reporters return the empty string when the
+            // body ends without procedures_return (interpreter initializes
+            // StackFrame::returnValue the same way).
+            c().i64Const(static_cast<int64_t>(val::kEmptyStr));
         }
         c().end();
         current_ = nullptr;
@@ -1615,10 +1618,8 @@ private:
             if (!error_.empty()) return;
             if (op->name == "xyo.yield")
                 continue;
-            if (op->name == "func.return") {
-                if (current_ && !current_->entry) c().return_();
-                continue;
-            }
+            if (op->name == "func.return")
+                continue;  // function epilogue below supplies the ABI result
             emitOp(*op);
         }
     }

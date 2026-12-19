@@ -1531,7 +1531,8 @@ Value procCall(const ArgValues& a, BlockUtility& u) {
     // of forcing the whole non-warp caller into one unrepresentable WASM
     // continuation. On any compile/execution guard failure nothing is
     // committed and the exact interpreter path below runs unchanged.
-    if (prototype->warp() && u.runtime() && u.runtime()->jit &&
+    if (prototype->warp() && jitMode() != JitMode::Off &&
+        u.runtime() && u.runtime()->jit &&
         u.thread && u.thread->target && u.thread->target->blocks) {
         std::vector<Value> args;
         args.reserve(ids.size());
