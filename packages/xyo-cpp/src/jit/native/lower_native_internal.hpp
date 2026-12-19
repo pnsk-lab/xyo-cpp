@@ -2452,6 +2452,11 @@ struct Lowerer {
                 val = &opnd;
             }
             if (val->type != arg.type) continue;
+            // prologue で 1 回だけ計算する値（xyo.arg / to_num(arg) 等）を
+            // phi スロットへ併合すると、ループ入口の edge copy がその
+            // プロローグ値を上書きしてしまう。本体で再定義されないため
+            // 併合してはならない。
+            if (hoistedOps.count(val->op)) continue;
             auto pit = topPos.find(val->op);
             if (pit == topPos.end() || pit->second >= termTop) continue;
             const size_t defPos = posAfter(val->op);
@@ -2560,6 +2565,11 @@ struct Lowerer {
                 val = &opnd;
             }
             if (val->type != arg.type) continue;
+            // prologue で 1 回だけ計算する値（xyo.arg / to_num(arg) 等）を
+            // phi スロットへ併合すると、ループ入口の edge copy がその
+            // プロローグ値を上書きしてしまう。本体で再定義されないため
+            // 併合してはならない。
+            if (hoistedOps.count(val->op)) continue;
             auto pit = topPos.find(val->op);
             if (pit == topPos.end() || pit->second >= termTop) continue;
             const size_t defPos = posAfter(val->op);

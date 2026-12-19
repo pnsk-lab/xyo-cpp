@@ -100,7 +100,7 @@ struct Fixture {
     Fixture() {
         const auto loaded = loadSb3(runtime,
             "{\"targets\":[{\"isStage\":true,\"name\":\"Stage\","
-            "\"variables\":{\"vx\":[\"x\",0]},\"lists\":{},"
+            "\"variables\":{\"vx\":[\"x\",0],\"vy\":[\"y\",0]},\"lists\":{},"
             "\"broadcasts\":{},\"blocks\":{},\"comments\":{},"
             "\"currentCostume\":0,\"costumes\":[],\"sounds\":[],"
             "\"volume\":100,\"layerOrder\":0,\"tempo\":60,"
@@ -343,6 +343,100 @@ int test_lower_native_main() {
                 }
             }
         }
+    }
+
+    // ---- regression: warp repeat carrying a hoisted xyo.arg ----
+    // ループ本体が引数値を無条件代入するケース。phi スロットを prologue
+    // の arg 値スロットへ併合すると入口 edge copy が引数を上書きする。
+    {
+        mlir::Module ma;
+        auto* afn = ma.createFunction(
+            "arg_warp_repeat", {mlir::Type::ctx(), mlir::Type::i64()});
+        mlir::Builder ab(ma);
+        ab.setBlock(afn->body);
+        mlir::Value x0 = ab.getVar("vx", "x");
+        mlir::Value d0 = ab.toNum(x0);
+        mlir::Value cnt = ab.cstNum(4);
+        mlir::Op* rep = ab.create("xyo.repeat", {cnt, x0, d0},
+                                  {mlir::Type::value(), mlir::Type::f64()});
+        mlir::Block* body = rep->addRegion()->addBlock();
+        mlir::Value xb; xb.type = mlir::Type::value(); xb.block = body;
+        xb.argIndex = 0; body->args.push_back(xb);
+        mlir::Value xd; xd.type = mlir::Type::f64(); xd.block = body;
+        xd.argIndex = 1; body->args.push_back(xd);
+        mlir::Builder nb(ma);
+        nb.setBlock(body);
+        mlir::Op* arg = nb.create("xyo.arg", {}, {mlir::Type::value()},
+                                  {{"index", mlir::Attr::integer(0)}});
+        mlir::Op* argd = nb.create("xyo.to_num", {arg->result(0)},
+                                   {mlir::Type::f64()});
+        std::string vars = "vx";
+        vars += '\x1f';
+        vars += "x";
+        mlir::Op* wy = nb.create(
+            "xyo.warp_yield", {arg->result(0), argd->result(0)},
+            {mlir::Type::value(), mlir::Type::f64()},
+            {{"vars", mlir::Attr::str(vars)},
+             {"kinds", mlir::Attr::str("b")},
+             {"wmask", mlir::Attr::str("1")}});
+        nb.createTerminator("xyo.yield", {wy->result(0), wy->result(1)});
+        ab.setVar("vx", "x", rep->result(0));
+        ab.createTerminator("func.return", {});
+        CHECK(mlir::verify(ma));
+        ExecMem memA;
+        NativeLowered la = lowerNative(ma, "arg_warp_repeat", memA);
+        CHECK(la.ok);
+        if (la.ok) {
+            memA.finalize();
+            Fixture fxA;
+            double three = 3.0;
+            int64_t bits = 0;
+            std::memcpy(&bits, &three, sizeof(bits));
+            using ArgFn = void (*)(JitCtx*, int64_t);
+            reinterpret_cast<ArgFn>(la.entry)(&fxA.ctx, bits);
+            Variable* vx = nullptr;
+            if (fxA.thread->jitVarSlots.size() > 0)
+                vx = fxA.thread->jitVarSlots[0];
+            CHECK(vx != nullptr);
+            if (vx) CHECK(vx->value.isNumber() &&
+                          cast::toNumber(vx->value) == 3.0);
+        }
+    }
+
+    // ---- regression: read-only loop variable is never written back ----
+    // ループ内で読むだけの x は運搬 phi になるが、yield 境界/脱出で
+    // 古い値を実変数へ spill してはいけない（他スクリプトの更新を潰す）。
+    {
+        mlir::Module mp;
+        auto* pfn = mp.createFunction("readonly_loop", {mlir::Type::ctx()});
+        mlir::Builder pb(mp);
+        pb.setBlock(pfn->body);
+        mlir::Op* rep = pb.create("xyo.repeat", {pb.cstNum(4)}, {});
+        mlir::Block* body = rep->addRegion()->addBlock();
+        mlir::Builder nb(mp);
+        nb.setBlock(body);
+        mlir::Value gx = nb.getVar("vx", "x");
+        nb.setVar("vy", "y", gx);
+        nb.createTerminator("xyo.loop_yield", {});
+        nb.createTerminator("xyo.yield", {});
+        pb.createTerminator("func.return", {});
+        CHECK(mlir::verify(mp));
+        mlir::PassStats ps;
+        mlir::runStandardPipeline(mp, &ps);
+        CHECK(mlir::verify(mp));
+        const std::string ir = mp.print();
+        bool writesX = false;
+        for (size_t pos = ir.find("\"xyo.setvar\"");
+             pos != std::string::npos;
+             pos = ir.find("\"xyo.setvar\"", pos + 1)) {
+            const size_t eol = ir.find('\n', pos);
+            const std::string line = ir.substr(pos, eol == std::string::npos
+                                                       ? std::string::npos
+                                                       : eol - pos);
+            if (line.find("id = \"vx\"") != std::string::npos)
+                writesX = true;
+        }
+        CHECK(!writesX);
     }
 
     std::printf("test_lower_native: %d checks, %d failures\n", g_checks,
