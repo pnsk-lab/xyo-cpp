@@ -1,7 +1,7 @@
 ---
 id: SIMD-001
 title: ASCII文字列比較・検索のAVX2 SIMD化
-status: in_progress
+status: review
 owner: devin-avx
 priority: P1
 updated: 2026-12-19
