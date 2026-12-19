@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include "../core/jsnum.hpp"
 #include "../core/v8math.hpp"
