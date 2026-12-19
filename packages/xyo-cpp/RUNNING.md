@@ -263,3 +263,22 @@ The default is off: repeated tiny joins save GC allocations, whereas
 high-cardinality strings pay hashing overhead without reuse. The option
 is independent of string storage and leaf encoding. Results and caveats:
 docs/notes/string/scratch-string-short-intern-study-2026-11-07.md.
+
+### GPU parallel-loop CPU SIMD executor
+
+On x86-64 hosts with AVX2, straight-line numeric/list programs compiled for
+the repeat parallel VM are first executed on the CPU instead of going through
+GPU dispatch/readback. Four lanes are evaluated per AVX2 group, and large
+dispatches are split across up to eight CPU workers. Unsupported control flow,
+pen, motion, private/snapshot-RW lists, and guarded slots still use the
+existing GPU executor or the serial CPU fallback, so installing the runtime on
+non-AVX2 or non-x86 hosts does not change the binary requirements.
+
+```sh
+XYO_GPU_AVX=0 ./build/xyo run project.sb3          # disable this executor
+XYO_GPU_AVX_THREADS=4 ./build/xyo run project.sb3  # cap lane-split workers
+```
+
+List writes use a compact payload protocol internally; the common one-append
+per lane shape is committed in a single contiguous writeback pass. Scratch
+numeric semantics remain binary64 and serial lane ordering is preserved.
