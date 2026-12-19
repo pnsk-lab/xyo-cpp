@@ -342,6 +342,13 @@ struct BlockCached {
     // Blocks* keyed leak.
     mutable bool gpuParallelChecked = false;
     mutable std::shared_ptr<void> gpuParallelLoop;
+    // 型消去した jit::ClosedFormPlan のキャッシュ。インタプリタが warp 中の
+    // control_repeat を SAIKYO 閉形式で直接評価する経路で使う。
+    // ソース編集で BlockCached ごと破棄されるので構造 revision 意味論は
+    // GPU 経路と同じく担保される。判定は1回だけ行い、評価の成否は
+    // 実行時の初期値に依存するので毎回試す（eval はドメイン外で逐次へ）。
+    mutable bool saikyoChecked = false;
+    mutable std::shared_ptr<void> saikyoPlan;
     // True only for a side-effect-free wait-until CONDITION. False for
     // timers, sensors, random, procedure calls and unknown extension blocks.
     bool eventWaitPure = false;
