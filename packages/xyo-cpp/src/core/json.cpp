@@ -6,6 +6,7 @@
 #endif
 
 #include <cctype>
+#include <cstdlib>
 #include <charconv>
 #include <cstdio>
 

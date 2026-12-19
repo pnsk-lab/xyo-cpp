@@ -1,4 +1,5 @@
 // xyo-cpp: engine/blocks.js 相当の実装。
+#include <cstdlib>
 #include "blocks.hpp"
 
 #include "../core/cast.hpp"

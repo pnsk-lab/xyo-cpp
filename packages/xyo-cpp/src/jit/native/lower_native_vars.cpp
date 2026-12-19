@@ -1,5 +1,6 @@
 // xyo-cpp: native lowering — 変数アクセス（getvar/setvar・ストア転送）.
 // lower_native.cpp からの機械的分割（意味論は変更しない）。
+#include <cstdlib>
 #include "lower_native_internal.hpp"
 #include "../../core/jsnum.hpp"
 

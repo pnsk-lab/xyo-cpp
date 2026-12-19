@@ -2,6 +2,7 @@
 // this file while preserving the backend-neutral JitEngine interface.
 #include "backend.hpp"
 #include <cstring>
+#include <cstdlib>
 #include "jit.hpp"
 namespace xyo {
 class NullJitBackend final : public JitBackend {

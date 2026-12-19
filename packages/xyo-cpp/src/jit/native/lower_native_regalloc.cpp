@@ -1,5 +1,6 @@
 // xyo-cpp: native lowering — ループメタ最適化（pin/xmm/gpr/LSA 割付解析）.
 // lower_native.cpp からの機械的分割（意味論は変更しない）。
+#include <cstdlib>
 #include "lower_native_internal.hpp"
 
 namespace xyo::native {

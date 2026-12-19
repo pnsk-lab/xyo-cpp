@@ -14,6 +14,7 @@
 #include "../engine/runtime.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -1579,6 +1580,7 @@ bool ScriptBuilder::emitStatement(Builder& b, const xyo::Block& blk) {
             return false;
         }
         inWarp_ = savedWarp;
+        nb.createTerminator("xyo.yield", {});
         return true;
     }
     //--- for each ---

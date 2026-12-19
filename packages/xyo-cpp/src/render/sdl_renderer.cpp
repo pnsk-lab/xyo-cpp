@@ -5186,46 +5186,7 @@ void SdlRenderer::penFlushGpu() {}
 void SdlRenderer::penSyncCpu(bool) {}
 void SdlRenderer::penStrokeGpu(const float[4], float, float, float,
                                float, float, float) {}
-bool SdlRenderer::gpuComputeAllowed() {
-    if (gpuSwState_ == 2) return false;
-    if (gpuSwState_ == 1) return true;
-    if (!glPen_ || !glPen_->ctx) return true;   // 初回 init 時に判定
-    if (SDL_GL_MakeCurrent(window_, glPen_->ctx) != 0) return true;
-    if (const char* gr = reinterpret_cast<const char*>(
-            glGetString(GL_RENDERER))) {
-        std::string rn = gr;
-        for (char& ch : rn)
-            ch = char(std::tolower(static_cast<unsigned char>(ch)));
-        const bool software =
-            rn.find("llvmpipe") != std::string::npos ||
-            rn.find("softpipe") != std::string::npos ||
-            rn.find("swrast") != std::string::npos ||
-            rn.find("swiftshader") != std::string::npos ||
-            rn.find("software") != std::string::npos ||
-            rn.find("basic render") != std::string::npos;
-        auto envOn = [](const char* name) {
-            const char* e = std::getenv(name);
-            return e && e[0] && e[0] != '0';
-        };
-        const bool force = envOn("XYO_GPU_SOFTWARE") ||
-                           envOn("XYO_GPU_FORCE") || envOn("XYO_TEST_GPU");
-        if (software && !force) {
-            gpuSwState_ = 2;
-            if (std::getenv("XYO_GPU_DEBUG"))
-                std::fprintf(stderr,
-                             "gpu exec: software OpenGL (%s); CPU fallback "
-                             "(set XYO_GPU_SOFTWARE=1 to force)\n",
-                             gr);
-        } else {
-            gpuSwState_ = 1;
-        }
-    } else {
-        gpuSwState_ = 1;
-    }
-    if (sdlGlCtx_) SDL_GL_MakeCurrent(window_, sdlGlCtx_);
-    return gpuSwState_ != 2;
-}
-
+bool SdlRenderer::gpuComputeAllowed() { return true; }
 bool SdlRenderer::initGlCompute() { return false; }
 bool SdlRenderer::penUploadGpu() { return false; }
 
