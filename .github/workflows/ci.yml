@@ -51,7 +51,8 @@ jobs:
             -DXYO_LLVM_MODE=llvm-config -DLLVM_CONFIG="$LLVM_CONFIG" \
             -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
             -DQt6_DIR="$(brew --prefix qt)/lib/cmake/Qt6" \
-            -DXYO_JIT=ON -DXYO_SDL2=ON -DXYO_REQUIRE_SDL2=ON \
+            -DXYO_JIT=ON -DXYO_JIT_BACKEND=llvm \
+            -DXYO_SDL2=ON -DXYO_REQUIRE_SDL2=ON \
             -DXYO_RSVG=OFF -DXYO_FULL_BUILD=ON \
             -DXYO_BINARYEN_C_API=OFF
 
@@ -109,6 +110,7 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DXYO_LLVM_MODE=llvm-config \
             -DLLVM_CONFIG="/usr/lib/llvm-${LLVM_LATEST}/bin/llvm-config" \
+            -DXYO_JIT_BACKEND=llvm \
             -DXYO_SDL2=ON -DXYO_REQUIRE_SDL2=ON -DXYO_FULL_BUILD=ON
 
       - name: Build
@@ -368,6 +370,7 @@ jobs:
         run: |
           cmake -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DXYO_JIT=ON -DXYO_LLVM_MODE=config \
+            -DXYO_JIT_BACKEND=llvm \
             -DXYO_SDL2=ON -DXYO_REQUIRE_SDL2=ON -DXYO_FULL_BUILD=ON \
             -DXYO_BUILD_TESTS=OFF
           cmake --build build-win -j"$(nproc)"
@@ -391,6 +394,7 @@ jobs:
           cmake -B build-win-static -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DXYO_JIT=ON -DXYO_LLVM_MODE=llvm-config \
             -DXYO_STATIC=ON -DXYO_STATIC_LLVM=ON \
+            -DXYO_JIT_BACKEND=llvm \
             -DXYO_SDL2=ON -DXYO_REQUIRE_SDL2=ON -DXYO_FULL_BUILD=ON \
             -DXYO_BUILD_TESTS=OFF
           cmake --build build-win-static -j"$(nproc)"
