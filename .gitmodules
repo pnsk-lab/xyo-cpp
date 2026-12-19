@@ -1,3 +1,0 @@
-[submodule "packages/xyo-cpp/third_party/saikyo-fp"]
-	path = packages/xyo-cpp/third_party/saikyo-fp
-	url = ../saikyo-fp
